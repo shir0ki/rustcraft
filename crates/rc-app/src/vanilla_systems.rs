@@ -1,0 +1,462 @@
+//! Pure-Vanilla client subsystems:
+//! - `TeamRegistry` (`SetPlayerTeam 0x65` colored prefixes/suffixes for Tab list & Nametags)
+//! - `WorldBorderState` (`InitializeBorder 0x25` / `SetBorderSize 0x51` 3D wall + red warning vignette)
+//! - `FrameTimeGraph` (Java `F3 + 2` 120-frame bar chart)
+//! - `KeybindConfig` (Vanilla Controls keybind persistence)
+//! - `SoundMixerConfig` (Vanilla multi-category volume sliders + 3D distance attenuation)
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+
+use crate::renderer::HudVertex;
+use crate::ui::font::{draw_text_left, push_rect};
+
+// ─────────────────────────── 1. Vanilla Teams (0x65) ───────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct VanillaTeam {
+    pub prefix: String,
+    pub suffix: String,
+    pub color: i32,
+}
+
+#[derive(Default, Debug)]
+pub struct TeamRegistry {
+    teams: HashMap<String, VanillaTeam>,
+    member_to_team: HashMap<String, String>,
+}
+
+impl TeamRegistry {
+    pub fn apply(
+        &mut self,
+        name: String,
+        mode: u8,
+        prefix: String,
+        suffix: String,
+        color: i32,
+        entities: Vec<String>,
+    ) {
+        match mode {
+            0 => {
+                // Create team
+                self.teams.insert(name.clone(), VanillaTeam { prefix, suffix, color });
+                for e in entities {
+                    self.member_to_team.insert(e, name.clone());
+                }
+            }
+            1 => {
+                // Remove team
+                self.teams.remove(&name);
+                self.member_to_team.retain(|_, t| t != &name);
+            }
+            2 => {
+                // Update team metadata
+                if let Some(t) = self.teams.get_mut(&name) {
+                    t.prefix = prefix;
+                    t.suffix = suffix;
+                    t.color = color;
+                }
+            }
+            3 => {
+                // Add entities to team
+                for e in entities {
+                    self.member_to_team.insert(e, name.clone());
+                }
+            }
+            4 => {
+                // Remove entities from team
+                for e in entities {
+                    if self.member_to_team.get(&e).map(|t| t == &name).unwrap_or(false) {
+                        self.member_to_team.remove(&e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Format a player's display name with their Vanilla team color code, prefix, and suffix.
+    #[allow(dead_code)]
+    pub fn format_name(&self, raw_name: &str) -> String {
+        let Some(team_name) = self.member_to_team.get(raw_name) else {
+            return raw_name.to_owned();
+        };
+        let Some(team) = self.teams.get(team_name) else {
+            return raw_name.to_owned();
+        };
+        let code = match team.color {
+            0..=9 => char::from(b'0' + team.color as u8),
+            10..=15 => char::from(b'a' + (team.color - 10) as u8),
+            _ => 'f',
+        };
+        format!("§{code}{}{raw_name}{}§r", team.prefix, team.suffix)
+    }
+}
+
+// ─────────────────────────── 2. World Border (0x25 / 0x51) ───────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct WorldBorderState {
+    pub center_x: f64,
+    pub center_z: f64,
+    pub diameter: f64,
+    pub target_diameter: f64,
+    pub warning_blocks: f64,
+    pub active: bool,
+}
+
+impl Default for WorldBorderState {
+    fn default() -> Self {
+        Self {
+            center_x: 0.0,
+            center_z: 0.0,
+            diameter: 59_999_968.0,
+            target_diameter: 59_999_968.0,
+            warning_blocks: 5.0,
+            active: false,
+        }
+    }
+}
+
+impl WorldBorderState {
+    pub fn init(&mut self, x: f64, z: f64, old_d: f64, new_d: f64, warning_blocks: i32) {
+        self.center_x = x;
+        self.center_z = z;
+        self.diameter = old_d.max(1.0);
+        self.target_diameter = new_d.max(1.0);
+        self.warning_blocks = warning_blocks.max(1) as f64;
+        self.active = new_d < 50_000_000.0;
+    }
+
+    pub fn set_size(&mut self, d: f64) {
+        self.diameter = d.max(1.0);
+        self.target_diameter = d.max(1.0);
+        self.active = d < 50_000_000.0;
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        if (self.diameter - self.target_diameter).abs() > 0.01 {
+            let alpha = (dt as f64 * 0.5).clamp(0.0, 1.0);
+            self.diameter += (self.target_diameter - self.diameter) * alpha;
+        }
+    }
+
+    /// Distance from `(px, pz)` to the nearest world border edge (negative if outside).
+    pub fn distance_to_edge(&self, px: f64, pz: f64) -> f64 {
+        let half = self.diameter * 0.5;
+        let dx = half - (px - self.center_x).abs();
+        let dz = half - (pz - self.center_z).abs();
+        dx.min(dz)
+    }
+
+    /// Vanilla red vignette intensity `0.0..=1.0` as the player nears the world border.
+    pub fn warning_intensity(&self, px: f64, pz: f64) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let dist = self.distance_to_edge(px, pz);
+        if dist >= self.warning_blocks {
+            0.0
+        } else {
+            ((self.warning_blocks - dist) / self.warning_blocks).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    /// Append 3D vertical wall wireframe segments for nearby world border edges.
+    pub fn append_border_lines(&self, out: &mut Vec<[f32; 3]>, player_pos: [f32; 3]) {
+        if !self.active {
+            return;
+        }
+        let half = (self.diameter * 0.5) as f32;
+        let cx = self.center_x as f32;
+        let cz = self.center_z as f32;
+        let min_x = cx - half;
+        let max_x = cx + half;
+        let min_z = cz - half;
+        let max_z = cz + half;
+        let y0 = (player_pos[1] - 32.0).max(-64.0);
+        let y1 = (player_pos[1] + 48.0).min(320.0);
+        let span = 48.0f32;
+
+        // Draw vertical pillars every 4 blocks along any border edge within 64 blocks of the player
+        let mut draw_x_wall = |wx: f32| {
+            if (player_pos[0] - wx).abs() < 64.0 {
+                let z_start = (player_pos[2] - span).max(min_z);
+                let z_end = (player_pos[2] + span).min(max_z);
+                let mut z = (z_start / 4.0).floor() * 4.0;
+                while z <= z_end {
+                    out.push([wx, y0, z]);
+                    out.push([wx, y1, z]);
+                    z += 4.0;
+                }
+                let mut y = (y0 / 4.0).floor() * 4.0;
+                while y <= y1 {
+                    out.push([wx, y, z_start]);
+                    out.push([wx, y, z_end]);
+                    y += 4.0;
+                }
+            }
+        };
+        draw_x_wall(min_x);
+        draw_x_wall(max_x);
+
+        let mut draw_z_wall = |wz: f32| {
+            if (player_pos[2] - wz).abs() < 64.0 {
+                let x_start = (player_pos[0] - span).max(min_x);
+                let x_end = (player_pos[0] + span).min(max_x);
+                let mut x = (x_start / 4.0).floor() * 4.0;
+                while x <= x_end {
+                    out.push([x, y0, wz]);
+                    out.push([x, y1, wz]);
+                    x += 4.0;
+                }
+                let mut y = (y0 / 4.0).floor() * 4.0;
+                while y <= y1 {
+                    out.push([x_start, y, wz]);
+                    out.push([x_end, y, wz]);
+                    y += 4.0;
+                }
+            }
+        };
+        draw_z_wall(min_z);
+        draw_z_wall(max_z);
+    }
+}
+
+// ─────────────────────────── 3. Java F3+2 Frame-Time Graph ───────────────────────────
+
+pub struct FrameTimeGraph {
+    samples_ms: VecDeque<f32>,
+    pub visible: bool,
+}
+
+impl Default for FrameTimeGraph {
+    fn default() -> Self {
+        Self {
+            samples_ms: VecDeque::with_capacity(128),
+            visible: false,
+        }
+    }
+}
+
+impl FrameTimeGraph {
+    pub fn push_dt(&mut self, dt_secs: f32) {
+        let ms = (dt_secs * 1000.0).clamp(0.1, 100.0);
+        if self.samples_ms.len() >= 120 {
+            self.samples_ms.pop_front();
+        }
+        self.samples_ms.push_back(ms);
+    }
+
+    /// Render classic Vanilla Java `F3 + 2` bottom-left frame-time bar chart.
+    pub fn append_hud(&self, out: &mut Vec<HudVertex>, aspect: f32) {
+        if !self.visible || self.samples_ms.is_empty() {
+            return;
+        }
+        let safe_aspect = aspect.max(0.5);
+        let x0 = -0.97;
+        let y0 = -0.97;
+        let w = 0.62;
+        let h = 0.24;
+        push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.72]);
+        // 60 FPS (16.6ms) reference line
+        let line_60_y = y0 + (16.67 / 50.0) * h;
+        push_rect(out, x0, line_60_y, x0 + w, line_60_y + 0.003, [0.45, 0.90, 0.45, 0.65]);
+
+        let bar_w = w / 120.0;
+        let mut sum = 0.0f32;
+        for (i, &ms) in self.samples_ms.iter().enumerate() {
+            sum += ms;
+            let frac = (ms / 50.0).clamp(0.02, 1.0);
+            let col = if ms <= 16.7 {
+                [0.24, 0.88, 0.34, 0.92]
+            } else if ms <= 33.3 {
+                [0.95, 0.82, 0.20, 0.92]
+            } else {
+                [0.92, 0.22, 0.20, 0.95]
+            };
+            let bx0 = x0 + i as f32 * bar_w;
+            push_rect(out, bx0, y0, bx0 + bar_w * 0.92, y0 + frac * h, col);
+        }
+        let avg = sum / self.samples_ms.len() as f32;
+        draw_text_left(
+            out,
+            &format!("F3+2 AVG {avg:.1}MS ({:.0} FPS)", 1000.0 / avg.max(0.1)),
+            x0 + 0.01,
+            y0 + h + 0.018,
+            0.0040,
+            safe_aspect,
+            [0.92, 0.96, 0.98, 0.96],
+        );
+    }
+}
+
+// ─────────────────────────── 4. Vanilla Keybinds & Sound Mixer ───────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct KeybindConfig {
+    pub forward: String,
+    pub back: String,
+    pub left: String,
+    pub right: String,
+    pub jump: String,
+    pub sneak: String,
+    pub sprint: String,
+    pub inventory: String,
+    pub drop: String,
+    pub swap_offhand: String,
+    pub chat: String,
+    pub perspective: String,
+    pub screenshot: String,
+    pub hide_hud: String,
+}
+
+impl Default for KeybindConfig {
+    fn default() -> Self {
+        Self {
+            forward: "KeyW".to_owned(),
+            back: "KeyS".to_owned(),
+            left: "KeyA".to_owned(),
+            right: "KeyD".to_owned(),
+            jump: "Space".to_owned(),
+            sneak: "ShiftLeft".to_owned(),
+            sprint: "ControlLeft".to_owned(),
+            inventory: "KeyE".to_owned(),
+            drop: "KeyQ".to_owned(),
+            swap_offhand: "KeyF".to_owned(),
+            chat: "KeyT".to_owned(),
+            perspective: "F5".to_owned(),
+            screenshot: "F2".to_owned(),
+            hide_hud: "F1".to_owned(),
+        }
+    }
+}
+
+impl KeybindConfig {
+    pub fn load(path: &Path) -> Self {
+        let mut cfg = Self::default();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return cfg;
+        };
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let val = v.trim().to_owned();
+            if val.is_empty() { continue; }
+            match k.trim() {
+                "forward" => cfg.forward = val,
+                "back" => cfg.back = val,
+                "left" => cfg.left = val,
+                "right" => cfg.right = val,
+                "jump" => cfg.jump = val,
+                "sneak" => cfg.sneak = val,
+                "sprint" => cfg.sprint = val,
+                "inventory" => cfg.inventory = val,
+                "drop" => cfg.drop = val,
+                "swap_offhand" => cfg.swap_offhand = val,
+                "chat" => cfg.chat = val,
+                "perspective" => cfg.perspective = val,
+                "screenshot" => cfg.screenshot = val,
+                "hide_hud" => cfg.hide_hud = val,
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    #[allow(dead_code)]
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "forward={}\nback={}\nleft={}\nright={}\njump={}\nsneak={}\nsprint={}\ninventory={}\ndrop={}\nswap_offhand={}\nchat={}\nperspective={}\nscreenshot={}\nhide_hud={}\n",
+            self.forward, self.back, self.left, self.right, self.jump, self.sneak, self.sprint,
+            self.inventory, self.drop, self.swap_offhand, self.chat, self.perspective, self.screenshot, self.hide_hud
+        );
+        let _ = std::fs::write(path, body);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub enum SoundCategory {
+    Master,
+    Music,
+    Blocks,
+    Hostile,
+    Players,
+    Ui,
+}
+
+#[derive(Clone, Debug)]
+pub struct SoundMixerConfig {
+    pub master: f32,
+    pub music: f32,
+    pub blocks: f32,
+    pub hostile: f32,
+    pub players: f32,
+    pub ui: f32,
+}
+
+impl Default for SoundMixerConfig {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            music: 0.65,
+            blocks: 1.0,
+            hostile: 1.0,
+            players: 1.0,
+            ui: 0.9,
+        }
+    }
+}
+
+impl SoundMixerConfig {
+    /// Compute Vanilla 3D distance-attenuated gain (16-block rolloff radius).
+    pub fn gain_3d(&self, cat: SoundCategory, listener: [f32; 3], src: [f32; 3], base_vol: f32) -> f32 {
+        let cat_vol = match cat {
+            SoundCategory::Master => 1.0,
+            SoundCategory::Music => self.music,
+            SoundCategory::Blocks => self.blocks,
+            SoundCategory::Hostile => self.hostile,
+            SoundCategory::Players => self.players,
+            SoundCategory::Ui => self.ui,
+        };
+        let dx = src[0] - listener[0];
+        let dy = src[1] - listener[1];
+        let dz = src[2] - listener[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let max_dist = (16.0 * base_vol.max(1.0)).max(16.0);
+        let atten = (1.0 - dist / max_dist).clamp(0.0, 1.0);
+        (self.master * cat_vol * base_vol * atten).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn team_registry_formats_colored_prefix_and_suffix() {
+        let mut reg = TeamRegistry::default();
+        reg.apply("red".into(), 0, "[RED] ".into(), " *".into(), 12, vec!["Alex".into()]);
+        assert_eq!(reg.format_name("Alex"), "§c[RED] Alex *§r");
+        assert_eq!(reg.format_name("Steve"), "Steve");
+    }
+
+    #[test]
+    fn world_border_warning_scales_near_edge() {
+        let mut wb = WorldBorderState::default();
+        wb.init(0.0, 0.0, 100.0, 100.0, 10);
+        assert_eq!(wb.warning_intensity(0.0, 0.0), 0.0);
+        assert!((wb.warning_intensity(45.0, 0.0) - 0.5).abs() < 0.01);
+        assert_eq!(wb.warning_intensity(55.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn sound_mixer_3d_rolloff_decays_to_zero_at_16_blocks() {
+        let mix = SoundMixerConfig::default();
+        assert!((mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [0.0; 3], 1.0) - 1.0).abs() < 1e-4);
+        assert_eq!(mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [20.0, 0.0, 0.0], 1.0), 0.0);
+    }
+}

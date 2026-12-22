@@ -1,0 +1,82 @@
+//! 3D-to-2D screen-space projected floating nametags above remote players & entities.
+//!
+//! Projects `(x, y + 2.18, z)` through the active `Camera::view_proj`, culls behind-camera
+//! or >32-block entities, and renders with edition-authentic Java vs. Bedrock pill styling.
+
+use glam::{Mat4, Vec4};
+
+use crate::renderer::HudVertex;
+use crate::ui::font::{draw_text_centered, push_rect};
+use crate::ui::theme::UiTheme;
+
+#[derive(Clone, Debug)]
+pub struct NametagEntry {
+    pub world_pos: [f32; 3],
+    pub label: String,
+    pub sneaking: bool,
+}
+
+/// Project & render floating nametags directly into `top_out` HUD vertices.
+pub fn append_floating_nametags(
+    out: &mut Vec<HudVertex>,
+    aspect: f32,
+    view_proj: Mat4,
+    cam_pos: [f32; 3],
+    tags: &[NametagEntry],
+    theme: UiTheme,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    let safe_aspect = aspect.max(0.5);
+
+    for tag in tags {
+        if tag.label.is_empty() {
+            continue;
+        }
+        let dx = tag.world_pos[0] - cam_pos[0];
+        let dy = tag.world_pos[1] - cam_pos[1];
+        let dz = tag.world_pos[2] - cam_pos[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq > 32.0 * 32.0 || dist_sq < 0.25 {
+            continue;
+        }
+        let dist = dist_sq.sqrt();
+
+        let clip = view_proj
+            * Vec4::new(
+                tag.world_pos[0],
+                tag.world_pos[1] + 2.18,
+                tag.world_pos[2],
+                1.0,
+            );
+        if clip.w <= 0.1 {
+            continue;
+        }
+        let nx = clip.x / clip.w;
+        let ny = clip.y / clip.w;
+        if nx.abs() > 0.96 || ny.abs() > 0.94 {
+            continue;
+        }
+
+        // Subtle distance scaling clamped so far tags stay readable
+        let scale = (0.0046 * (6.0 / dist.max(3.0)).clamp(0.68, 1.08)).clamp(0.0030, 0.0050);
+        let text = tag.label.to_ascii_uppercase();
+        let char_w = (scale * 6.0) / safe_aspect;
+        let pad_x = 0.012 / safe_aspect;
+        let half_w = (text.len() as f32 * char_w) * 0.5 + pad_x;
+        let half_h = scale * 4.8 + 0.006;
+
+        let alpha_mult = if tag.sneaking { 0.35 } else { 1.0 };
+        let bg_col = match theme {
+            // Java Edition: classic 25% black translucent nametag backdrop
+            UiTheme::Java => [0.0, 0.0, 0.0, 0.28 * alpha_mult],
+            // Bedrock Edition: higher-contrast dark slate gamertag pill
+            UiTheme::Bedrock => [0.05, 0.07, 0.10, 0.48 * alpha_mult],
+        };
+        let txt_col = [0.96, 0.97, 1.0, 0.96 * alpha_mult];
+
+        push_rect(out, nx - half_w, ny - half_h, nx + half_w, ny + half_h, bg_col);
+        draw_text_centered(out, &text, nx, ny, scale, safe_aspect, txt_col);
+    }
+}

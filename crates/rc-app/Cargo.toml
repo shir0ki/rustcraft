@@ -1,0 +1,53 @@
+[package]
+name = "rc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rc_app"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rc-app"
+path = "src/main.rs"
+
+[features]
+# Core RustCraft builds clean with zero OptiFine code included by default.
+# Enable optional OptiFine-inspired features & UI with: cargo run --features optifine
+default = []
+optifine = []
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+glam = "0.29"
+png = "0.17"
+pollster = "0.4"
+rayon = "1"
+rc-auth = { path = "../rc-auth" }
+rc-mesh = { path = "../rc-mesh" }
+rc-proto = { path = "../rc-proto" }
+rc-sim = { path = "../rc-sim" }
+rc-world = { path = "../rc-world" }
+rc-data = { path = "../rc-data" }
+rodio = { version = "0.20", default-features = false, features = ["vorbis", "wav"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+wgpu = "24"
+winit = "0.30"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[package.metadata.android]
+package = "com.rustcraft.client"
+build_targets = ["aarch64-linux-android"]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "RustCraft"

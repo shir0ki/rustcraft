@@ -1,0 +1,17 @@
+# Build outputs
+target/
+bin/
+
+# Local runtime files, saves & user config
+*.world
+rustcraft.cfg
+assets/minecraft.jar
+assets/blocks.json
+assets/sounds/
+assets/music/
+assets/indexes/
+assets/objects/
+*.part
+
+# Optional local-only third-party-inspired extension (excluded from public repo)
+crates/rc-app/src/optifine/

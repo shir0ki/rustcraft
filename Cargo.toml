@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rc-proto",
+    "crates/rc-auth",
+    "crates/rc-world",
+    "crates/rc-data",
+    "crates/rc-mesh",
+    "crates/rc-sim",
+    "crates/rc-app",
+]
+
+[workspace.package]
+version = "26.4.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+authors = ["shir0ki", "Antigravity (Google DeepMind)"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

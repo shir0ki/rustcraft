@@ -1,0 +1,22 @@
+[package]
+name = "rc-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Optional latest MC 26.4 integration (requires Rust Nightly + cmake for aws-lc-sys):
+# Enable with: cargo check -p rc-proto --features azalea
+azalea-protocol = { version = "0.17.0", default-features = false, features = ["connecting", "online-mode"], optional = true }
+bytes = "1"
+flate2 = "1"
+base64 = "0.22"
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rand = "0.8"
+webrtc = "0.12"
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "macros", "time"] }
+
+[features]
+default = []
+azalea = ["dep:azalea-protocol"]

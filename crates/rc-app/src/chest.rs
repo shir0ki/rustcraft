@@ -1,0 +1,89 @@
+//! Per-coordinate 27-slot vanilla Chest storage container.
+
+use std::collections::HashMap;
+
+use crate::inventory::{ItemStack, PlayerInventory};
+
+pub struct ChestStore {
+    chests: HashMap<[i32; 3], [Option<ItemStack>; 27]>,
+    pub active_pos: Option<[i32; 3]>,
+}
+
+impl ChestStore {
+    pub fn new() -> Self {
+        Self {
+            chests: HashMap::new(),
+            active_pos: None,
+        }
+    }
+
+    /// Pre-populate the starter cottage chest with survival essentials.
+    pub fn seed_starter_chest(&mut self, pos: [i32; 3], inv: &PlayerInventory) {
+        let mut slots: [Option<ItemStack>; 27] = std::array::from_fn(|_| None);
+        let starter_loot = [
+            ("iron_pickaxe", 1),
+            ("diamond_sword", 1),
+            ("torch", 32),
+            ("cooked_beef", 16),
+            ("apple", 8),
+            ("coal", 24),
+            ("raw_iron", 16),
+            ("diamond", 4),
+            ("glowstone", 8),
+            ("potion_speed", 2),
+            ("bow", 1),
+            ("red_bed", 1),
+            ("redstone_torch", 8),
+            ("redstone", 32),
+            ("redstone_lamp", 8),
+            ("lever", 4),
+            ("oak_door", 4),
+            ("diamond_chestplate", 1),
+            ("diamond_helmet", 1),
+            ("diamond_leggings", 1),
+            ("diamond_boots", 1),
+            ("enchanting_table", 1),
+            ("obsidian", 16),
+        ];
+        for (i, (id, count)) in starter_loot.iter().enumerate() {
+            if let Some(cat_idx) = inv.find_catalog_idx(id) {
+                slots[i] = Some(ItemStack { catalog_idx: cat_idx, count: *count });
+            }
+        }
+        self.chests.insert(pos, slots);
+    }
+
+    pub fn open(&mut self, pos: [i32; 3]) {
+        self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        self.active_pos = Some(pos);
+    }
+
+    pub fn active_slots(&self) -> Option<&[Option<ItemStack>; 27]> {
+        let pos = self.active_pos?;
+        self.chests.get(&pos)
+    }
+
+    /// Move the currently selected hotbar stack into the open chest.
+    pub fn store_selected(&mut self, inv: &mut PlayerInventory) -> Option<String> {
+        let pos = self.active_pos?;
+        let stack = inv.hotbar[inv.selected_slot].clone()?;
+        let slots = self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        let empty_idx = slots.iter().position(|s| s.is_none())?;
+        let name = inv.catalog[stack.catalog_idx].name;
+        slots[empty_idx] = Some(stack);
+        inv.hotbar[inv.selected_slot] = None;
+        Some(format!("STORED {}", name.to_ascii_uppercase()))
+    }
+
+    /// Take an item stack from chest slot `slot_idx` into the player's inventory.
+    pub fn take_slot(&mut self, slot_idx: usize, inv: &mut PlayerInventory) -> Option<String> {
+        let pos = self.active_pos?;
+        let slots = self.chests.get_mut(&pos)?;
+        let stack = slots.get_mut(slot_idx)?.take()?;
+        let def = &inv.catalog[stack.catalog_idx];
+        let name = def.name;
+        let id = def.id;
+        inv.give_item(id, stack.count);
+        Some(format!("TOOK {}X {}", stack.count, name.to_ascii_uppercase()))
+    }
+}

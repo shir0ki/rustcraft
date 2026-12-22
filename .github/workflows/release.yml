@@ -1,0 +1,78 @@
+name: RustCraft Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: rc-app.exe
+          - label: windows-aarch64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bin: rc-app.exe
+          - label: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin: rc-app
+          - label: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            bin: rc-app
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: rc-app
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: rc-app
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux graphics/windowing dev headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxkbcommon-dev
+
+      - name: Run workspace unit tests (host)
+        if: matrix.label != 'windows-aarch64'
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p rc-app --target ${{ matrix.target }}
+
+      - name: Stage release package
+        shell: bash
+        run: |
+          STAGE="dist/rustcraft-${{ matrix.label }}"
+          mkdir -p "$STAGE/bin/${{ matrix.label }}" "$STAGE/assets"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/bin/${{ matrix.label }}/"
+          cp assets/README.txt "$STAGE/assets/"
+          cp README.md run.sh run.ps1 "$STAGE/"
+          chmod +x "$STAGE/run.sh" || true
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustcraft-${{ matrix.label }}
+          path: dist/rustcraft-${{ matrix.label }}
