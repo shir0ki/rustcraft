@@ -7,6 +7,7 @@
 //! and provides ray-AABB hit testing for C2S `Interact` (attack/interact).
 
 use std::collections::HashMap;
+use rc_sim::entity_interp::{EntityAnimPose, EntityAnimState, EntityPoseFlags, RemoteEntityTrack};
 
 #[derive(Clone, Debug)]
 pub struct Entity {
@@ -32,6 +33,12 @@ pub struct Entity {
     pub demo_orbit: Option<DemoOrbit>,
     pub metadata_flags: u8,
     pub equipment: [i32; 6],
+    /// 3-tick Vanilla smooth interpolation track for remote 20Hz server updates.
+    pub track: RemoteEntityTrack,
+    /// Framerate-independent articulated limb & posture state machine.
+    pub anim_state: EntityAnimState,
+    /// Latest computed skeletal animation pose.
+    pub anim_pose: EntityAnimPose,
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +79,12 @@ impl EntityStore {
                 walk_phase: 0.0,
                 swing_timer: 0.0,
                 hurt_flash: 0.0,
-                demo_orbit: None, metadata_flags: 0, equipment: [0; 6],
+                demo_orbit: None,
+                metadata_flags: 0,
+                equipment: [0; 6],
+                track: RemoteEntityTrack::new([x, y, z], 0.0, 0.0, 0.0),
+                anim_state: EntityAnimState::default(),
+                anim_pose: EntityAnimPose::default(),
             },
         );
     }
@@ -112,6 +124,9 @@ impl EntityStore {
                     speed,
                     angle: phase,
                 }),
+                track: RemoteEntityTrack::new(p, 0.0, 0.0, 0.0),
+                anim_state: EntityAnimState::default(),
+                anim_pose: EntityAnimPose::default(),
             },
         );
     }
@@ -119,24 +134,16 @@ impl EntityStore {
     pub fn move_to(&mut self, id: i32, x: f64, y: f64, z: f64) {
         if let Some(ent) = self.entities.get_mut(&id) {
             let dx = x - ent.target_pos[0];
-            let dy = y - ent.target_pos[1];
             let dz = z - ent.target_pos[2];
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            if dist_sq > 64.0 {
-                // Large teleport (>8 blocks): snap immediately instead of sliding across the world.
-                ent.pos = [x, y, z];
-                ent.prev_pos = [x, y, z];
-                ent.target_pos = [x, y, z];
-                ent.interp_t = 1.0;
-            } else {
-                ent.prev_pos = ent.pos;
-                ent.target_pos = [x, y, z];
-                ent.interp_t = 0.0;
-                let horiz = (dx * dx + dz * dz).sqrt();
-                if horiz > 0.002 {
-                    ent.target_yaw = (dx as f32).atan2(dz as f32);
-                }
+            let horiz = (dx * dx + dz * dz).sqrt();
+            if horiz > 0.002 {
+                ent.target_yaw = (dx as f32).atan2(dz as f32);
             }
+            ent.prev_pos = ent.pos;
+            ent.target_pos = [x, y, z];
+            ent.interp_t = 0.0;
+            let yaw_deg = ent.target_yaw.to_degrees();
+            ent.track.push_server_update([x, y, z], yaw_deg, 0.0, Some(yaw_deg));
         }
     }
 
@@ -151,6 +158,8 @@ impl EntityStore {
             if horiz > 0.002 {
                 ent.target_yaw = (dx as f32).atan2(dz as f32);
             }
+            let yaw_deg = ent.target_yaw.to_degrees();
+            ent.track.push_server_update(ent.target_pos, yaw_deg, 0.0, Some(yaw_deg));
         }
     }
 
@@ -163,8 +172,14 @@ impl EntityStore {
     pub fn trigger_animation(&mut self, id: i32, animation: u8) {
         if let Some(ent) = self.entities.get_mut(&id) {
             match animation {
-                0 | 3 => ent.swing_timer = 1.0, // Main / offhand swing
-                1 => ent.hurt_flash = 0.45,     // Legacy hurt flash
+                0 | 3 => {
+                    ent.swing_timer = 1.0; // Main / offhand swing
+                    ent.anim_state.trigger_swing();
+                }
+                1 => {
+                    ent.hurt_flash = 0.45; // Legacy hurt flash
+                    ent.anim_state.trigger_hurt();
+                }
                 _ => {}
             }
         }
@@ -189,17 +204,14 @@ impl EntityStore {
     pub fn trigger_hurt(&mut self, id: i32) {
         if let Some(ent) = self.entities.get_mut(&id) {
             ent.hurt_flash = 0.45;
+            ent.anim_state.trigger_hurt();
         }
     }
 
     /// Advance 60+ FPS interpolation, demo orbits, and animation timers.
     pub fn step_demo(&mut self, dt: f32) {
-        // ~75 ms smoothing window (1.5 vanilla ticks) keeps motion silky without noticeable lag.
-        let interp_rate = 1.0 / 0.075;
         for ent in self.entities.values_mut() {
-            ent.swing_timer = (ent.swing_timer - dt * 4.0).max(0.0);
-            ent.hurt_flash = (ent.hurt_flash - dt).max(0.0);
-
+            let prev = ent.pos;
             if let Some(orb) = ent.demo_orbit.as_mut() {
                 orb.angle += orb.speed * dt;
                 let nx = orb.center[0] + orb.radius * (orb.angle as f64).cos();
@@ -211,36 +223,30 @@ impl EntityStore {
                 ent.pos[0] = nx;
                 ent.pos[2] = nz;
                 ent.target_pos = ent.pos;
-                ent.walk_phase += dt * 4.5;
-            } else if ent.interp_t < 1.0 {
-                let prev = ent.pos;
-                ent.interp_t = (ent.interp_t + dt * interp_rate).min(1.0);
-                let t = ent.interp_t as f64;
-                ent.pos[0] = ent.prev_pos[0] + (ent.target_pos[0] - ent.prev_pos[0]) * t;
-                ent.pos[1] = ent.prev_pos[1] + (ent.target_pos[1] - ent.prev_pos[1]) * t;
-                ent.pos[2] = ent.prev_pos[2] + (ent.target_pos[2] - ent.prev_pos[2]) * t;
-
-                let step_dx = ent.pos[0] - prev[0];
-                let step_dz = ent.pos[2] - prev[2];
-                let step_dist = (step_dx * step_dx + step_dz * step_dz).sqrt() as f32;
-                if step_dist > 0.0005 {
-                    ent.walk_phase += step_dist * 3.8;
-                }
-
+            } else {
+                let tr = ent.track.advance(dt);
+                ent.pos = tr.pos;
+                ent.yaw = tr.yaw.to_radians();
             }
-            if ent.interp_t >= 0.0 {
-                // Shortest-angle yaw smoothing runs until aligned even after position interpolation finishes.
-                let mut dyaw = ent.target_yaw - ent.yaw;
-                while dyaw > std::f32::consts::PI {
-                    dyaw -= std::f32::consts::TAU;
-                }
-                while dyaw < -std::f32::consts::PI {
-                    dyaw += std::f32::consts::TAU;
-                }
-                if dyaw.abs() > 0.001 {
-                    ent.yaw += dyaw * (dt * 14.0).clamp(0.0, 1.0);
-                }
-            }
+
+            let step_dx = ent.pos[0] - prev[0];
+            let step_dz = ent.pos[2] - prev[2];
+            let horiz_speed_bps = if dt > 1e-5 {
+                ((step_dx * step_dx + step_dz * step_dz).sqrt() as f32) / dt
+            } else {
+                0.0
+            };
+            let flags = EntityPoseFlags {
+                crouching: (ent.metadata_flags & 0x02) != 0,
+                sprinting: (ent.metadata_flags & 0x08) != 0,
+                swimming: (ent.metadata_flags & 0x10) != 0,
+                elytra_flying: (ent.metadata_flags & 0x80) != 0,
+                on_ground: true,
+            };
+            ent.anim_pose = ent.anim_state.step(dt, horiz_speed_bps, flags);
+            ent.walk_phase = ent.anim_pose.limb_swing;
+            ent.swing_timer = ent.anim_pose.swing_progress;
+            ent.hurt_flash = ent.anim_pose.hurt_flash * 0.45;
         }
     }
 

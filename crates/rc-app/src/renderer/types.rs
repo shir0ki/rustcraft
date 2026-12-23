@@ -163,6 +163,8 @@ pub struct UiOverlayData<'a> {
     pub ui_theme: crate::ui::theme::UiTheme,
     pub player_xyz: [i32; 3],
     pub dimension_id: u32,
+    pub hand_light_level: u8,
+    pub hand_light_soul: bool,
     pub mp_hud: &'a crate::ui::multiplayer_hud::MultiplayerHudState,
     pub tab_held: bool,
     pub local_username: &'a str,
@@ -256,6 +258,101 @@ pub struct HotbarIcon {
     pub block_faces: Option<crate::inventory::BlockIconFaces>,
 }
 
+pub(super) struct GpuSubMesh {
+    pub(super) vbo: wgpu::Buffer,
+    pub(super) ibo: wgpu::Buffer,
+    pub(super) index_count: u32,
+    pub(super) vbo_bytes: usize,
+}
+
+pub(super) struct GpuSectionEntry {
+    pub(super) instance_buf: wgpu::Buffer,
+    pub(super) opaque: Option<GpuSubMesh>,
+    pub(super) water: Option<GpuSubMesh>,
+}
+
+impl GpuSectionEntry {
+    pub(super) fn from_mesh(
+        device: &wgpu::Device,
+        pos: SectionPos,
+        mesh: &rc_mesh::SectionMesh,
+        biome_tints: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    ) -> Option<Self> {
+        let opaque = Self::build_submesh(device, "sec-opaque", &mesh.vertices, &mesh.indices);
+        let water = Self::build_submesh(device, "sec-water", &mesh.water_vertices, &mesh.water_indices);
+        if opaque.is_none() && water.is_none() {
+            return None;
+        }
+        let (has_tint, g, f, w) = match biome_tints {
+            Some((g, f, w)) => (
+                1.0f32,
+                [g[0], g[1], g[2], 1.0],
+                [f[0], f[1], f[2], 1.0],
+                [w[0], w[1], w[2], 1.0],
+            ),
+            None => (0.0f32, [1.0; 4], [1.0; 4], [1.0; 4]),
+        };
+        let inst = GpuSectionInstance {
+            offset_has_tint: [(pos.x * 16) as f32, (pos.y * 16) as f32, (pos.z * 16) as f32, has_tint],
+            grass_tint: g,
+            foliage_tint: f,
+            water_tint: w,
+        };
+        let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sec-instance"),
+            contents: bytemuck::bytes_of(&inst),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        Some(Self {
+            instance_buf,
+            opaque,
+            water,
+        })
+    }
+
+    fn build_submesh(
+        device: &wgpu::Device,
+        label: &str,
+        verts: &[rc_mesh::PackedVertex],
+        indices: &[u32],
+    ) -> Option<GpuSubMesh> {
+        if verts.is_empty() || indices.is_empty() {
+            return None;
+        }
+        let gpu_verts: Vec<GpuPackedVertex> = verts
+            .iter()
+            .map(|v| GpuPackedVertex {
+                word0: v.word0,
+                word1: v.word1,
+            })
+            .collect();
+        let vbo_bytes = gpu_verts.len() * std::mem::size_of::<GpuPackedVertex>();
+        let vbo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&gpu_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sec-ibo"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Some(GpuSubMesh {
+            vbo,
+            ibo,
+            index_count: indices.len() as u32,
+            vbo_bytes,
+        })
+    }
+
+    #[inline]
+    pub(super) fn vbo_bytes(&self) -> usize {
+        self.opaque.as_ref().map_or(0, |s| s.vbo_bytes)
+            + self.water.as_ref().map_or(0, |s| s.vbo_bytes)
+    }
+}
+
+#[allow(dead_code)]
 pub(super) struct MegaBatch {
     pub(super) vbo: wgpu::Buffer,
     pub(super) ibo: wgpu::Buffer,
@@ -266,6 +363,7 @@ pub(super) struct MegaBatch {
     pub(super) vbo_bytes: usize,
 }
 
+#[allow(dead_code)]
 impl MegaBatch {
     pub(super) fn from_parts(
         device: &wgpu::Device,
@@ -329,6 +427,39 @@ impl MegaBatch {
     }
 
     /// Frustum-culled per-section rendering returning `(visible_sections, total_sections)`.
+    pub(super) fn draw_culled_front_to_back(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frustum: &crate::frustum::Frustum,
+        cam_pos: Vec3,
+    ) -> (usize, usize) {
+        pass.set_vertex_buffer(0, self.vbo.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        pass.set_index_buffer(self.ibo.slice(..), wgpu::IndexFormat::Uint32);
+        let mut ordered: Vec<(f32, &DrawIndexedIndirect)> = Vec::with_capacity(self.draws.len());
+        for (d, &spos) in self.draws.iter().zip(self.section_positions.iter()) {
+            if frustum.intersects_section(spos) {
+                let center = Vec3::new(
+                    spos.x as f32 * 16.0 + 8.0,
+                    spos.y as f32 * 16.0 + 8.0,
+                    spos.z as f32 * 16.0 + 8.0,
+                );
+                ordered.push((center.distance_squared(cam_pos), d));
+            }
+        }
+        ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let visible = ordered.len();
+        for (_, d) in ordered {
+            pass.draw_indexed(
+                d.first_index..d.first_index + d.index_count,
+                d.base_vertex,
+                d.first_instance..d.first_instance + d.instance_count,
+            );
+        }
+        (visible, self.draws.len())
+    }
+
+    #[allow(dead_code)]
     pub(super) fn draw_culled(
         &self,
         pass: &mut wgpu::RenderPass<'_>,

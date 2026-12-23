@@ -544,6 +544,7 @@ pub(super) fn append_touch_hud(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn append_batch(
     pos: SectionPos,
     inst: GpuSectionInstance,

@@ -15,8 +15,38 @@
 //!   - bits 17..=18: tint mode (0 = none, 1 = grass, 2 = foliage, 3 = water)
 //!   - bits 19..=31: reserved (block/sky light)
 
+pub mod async_pool;
+pub mod block_entity_mesh;
 pub mod block_model;
+pub mod blockstate;
+pub mod entity_rig;
+pub mod frustum;
+pub mod item_model;
+pub mod lighting;
 pub mod non_cube;
+pub use async_pool::{PriorityMeshPool, default_worker_count};
+pub use frustum::{
+    FrustumPlanes, SECTION_FRUSTUM_PADDING, sort_opaque_front_to_back,
+    sort_translucent_back_to_front,
+};
+pub use block_entity_mesh::{
+    BlockEntityPart, BlockEntityQuad, BlockFacing, ChestKind, SignKind, build_bed_mesh,
+    build_campfire_mesh, build_chest_mesh, build_enchanting_book_mesh, build_shulker_box_mesh,
+    build_sign_mesh,
+};
+pub use blockstate::{
+    AppliedModelRef, BlockStateDefinition, MultipartCase, MultipartCondition, WeightedModelEntry,
+    hash_block_pos, parse_blockstate_json, resolve_blockstate_quads, select_weighted_model,
+};
+pub use entity_rig::{
+    BoneId, EntityRig, EntityRigKind, ModelPartBox, PX_TO_BLOCK, RigPose, RigQuad,
+    evaluate_rig_quads,
+};
+pub use item_model::{
+    ItemDisplayKind, ItemDisplayTransform, ItemMeshQuad, ItemUseAction, ItemViewContext,
+    MAX_ITEM_TEXTURE_DIM, OPAQUE_ALPHA_THRESHOLD, compute_item_display_transform,
+    extrude_item_texture_rgba,
+};
 
 use rc_world::{BlockRegistry, BlockShape, BlockStateId, BlockTint, SECTION_SIZE, SectionPos, World};
 
@@ -323,57 +353,192 @@ const FACES: [FaceDef; 6] = [
     },
 ];
 
+/// Diagnostic & profiling statistics emitted alongside a built `SectionMesh`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct MeshStats {
+    pub solid_quads: usize,
+    pub translucent_quads: usize,
+    pub culled_faces: usize,
+    pub vertices: usize,
+    pub indices: usize,
+    pub approx_bytes: usize,
+}
+
+const PADDED_DIM: usize = SECTION_SIZE + 2; // 18
+const PADDED_SLICE: usize = PADDED_DIM * PADDED_DIM; // 324
+const PADDED_VOL: usize = PADDED_DIM * PADDED_DIM * PADDED_DIM; // 5832
+
 #[inline]
-fn vertex_ao(side1: bool, side2: bool, corner: bool) -> u32 {
-    if side1 && side2 {
-        0
-    } else {
-        3 - (side1 as u32 + side2 as u32 + corner as u32)
+fn padded_idx(px: usize, py: usize, pz: usize) -> usize {
+    py * PADDED_SLICE + pz * PADDED_DIM + px
+}
+
+/// Populate a stack-allocated 18×18×18 neighborhood (center + 26 neighbors) with at most 27
+/// `World::section` lookups, eliminating ~200k HashMap queries per section in `mesh_section`.
+fn build_padded_neighborhood(
+    world: &World,
+    registry: &BlockRegistry,
+    section_pos: SectionPos,
+    center: &rc_world::ChunkSection,
+) -> ([BlockStateId; PADDED_VOL], [bool; PADDED_VOL]) {
+    let mut blocks = [BlockStateId::AIR; PADDED_VOL];
+    let mut opaque = [false; PADDED_VOL];
+
+    // 1. Center 16×16×16 interior (zero HashMap lookups)
+    for y in 0..SECTION_SIZE {
+        for z in 0..SECTION_SIZE {
+            let row = padded_idx(1, y + 1, z + 1);
+            for x in 0..SECTION_SIZE {
+                let st = center.get(x, y, z);
+                if st != BlockStateId::AIR {
+                    blocks[row + x] = st;
+                    opaque[row + x] = registry.is_opaque(st);
+                }
+            }
+        }
     }
+
+    // 2. 26 neighbor borders (6 faces, 12 edges, 8 corners)
+    for dy in -1i32..=1 {
+        let (py_range, sy_offset) = match dy {
+            -1 => (0..1usize, 15usize),
+            0 => (1..17usize, 0usize),
+            _ => (17..18usize, 0usize),
+        };
+        for dz in -1i32..=1 {
+            let (pz_range, sz_offset) = match dz {
+                -1 => (0..1usize, 15usize),
+                0 => (1..17usize, 0usize),
+                _ => (17..18usize, 0usize),
+            };
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let npos = SectionPos::new(section_pos.x + dx, section_pos.y + dy, section_pos.z + dz);
+                let Some(nsec) = world.section(npos) else {
+                    continue;
+                };
+                if nsec.is_empty() {
+                    continue;
+                }
+                let (px_range, sx_offset) = match dx {
+                    -1 => (0..1usize, 15usize),
+                    0 => (1..17usize, 0usize),
+                    _ => (17..18usize, 0usize),
+                };
+                for py in py_range.clone() {
+                    let sy = if dy == 0 { py - 1 } else { sy_offset };
+                    for pz in pz_range.clone() {
+                        let sz = if dz == 0 { pz - 1 } else { sz_offset };
+                        let base = padded_idx(0, py, pz);
+                        for px in px_range.clone() {
+                            let sx = if dx == 0 { px - 1 } else { sx_offset };
+                            let st = nsec.get(sx, sy, sz);
+                            if st != BlockStateId::AIR {
+                                blocks[base + px] = st;
+                                opaque[base + px] = registry.is_opaque(st);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (blocks, opaque)
+}
+
+#[inline]
+fn is_utility_name(short: &str) -> bool {
+    matches!(
+        short,
+        "enchanting_table"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+            | "campfire"
+            | "soul_campfire"
+    ) || short.ends_with("_trapdoor")
 }
 
 /// Build a culled, AO-lit mesh for `section_pos`.
 pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: SectionPos) -> SectionMesh {
-    let mut mesh = SectionMesh::default();
+    mesh_section_with_stats(world, registry, section_pos).0
+}
+
+/// Build a culled, AO-lit mesh for `section_pos` along with `MeshStats` (solid/translucent quads,
+/// culled face count, and byte footprint).
+pub fn mesh_section_with_stats(
+    world: &World,
+    registry: &BlockRegistry,
+    section_pos: SectionPos,
+) -> (SectionMesh, MeshStats) {
+    mesh_section_with_light_sampler(world, registry, section_pos, world)
+}
+
+/// Build a culled, smooth-lit & AO mesh using an explicit [`lighting::LightSampler`] (e.g. a
+/// snapshotted `LightMap` or server-synced light cache) backed by a per-section `18×18×18`
+/// [`lighting::PaddedLightCache`].
+pub fn mesh_section_with_light_sampler<L: lighting::LightSampler>(
+    world: &World,
+    registry: &BlockRegistry,
+    section_pos: SectionPos,
+    light_sampler: &L,
+) -> (SectionMesh, MeshStats) {
     let Some(section) = world.section(section_pos) else {
-        return mesh;
+        return (SectionMesh::default(), MeshStats::default());
     };
     if section.is_empty() {
-        return mesh;
+        return (SectionMesh::default(), MeshStats::default());
     }
+
+    // Pre-size solid buffers to avoid repeated Vec doubling allocations on typical terrain sections.
+    let mut mesh = SectionMesh {
+        vertices: Vec::with_capacity(1024),
+        indices: Vec::with_capacity(1536),
+        water_vertices: Vec::new(),
+        water_indices: Vec::new(),
+    };
+    let (padded_blocks, padded_opaque) = build_padded_neighborhood(world, registry, section_pos, section);
+    let padded_light = lighting::PaddedLightCache::from_sampler(section_pos, light_sampler);
+    let mut culled_faces = 0usize;
 
     let base_x = section_pos.x * SECTION_SIZE as i32;
     let base_y = section_pos.y * SECTION_SIZE as i32;
     let base_z = section_pos.z * SECTION_SIZE as i32;
 
     for y in 0..SECTION_SIZE {
+        let py = y + 1;
         for z in 0..SECTION_SIZE {
+            let pz = z + 1;
+            let row_idx = padded_idx(1, py, pz);
             for x in 0..SECTION_SIZE {
-                let state = section.get(x, y, z);
+                let state = padded_blocks[row_idx + x];
                 if state == BlockStateId::AIR {
                     continue;
                 }
+                let px = x + 1;
                 let props = registry.get(state);
                 let wx = base_x + x as i32;
                 let wy = base_y + y as i32;
                 let wz = base_z + z as i32;
 
-                let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
-                if matches!(
-                    short,
-                    "enchanting_table"
-                        | "anvil"
-                        | "chipped_anvil"
-                        | "damaged_anvil"
-                        | "cauldron"
-                        | "water_cauldron"
-                        | "lava_cauldron"
-                        | "powder_snow_cauldron"
-                        | "campfire"
-                        | "soul_campfire"
-                ) || short.ends_with("_trapdoor")
+                // Fast-path: skip string comparisons for opaque full cubes (~95% of terrain).
+                let is_utility = if !props.opaque {
+                    let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
+                    is_utility_name(short)
+                } else {
+                    false
+                };
+                if is_utility
                 {
-                    let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                    let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
+                    let (sky_l, blk_l) = padded_light.get(px, py, pz);
                     let blk_l = blk_l.max(props.light_emission);
                     emit_utility_block(
                         &mut mesh.vertices,
@@ -394,7 +559,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                         continue;
                     }
                     BlockShape::WallShelf => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_wall_shelf(
                             &mut mesh.vertices,
@@ -410,7 +575,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                     }
                     BlockShape::CrossPlant => {
                         let (tex_id, direct) = props.tile_for_face(0);
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_cross_quads(
                             &mut mesh.vertices,
@@ -427,7 +592,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                         continue;
                     }
                     BlockShape::Torch => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_torch_column(
                             &mut mesh.vertices,
@@ -443,7 +608,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                     }
                     BlockShape::SlabBottom | BlockShape::SlabTop | BlockShape::Bed => {
                         let is_top = props.shape == BlockShape::SlabTop;
-                        let (sky_l, blk_l) = world.get_light(wx, wy + 1, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py + 1, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_slab(
                             &mut mesh.vertices,
@@ -459,25 +624,25 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                         continue;
                     }
                     BlockShape::Stair => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy + 1, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py + 1, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_stair(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
                         continue;
                     }
                     BlockShape::Door => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_door(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
                         continue;
                     }
                     BlockShape::RedstoneWire => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_flat_layer(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
                         continue;
                     }
                     BlockShape::Fence => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_fence_connected(
                             world,
@@ -498,7 +663,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                     }
                     BlockShape::Portal => {
                         let (tex_id, direct) = props.tile_for_face(0);
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         // Orient thin centered plane along X if adjacent X neighbors are portal/solid, else along Z.
                         let nx_l = world.get_block(wx - 1, wy, wz);
@@ -520,13 +685,13 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                         continue;
                     }
                     BlockShape::Lantern => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         emit_lantern(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
                         continue;
                     }
                     BlockShape::Pane => {
-                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let (sky_l, blk_l) = padded_light.get(px, py, pz);
                         let blk_l = blk_l.max(props.light_emission);
                         let (target_verts, target_indices) = if props.is_translucent {
                             (&mut mesh.water_vertices, &mut mesh.water_indices)
@@ -554,15 +719,32 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                 }
 
                 for (face_idx, face) in FACES.iter().enumerate() {
-                    let nx = wx + face.dir[0];
-                    let ny = wy + face.dir[1];
-                    let nz = wz + face.dir[2];
-                    let neighbor = world.get_block(nx, ny, nz);
+                    let npx = (px as i32 + face.dir[0]) as usize;
+                    let npy = (py as i32 + face.dir[1]) as usize;
+                    let npz = (pz as i32 + face.dir[2]) as usize;
+                    let n_pidx = padded_idx(npx, npy, npz);
+                    let neighbor = padded_blocks[n_pidx];
 
-                    // Cull hidden faces against opaque neighbors or identical translucent blocks.
-                    if registry.is_opaque(neighbor) || (!props.opaque && neighbor == state) {
+                    // Cull hidden faces against opaque neighbors, identical non-opaque states,
+                    // or same-material translucent neighbors (water levels, ice, matching stained glass).
+                    let cull_same_translucent = if props.is_translucent && neighbor != BlockStateId::AIR {
+                        if neighbor == state {
+                            true
+                        } else {
+                            let nprops = registry.get(neighbor);
+                            (props.is_water && nprops.is_water)
+                                || (nprops.is_translucent
+                                    && (props.canonical_state == nprops.canonical_state
+                                        || props.name == nprops.name))
+                        }
+                    } else {
+                        !props.opaque && neighbor == state
+                    };
+                    if padded_opaque[n_pidx] || cull_same_translucent {
+                        culled_faces += 1;
                         continue;
                     }
+
 
                     let (tex_id, direct) = props.tile_for_face(face_idx);
                     let (target_verts, target_indices) = if props.is_translucent {
@@ -571,83 +753,64 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                         (&mut mesh.vertices, &mut mesh.indices)
                     };
                     let v_base = target_verts.len() as u32;
-                    let mut aos = [3u32; 4];
-                    let mut smooth_luma = [0u32; 4];
-                    let (center_sky, center_blk) = world.get_light(nx, ny, nz);
+                    let center_light = padded_light.get(npx, npy, npz);
+                    let mut quad_samples = [lighting::VertexLightSample {
+                        ao: 3,
+                        sky_light: center_light.0,
+                        block_light: center_light.1,
+                    }; 4];
 
                     for (c_idx, corner) in face.corners.iter().enumerate() {
                         let su = if dot_axis(corner, face.u_axis) > 0 { 1 } else { -1 };
                         let sv = if dot_axis(corner, face.v_axis) > 0 { 1 } else { -1 };
 
-                        let s1_pos = (
-                            nx + face.u_axis[0] * su,
-                            ny + face.u_axis[1] * su,
-                            nz + face.u_axis[2] * su,
-                        );
-                        let s2_pos = (
-                            nx + face.v_axis[0] * sv,
-                            ny + face.v_axis[1] * sv,
-                            nz + face.v_axis[2] * sv,
-                        );
-                        let cr_pos = (
-                            nx + face.u_axis[0] * su + face.v_axis[0] * sv,
-                            ny + face.u_axis[1] * su + face.v_axis[1] * sv,
-                            nz + face.u_axis[2] * su + face.v_axis[2] * sv,
-                        );
+                        let s1_px = (npx as i32 + face.u_axis[0] * su) as usize;
+                        let s1_py = (npy as i32 + face.u_axis[1] * su) as usize;
+                        let s1_pz = (npz as i32 + face.u_axis[2] * su) as usize;
 
-                        let s1 = registry.is_opaque(world.get_block(s1_pos.0, s1_pos.1, s1_pos.2));
-                        let s2 = registry.is_opaque(world.get_block(s2_pos.0, s2_pos.1, s2_pos.2));
-                        let cr = registry.is_opaque(world.get_block(cr_pos.0, cr_pos.1, cr_pos.2));
-                        let ao = vertex_ao(s1, s2, cr);
-                        aos[c_idx] = ao;
+                        let s2_px = (npx as i32 + face.v_axis[0] * sv) as usize;
+                        let s2_py = (npy as i32 + face.v_axis[1] * sv) as usize;
+                        let s2_pz = (npz as i32 + face.v_axis[2] * sv) as usize;
 
-                        // 1:1 Vanilla Smooth Lighting: average sky & block light across the
-                        // non-opaque neighbor cells around each vertex (blocking diagonal leak when s1 && s2).
-                        let mut sky_sum = center_sky as u32;
-                        let mut blk_sum = center_blk as u32;
-                        let mut count = 1u32;
-                        if !s1 {
-                            let (sk, bl) = world.get_light(s1_pos.0, s1_pos.1, s1_pos.2);
-                            sky_sum += sk as u32;
-                            blk_sum += bl as u32;
-                            count += 1;
-                        }
-                        if !s2 {
-                            let (sk, bl) = world.get_light(s2_pos.0, s2_pos.1, s2_pos.2);
-                            sky_sum += sk as u32;
-                            blk_sum += bl as u32;
-                            count += 1;
-                        }
-                        if !(s1 && s2) && !cr {
-                            let (sk, bl) = world.get_light(cr_pos.0, cr_pos.1, cr_pos.2);
-                            sky_sum += sk as u32;
-                            blk_sum += bl as u32;
-                            count += 1;
-                        }
-                        let v_sky = ((sky_sum + count / 2) / count).min(15) as u8;
-                        let v_blk = (((blk_sum + count / 2) / count).min(15) as u8).max(props.light_emission);
-                        smooth_luma[c_idx] = v_sky.max(v_blk) as u32;
+                        let cr_px = (npx as i32 + face.u_axis[0] * su + face.v_axis[0] * sv) as usize;
+                        let cr_py = (npy as i32 + face.u_axis[1] * su + face.v_axis[1] * sv) as usize;
+                        let cr_pz = (npz as i32 + face.u_axis[2] * su + face.v_axis[2] * sv) as usize;
+
+                        let s1 = padded_opaque[padded_idx(s1_px, s1_py, s1_pz)];
+                        let s2 = padded_opaque[padded_idx(s2_px, s2_py, s2_pz)];
+                        let cr = padded_opaque[padded_idx(cr_px, cr_py, cr_pz)];
+
+                        let sample = lighting::sample_smooth_vertex_light(
+                            center_light,
+                            s1,
+                            padded_light.get(s1_px, s1_py, s1_pz),
+                            s2,
+                            padded_light.get(s2_px, s2_py, s2_pz),
+                            cr,
+                            padded_light.get(cr_px, cr_py, cr_pz),
+                            props.light_emission,
+                        );
+                        quad_samples[c_idx] = sample;
 
                         target_verts.push(PackedVertex::pack_lit(
                             x as u32 + corner[0],
                             y as u32 + corner[1],
                             z as u32 + corner[2],
                             face_idx as u32,
-                            ao,
+                            sample.ao,
                             c_idx as u32,
                             tex_id,
                             direct,
                             props.tint,
                             false,
-                            v_sky,
-                            v_blk,
+                            sample.sky_light,
+                            sample.block_light,
                         ).with_props_flags(props));
                     }
 
                     // Flip quad diagonal when AO or smooth-light interpolation is anisotropic.
-                    let diag_a = (aos[0] + aos[2]) * 4 + smooth_luma[0] + smooth_luma[2];
-                    let diag_b = (aos[1] + aos[3]) * 4 + smooth_luma[1] + smooth_luma[3];
-                    if diag_a > diag_b {
+                    let quad_light = lighting::QuadLightSamples { corners: quad_samples };
+                    if !quad_light.flip_diagonal() {
                         target_indices.extend_from_slice(&[
                             v_base,
                             v_base + 1,
@@ -672,7 +835,15 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
     }
 
     mesh.shrink_to_fit();
-    mesh
+    let stats = MeshStats {
+        solid_quads: mesh.indices.len() / 6,
+        translucent_quads: mesh.water_indices.len() / 6,
+        culled_faces,
+        vertices: mesh.vertices.len() + mesh.water_vertices.len(),
+        indices: mesh.indices.len() + mesh.water_indices.len(),
+        approx_bytes: mesh.byte_size(),
+    };
+    (mesh, stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1696,11 +1867,11 @@ mod tests {
 
     #[test]
     fn lantern_and_pane_shapes_emit_sub_modes_6_and_7() {
-        let sample = r#"{
+        let sample = r##"{
             "minecraft:air": { "states": [ { "id": 0 } ] },
             "minecraft:lantern": { "states": [ { "id": 1 } ] },
             "minecraft:iron_bars": { "states": [ { "id": 2 } ] }
-        }"#;
+        }"##;
         let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
         assert_eq!(reg.get(rc_world::BlockStateId(1)).shape, BlockShape::Lantern);
         assert_eq!(reg.get(rc_world::BlockStateId(2)).shape, BlockShape::Pane);
@@ -1717,7 +1888,7 @@ mod tests {
 
     #[test]
     fn v72_connected_fences_panes_doors_and_utility_blocks() {
-        let sample = r#"{
+        let sample = r##"{
             "minecraft:air": { "states": [ { "id": 0 } ] },
             "minecraft:stone": { "states": [ { "id": 1 } ] },
             "minecraft:oak_fence": { "states": [ { "id": 2 } ] },
@@ -1725,7 +1896,7 @@ mod tests {
             "minecraft:enchanting_table": { "states": [ { "id": 4 } ] },
             "minecraft:anvil": { "states": [ { "id": 5 } ] },
             "minecraft:cauldron": { "states": [ { "id": 6 } ] }
-        }"#;
+        }"##;
         let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
         let mut world = World::new();
         // Adjacent fence + stone => post (24) + 2 rails (48) = 72 verts for fence + stone faces
@@ -1783,10 +1954,10 @@ mod tests {
 
     #[test]
     fn cross_plant_emits_four_double_sided_quads() {
-        let sample = r#"{
+        let sample = r##"{
             "minecraft:air": { "states": [ { "id": 0 } ] },
             "minecraft:poppy": { "states": [ { "id": 1 } ] }
-        }"#;
+        }"##;
         let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
         let mut world = World::new();
         world.set_block(2, 2, 2, rc_world::blocks::STONE);
@@ -1822,5 +1993,129 @@ mod tests {
         assert!(verts.iter().all(|v| ((v.word0 >> 25) & 3) == 3));
         assert!(verts.iter().any(|v| ((v.word0 >> 23) & 1) == 0));
         assert!(verts.iter().any(|v| ((v.word0 >> 23) & 1) == 1));
+    }
+}
+
+#[cfg(test)]
+mod v76_block_model_tests {
+    use crate::block_model::{
+        parse_raw_block_model_json, resolve_block_model_chain,
+    };
+    use crate::non_cube::build_resolved_model_quads;
+
+    #[test]
+    fn cross_model_inheritance_22_5_rotation_and_uv_mapping() {
+        let base_cross = r##"{
+            "elements": [
+                {
+                    "from": [0.8, 0, 8],
+                    "to": [15.2, 16, 8],
+                    "rotation": { "origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true },
+                    "faces": {
+                        "north": { "uv": [0, 0, 16, 16], "texture": "#cross", "rotation": 270 },
+                        "south": { "uv": [0, 0, 16, 16], "texture": "#cross" }
+                    }
+                }
+            ]
+        }"##;
+        let dandelion = r##"{
+            "parent": "minecraft:block/cross",
+            "textures": { "cross": "minecraft:block/dandelion" }
+        }"##;
+
+        let resolved = resolve_block_model_chain("minecraft:block/dandelion", |id| match id {
+            "minecraft:block/dandelion" => parse_raw_block_model_json(dandelion),
+            "minecraft:block/cross" => parse_raw_block_model_json(base_cross),
+            _ => None,
+        })
+        .expect("dandelion should inherit elements from cross");
+
+        let quads = build_resolved_model_quads(&resolved, [0.0, 64.0, 0.0], 0, [false; 6], |t| {
+            if t == "minecraft:block/dandelion" { 42 } else { 0 }
+        });
+        assert_eq!(quads.len(), 2);
+        assert!(quads.iter().all(|q| q.quad.tile_idx == 42));
+        assert!(quads.iter().all(|q| q.cullface.is_none()));
+        // Verify 45 deg Y element rotation on the north face normal and 270 deg UV rotation
+        let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+        let north_q = quads
+            .iter()
+            .find(|q| (q.quad.normal[0] + inv_s2).abs() < 1e-4 && (q.quad.normal[2] + inv_s2).abs() < 1e-4)
+            .expect("rotated north quad present");
+        assert_eq!(north_q.uvs, [[1.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 1.0]]);
+    }
+}
+
+#[cfg(test)]
+mod v79_perf_culling_tests {
+    use super::*;
+    use rc_world::blocks;
+
+    #[test]
+    fn enclosed_opaque_cube_has_zero_internal_faces_and_reports_stats() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let mut world = World::new();
+        // Solid 3x3x3 stone cube: 27 blocks -> only 9*6 = 54 exterior faces, 27*6 - 54 = 108 internal faces culled
+        for x in 4..7 {
+            for y in 4..7 {
+                for z in 4..7 {
+                    world.set_block(x, y, z, blocks::STONE);
+                }
+            }
+        }
+        let (mesh, stats) = mesh_section_with_stats(&world, &reg, SectionPos::new(0, 0, 0));
+        assert_eq!(stats.solid_quads, 54);
+        assert_eq!(stats.translucent_quads, 0);
+        assert_eq!(stats.culled_faces, 108);
+        assert_eq!(stats.vertices, 54 * 4);
+        assert_eq!(mesh.quad_count(), 54);
+    }
+
+    #[test]
+    fn adjacent_translucent_water_and_glass_cull_internal_faces_and_separate_passes() {
+        let sample = r##"{
+            "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+            "minecraft:water": {
+                "states": [
+                    { "id": 1, "properties": { "level": "0" } },
+                    { "id": 2, "properties": { "level": "1" } }
+                ]
+            },
+            "minecraft:blue_stained_glass": {
+                "states": [
+                    { "id": 3, "default": true }
+                ]
+            },
+            "minecraft:stone": { "states": [{ "id": 4, "default": true }] }
+        }"##;
+        let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(10)).unwrap();
+        let mut world = World::new();
+        // Two adjacent water blocks with DIFFERENT state IDs (level 0 and level 1) must cull shared internal face!
+        world.set_block(2, 2, 2, BlockStateId(1));
+        world.set_block(3, 2, 2, BlockStateId(2));
+        // Two adjacent blue_stained_glass blocks must cull shared internal face and route to translucent pass
+        world.set_block(6, 2, 2, BlockStateId(3));
+        world.set_block(7, 2, 2, BlockStateId(3));
+        // One isolated stone block in solid pass (6 quads)
+        world.set_block(10, 2, 2, BlockStateId(4));
+
+        let (mesh, stats) = mesh_section_with_stats(&world, &reg, SectionPos::new(0, 0, 0));
+        assert_eq!(stats.solid_quads, 6);
+        // 2 water blocks (12 - 2 internal = 10) + 2 stained glass (12 - 2 internal = 10) = 20 translucent quads
+        assert_eq!(stats.translucent_quads, 20);
+        assert_eq!(mesh.water_indices.len() / 6, 20);
+        assert_eq!(stats.culled_faces, 4);
+    }
+
+    #[test]
+    fn cross_section_boundary_culling_uses_padded_neighborhood_accurately() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let mut world = World::new();
+        // Stone at x=15 in section (0,0,0) and adjacent stone at x=16 in section (1,0,0)
+        world.set_block(15, 5, 5, blocks::STONE);
+        world.set_block(16, 5, 5, blocks::STONE);
+        let (_mesh, stats) = mesh_section_with_stats(&world, &reg, SectionPos::new(0, 0, 0));
+        assert_eq!(stats.solid_quads, 5);
+        assert_eq!(stats.culled_faces, 1);
     }
 }

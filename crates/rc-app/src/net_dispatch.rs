@@ -15,6 +15,7 @@ impl App {
         }
 
         let mut dirty_sections = Vec::new();
+        let mut server_lit_cols: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
         for ev in events {
             match ev {
                 NetEvent::Connected { protocol_version } => {
@@ -34,14 +35,34 @@ impl App {
                     for (k, v) in synced.biomes {
                         self.registry_store.register_biome(k, v);
                     }
+                    for (_, entry) in synced.biome_entries {
+                        self.registry_store.register_biome_entry(entry);
+                    }
+                    for (_, entry) in synced.dimension_types {
+                        self.registry_store.register_dimension_type(entry);
+                    }
+                    for entry in synced.enchantments {
+                        self.registry_store.register_enchantment(entry);
+                    }
+                    for entry in synced.damage_types {
+                        self.registry_store.register_damage_type(entry);
+                    }
                     for (tag, ids) in synced.block_tags {
                         self.registry_store.register_tag(tag, ids.into_iter().collect());
                     }
                     for (k, v) in synced.cookies {
                         self.registry_store.store_cookie(k, v);
                     }
-                    if !self.registry_store.biomes.is_empty() {
-                        println!("[reg]   synced {} server biome palettes", self.registry_store.biomes.len());
+                    if !self.registry_store.biomes.is_empty()
+                        || !self.registry_store.dimension_types.is_empty()
+                    {
+                        println!(
+                            "[reg]   synced {} biomes, {} dims, {} enchants, {} damage_types",
+                            self.registry_store.biomes.len(),
+                            self.registry_store.dimension_types.len(),
+                            self.registry_store.enchantments.len(),
+                            self.registry_store.damage_types.len()
+                        );
                     }
                 }
                 NetEvent::ChunkLoaded(chunk) => {
@@ -102,15 +123,45 @@ impl App {
                             if lz == 15 { dirty_sections.push(SectionPos::new(sx, sy, sz + 1)); }
                         }
                     }
-                    WorldEvent::Teleport { x, y, z, yaw, pitch, .. } => {
-                        self.player.pos = SimVec3::new(x, y, z);
-                        self.player.prev_pos = self.player.pos;
-                        self.player.vel = SimVec3::default();
-                        self.fall_peak_y = y;
-                        self.camera.pos = Vec3::new(x as f32, (y + self.player.eye_height) as f32, z as f32);
-                        self.camera.yaw = yaw.to_radians();
-                        self.camera.pitch = pitch.to_radians().clamp(-1.54, 1.54);
-                        self.set_toast(format!("Teleported ({x:.1}, {y:.1}, {z:.1})"));
+                    WorldEvent::Teleport { x, y, z, yaw, pitch, teleport_id } => {
+                        let corr = rc_sim::reconciliation::ServerCorrection {
+                            teleport_id,
+                            x,
+                            y,
+                            z,
+                            vx: 0.0,
+                            vy: 0.0,
+                            vz: 0.0,
+                            yaw,
+                            pitch,
+                            relatives: 0,
+                        };
+                        let outcome = self.reconciliation.apply_server_correction(
+                            &corr,
+                            self.player.pos,
+                            self.player.vel,
+                            self.camera.yaw.to_degrees(),
+                            self.camera.pitch.to_degrees(),
+                        );
+                        let _ = self.reconciliation.take_pending_teleport_confirm();
+                        self.player.pos = outcome.resolved_pos;
+                        self.player.prev_pos = outcome.resolved_pos;
+                        self.player.vel = outcome.resolved_vel;
+                        self.fall_peak_y = outcome.resolved_pos.y;
+                        let smooth = self.reconciliation.smoothed_render_pos(outcome.resolved_pos);
+                        self.camera.pos = Vec3::new(
+                            smooth.x as f32,
+                            (smooth.y + self.player.eye_height) as f32,
+                            smooth.z as f32,
+                        );
+                        self.camera.yaw = outcome.resolved_yaw.to_radians();
+                        self.camera.pitch = outcome.resolved_pitch.to_radians().clamp(-1.54, 1.54);
+                        if outcome.hard_snapped {
+                            self.set_toast(format!(
+                                "Teleported ({:.1}, {:.1}, {:.1})",
+                                outcome.resolved_pos.x, outcome.resolved_pos.y, outcome.resolved_pos.z
+                            ));
+                        }
                     }
                     WorldEvent::Disconnect { reason } => {
                         self.net = None;
@@ -173,14 +224,13 @@ impl App {
                         self.local_entity_id = entity_id;
                     }
                     WorldEvent::ChunkUnload { chunk_x, chunk_z } => {
-                        let removed = self.world.remove_chunk_column(chunk_x, chunk_z);
-                        if !removed.is_empty() {
-                            for sp in removed {
-                                self.mesh_cache.remove(&sp);
-                            }
-                            let snapshot = self.snapshot_meshes();
+                        let removed_count = self.world.unload_chunk_column(chunk_x, chunk_z);
+                        if removed_count > 0 {
+                            self.mesh_cache.retain(|sp, _| sp.x != chunk_x || sp.z != chunk_z);
+                            let mut cols = std::collections::HashSet::with_capacity(1);
+                            cols.insert((chunk_x, chunk_z));
                             if let Some(renderer) = self.renderer.as_mut() {
-                                renderer.upload_meshes_with_biomes(snapshot);
+                                renderer.remove_chunk_columns(&cols);
                             }
                         }
                     }
@@ -359,11 +409,11 @@ impl App {
                         if had_pack {
                             let lang = self.i18n.lang_code.clone();
                             let _ = self.i18n.reload_vanilla_base(&self.assets_root, &lang);
-                            let atlas = assets::load_vanilla_atlas(None);
-                            if let Some(renderer) = self.renderer.as_mut() {
-                                let _ = renderer.hot_reload_atlas(&atlas);
-                            }
-                            self.set_toast("Restored Default Resource Pack");
+                            self.spawn_async_atlas_reload(
+                                None,
+                                None,
+                                "Restored Default Resource Pack".to_owned(),
+                            );
                         }
                     }
                     WorldEvent::CustomPayload { channel, data } => {
@@ -457,11 +507,37 @@ impl App {
                             self.riding_vehicle_id = None;
                         }
                     }
-                    WorldEvent::ChunkLightUpdate { chunk_x, chunk_z, .. } => {
-                        for sy in -4..=20 {
-                            let sp = rc_world::SectionPos::new(chunk_x, sy, chunk_z);
-                            if self.world.section(sp).is_some() {
-                                dirty_sections.push(sp);
+                    WorldEvent::ChunkLightUpdate { chunk_x, chunk_z, light, .. } => {
+                        let min_sec_y = self.dimension.min_section_y();
+                        if let Some(light_data) = light {
+                            let sky_secs = light_data.sky_sections(min_sec_y);
+                            let block_secs = light_data.block_sections(min_sec_y);
+                            self.world.apply_server_chunk_light(
+                                chunk_x,
+                                chunk_z,
+                                &sky_secs,
+                                &block_secs,
+                            );
+                            server_lit_cols.insert((chunk_x, chunk_z));
+                            let mut touched_ys = std::collections::HashSet::new();
+                            for &(sy, _) in &sky_secs {
+                                touched_ys.insert(sy);
+                            }
+                            for &(sy, _) in &block_secs {
+                                touched_ys.insert(sy);
+                            }
+                            for sy in touched_ys {
+                                let sp = rc_world::SectionPos::new(chunk_x, sy, chunk_z);
+                                if self.world.section(sp).is_some() {
+                                    dirty_sections.push(sp);
+                                }
+                            }
+                        } else {
+                            for sy in -4..=20 {
+                                let sp = rc_world::SectionPos::new(chunk_x, sy, chunk_z);
+                                if self.world.section(sp).is_some() {
+                                    dirty_sections.push(sp);
+                                }
                             }
                         }
                     }
@@ -489,6 +565,27 @@ impl App {
                     }
                     WorldEvent::ContainerSetData { property, value, .. } => {
                         self.vanilla_modals.apply_container_property(property, value);
+                        match self.screen {
+                            ScreenState::Furnace => match property {
+                                0 => self.inventory.furnace.burn_remaining = (value.max(0) as f32) / 20.0,
+                                1 => self.inventory.furnace.burn_max = (value.max(1) as f32) / 20.0,
+                                2 => self.inventory.furnace.smelt_progress = (value.max(0) as f32) / 20.0,
+                                3 => self.inventory.furnace.smelt_duration = (value.max(1) as f32) / 20.0,
+                                _ => {}
+                            },
+                            ScreenState::BrewingStand => match property {
+                                0 => {
+                                    let ticks_left = value.clamp(0, 400) as f32;
+                                    self.inventory.brewing_stand.brew_secs =
+                                        (400.0 - ticks_left) / 20.0;
+                                }
+                                1 => {
+                                    self.inventory.brewing_stand.fuel_uses = value.clamp(0, 20) as u8;
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
                     }
                     WorldEvent::MapItemData { map_id, scale, locked, x, z, w, h, data } => {
                         self.map_store.update_map(map_id, scale, locked, x, z, w, h, &data);
@@ -656,11 +753,16 @@ impl App {
             dirty_sections.sort_unstable_by_key(|p| (p.x, p.y, p.z));
             dirty_sections.dedup();
             let has_sky = self.dimension == rc_world::dimension::Dimension::Overworld;
-            if dirty_sections.len() > 24 {
+            let local_light_sections: Vec<SectionPos> = dirty_sections
+                .iter()
+                .copied()
+                .filter(|sp| !server_lit_cols.contains(&(sp.x, sp.z)))
+                .collect();
+            if local_light_sections.len() > 24 && server_lit_cols.is_empty() {
                 self.world.recompute_light_with_sky(&self.registry, has_sky);
-            } else {
+            } else if !local_light_sections.is_empty() {
                 let mut seen_cols: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-                for &sp in &dirty_sections {
+                for &sp in &local_light_sections {
                     if seen_cols.insert((sp.x, sp.z)) {
                         self.world.update_light_around_with_sky(
                             &self.registry,
@@ -672,17 +774,43 @@ impl App {
                     }
                 }
             }
-            for sp in dirty_sections {
-                let mesh = mesh_section(&self.world, &self.registry, sp);
-                if mesh.is_empty() {
-                    self.mesh_cache.remove(&sp);
-                } else {
-                    self.mesh_cache.insert(sp, mesh);
+            let pcx = (self.player.pos.x.floor() as i32).div_euclid(16);
+            let pcy = (self.player.pos.y.floor() as i32).div_euclid(16);
+            let pcz = (self.player.pos.z.floor() as i32).div_euclid(16);
+            self.async_mesher.set_player_focus(SectionPos::new(pcx, pcy, pcz));
+            if dirty_sections.len() >= 8 {
+                let reg_arc = std::sync::Arc::new(self.registry.clone());
+                for sp in dirty_sections {
+                    let window = std::sync::Arc::new(self.world.section_window(sp));
+                    self.async_mesher.submit(sp, window, std::sync::Arc::clone(&reg_arc));
+                }
+            } else {
+                let built: Vec<(SectionPos, SectionMesh)> = dirty_sections
+                    .into_iter()
+                    .map(|sp| (sp, mesh_section(&self.world, &self.registry, sp)))
+                    .collect();
+                for (sp, mesh) in built {
+                    let tints = self.resolve_section_biome_tints(sp);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.upsert_section_mesh(sp, &mesh, tints);
+                    }
+                    if mesh.is_empty() {
+                        self.mesh_cache.remove(&sp);
+                    } else {
+                        self.mesh_cache.insert(sp, mesh);
+                    }
                 }
             }
-            let snapshot = self.snapshot_meshes();
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.upload_meshes_with_biomes(snapshot);
+            // Reclaim far-away chunks, pending mesh jobs & GPU meshes beyond render distance (+2 buffer)
+            let keep_radius = (self.settings.video.render_distance as i32).clamp(6, 32) + 2;
+            self.async_mesher.cancel_outside(pcx, pcz, keep_radius);
+            let unloaded = self.world.unload_chunks_outside(pcx, pcz, keep_radius);
+            if !unloaded.is_empty() {
+                let unloaded_set: std::collections::HashSet<(i32, i32)> = unloaded.into_iter().collect();
+                self.mesh_cache.retain(|sp, _| !unloaded_set.contains(&(sp.x, sp.z)));
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.remove_chunk_columns(&unloaded_set);
+                }
             }
         }
     }

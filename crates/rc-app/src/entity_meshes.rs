@@ -744,20 +744,39 @@ pub(crate) fn append_voxel_humanoid(out: &mut Vec<EntityVertex>, ent: &EntityRen
     let sneak_z = if crouch { 0.08_f32 } else { 0.0_f32 };
     let torso_rot = glam::Mat3::from_rotation_x(sneak_lean);
 
+    let r_arm_rot = glam::Mat3::from_rotation_x(swing + arm_raise + sneak_lean * 0.5);
+    let l_arm_rot = glam::Mat3::from_rotation_x(-swing + arm_raise + sneak_lean * 0.5);
+    let r_leg_rot = glam::Mat3::from_rotation_x(-swing);
+    let l_leg_rot = glam::Mat3::from_rotation_x(swing);
+
+    // Exact Vanilla joint pivots: shoulders at y=1.375 (-0.25 to box center), hips at y=0.75 (-0.375 to box center)
+    let r_arm_center = Vec3::new(-arm_x, 1.375 + sneak_y, sneak_z * 0.5) + r_arm_rot * Vec3::new(0.0, -0.25, 0.0);
+    let l_arm_center = Vec3::new( arm_x, 1.375 + sneak_y, sneak_z * 0.5) + l_arm_rot * Vec3::new(0.0, -0.25, 0.0);
+    let r_leg_center = Vec3::new(-0.125, 0.75, 0.0) + r_leg_rot * Vec3::new(0.0, -0.375, 0.0);
+    let l_leg_center = Vec3::new( 0.125, 0.75, 0.0) + l_leg_rot * Vec3::new(0.0, -0.375, 0.0);
+
     // Exact Mojang 64x64 UV boxes: Head(0,0,8,8,8), Body(16,16,8,12,4), RArm(40,16,4,12,4), LArm(32,48,4,12,4), RLeg(0,16,4,12,4), LLeg(16,48,4,12,4)
     push_entity_box_uv64(out, origin, rot_y, Vec3::new(0.0, 1.75 + sneak_y, sneak_z), head_rot, Vec3::new(0.25, 0.25, 0.25), white_tint, arch, (0, 0, 8, 8, 8));
     push_entity_box_uv64(out, origin, rot_y, Vec3::new(0.0, 1.125 + sneak_y, sneak_z * 0.5), torso_rot, Vec3::new(0.25, 0.375, 0.125), white_tint, arch, (16, 16, 8, 12, 4));
-    push_entity_box_uv64(out, origin, rot_y, Vec3::new(-arm_x, 1.125 + sneak_y, sneak_z * 0.5), glam::Mat3::from_rotation_x(swing + arm_raise + sneak_lean * 0.5), Vec3::new(arm_w, 0.375, 0.125), white_tint, arch, (40, 16, 4, 12, 4));
-    push_entity_box_uv64(out, origin, rot_y, Vec3::new( arm_x, 1.125 + sneak_y, sneak_z * 0.5), glam::Mat3::from_rotation_x(-swing + arm_raise + sneak_lean * 0.5), Vec3::new(arm_w, 0.375, 0.125), white_tint, arch, (32, 48, 4, 12, 4));
-    push_entity_box_uv64(out, origin, rot_y, Vec3::new(-0.125, 0.375, 0.0), glam::Mat3::from_rotation_x(-swing), Vec3::new(leg_w, 0.375, 0.125), white_tint, arch, (0, 16, 4, 12, 4));
-    push_entity_box_uv64(out, origin, rot_y, Vec3::new( 0.125, 0.375, 0.0), glam::Mat3::from_rotation_x(swing), Vec3::new(leg_w, 0.375, 0.125), white_tint, arch, (16, 48, 4, 12, 4));
+    push_entity_box_uv64(out, origin, rot_y, r_arm_center, r_arm_rot, Vec3::new(arm_w, 0.375, 0.125), white_tint, arch, (40, 16, 4, 12, 4));
+    push_entity_box_uv64(out, origin, rot_y, l_arm_center, l_arm_rot, Vec3::new(arm_w, 0.375, 0.125), white_tint, arch, (32, 48, 4, 12, 4));
+    push_entity_box_uv64(out, origin, rot_y, r_leg_center, r_leg_rot, Vec3::new(leg_w, 0.375, 0.125), white_tint, arch, (0, 16, 4, 12, 4));
+    push_entity_box_uv64(out, origin, rot_y, l_leg_center, l_leg_rot, Vec3::new(leg_w, 0.375, 0.125), white_tint, arch, (16, 48, 4, 12, 4));
 
-    // Player 64x64 Second Layer (inflated +0.015 Hat & Jacket overlays, matching Vanilla 0.5px inflation)
+    // Complete Vanilla 64x64 Second Layer (Hat, Jacket, Right/Left Sleeves, Right/Left Pants)
     if !matches!(archetype, EntityArchetype::Zombie | EntityArchetype::Skeleton) {
         let hat_uvs = moj_box_uvs_64(32, 0, 8, 8, 8);
         push_entity_box_ex(out, origin, rot_y, Vec3::new(0.0, 1.75 + sneak_y, sneak_z), head_rot, Vec3::new(0.265, 0.265, 0.265), white_tint, hat_uvs, 4, arch);
         let jacket_uvs = moj_box_uvs_64(16, 32, 8, 12, 4);
         push_entity_box_ex(out, origin, rot_y, Vec3::new(0.0, 1.125 + sneak_y, sneak_z * 0.5), torso_rot, Vec3::new(0.265, 0.390, 0.140), white_tint, jacket_uvs, 4, arch);
+        let r_sleeve_uvs = moj_box_uvs_64(40, 32, 4, 12, 4);
+        push_entity_box_ex(out, origin, rot_y, r_arm_center, r_arm_rot, Vec3::new(arm_w + 0.015, 0.390, 0.140), white_tint, r_sleeve_uvs, 4, arch);
+        let l_sleeve_uvs = moj_box_uvs_64(48, 48, 4, 12, 4);
+        push_entity_box_ex(out, origin, rot_y, l_arm_center, l_arm_rot, Vec3::new(arm_w + 0.015, 0.390, 0.140), white_tint, l_sleeve_uvs, 4, arch);
+        let r_pants_uvs = moj_box_uvs_64(0, 32, 4, 12, 4);
+        push_entity_box_ex(out, origin, rot_y, r_leg_center, r_leg_rot, Vec3::new(leg_w + 0.015, 0.390, 0.140), white_tint, r_pants_uvs, 4, arch);
+        let l_pants_uvs = moj_box_uvs_64(0, 48, 4, 12, 4);
+        push_entity_box_ex(out, origin, rot_y, l_leg_center, l_leg_rot, Vec3::new(leg_w + 0.015, 0.390, 0.140), white_tint, l_pants_uvs, 4, arch);
     }
 
     // Real 3D Equipped Armor Layers (Helmet, Chestplate+Pauldrons, Leggings, Boots) on Paperdoll & Players
@@ -820,71 +839,98 @@ pub(crate) fn append_block_entity(out: &mut Vec<EntityVertex>, be: crate::block_
             push_entity_box(out, base, rot, Vec3::new(0.0, 1.06, 0.07), Vec3::new(0.42, 0.68, 0.025), sway_angle, color);
         }
         crate::block_entities::BlockEntityRenderInfo::ChestLid { pos, yaw, lid_angle_rad, is_copper } => {
-            if is_copper {
-                let base = Vec3::new(pos[0] as f32 + 0.5, pos[1] as f32, pos[2] as f32 + 0.5);
-                let rot = glam::Mat3::from_rotation_y(yaw);
-                let copper_body = [0.76, 0.42, 0.28];
-                let copper_lid = [0.82, 0.48, 0.32];
-                let latch = [0.46, 0.72, 0.62]; // oxidized copper latch accent
-                push_entity_box(out, base, rot, Vec3::new(0.0, 0.31, 0.0), Vec3::new(0.4375, 0.3125, 0.4375), 0.0, copper_body);
-                let hinge = Vec3::new(0.0, 0.625, -0.4375);
-                let lid_rot = glam::Mat3::from_rotation_x(-lid_angle_rad);
-                let lid_center = hinge + lid_rot * Vec3::new(0.0, 0.125, 0.4375);
-                push_entity_box_rot(out, base, rot, lid_center, lid_rot, Vec3::new(0.4375, 0.125, 0.4375), copper_lid);
-                let latch_center = hinge + lid_rot * Vec3::new(0.0, 0.02, 0.89);
-                push_entity_box_rot(out, base, rot, latch_center, lid_rot, Vec3::new(0.06, 0.11, 0.03), latch);
-                return;
+            use rc_mesh::block_entity_mesh::{BlockEntityPart, BlockFacing, ChestKind, build_chest_mesh};
+            let facing = {
+                let norm = yaw.rem_euclid(std::f32::consts::TAU);
+                if norm < std::f32::consts::FRAC_PI_4 || norm >= 7.0 * std::f32::consts::FRAC_PI_4 {
+                    BlockFacing::South
+                } else if norm < 3.0 * std::f32::consts::FRAC_PI_4 {
+                    BlockFacing::East
+                } else if norm < 5.0 * std::f32::consts::FRAC_PI_4 {
+                    BlockFacing::North
+                } else {
+                    BlockFacing::West
+                }
+            };
+            let open_progress = (lid_angle_rad / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+            let kind = if is_copper { ChestKind::Copper } else { ChestKind::Single };
+            let quads = build_chest_mesh(kind, facing, open_progress);
+            let ox = pos[0] as f32;
+            let oy = pos[1] as f32;
+            let oz = pos[2] as f32;
+            for q in quads {
+                let color = match (is_copper, q.part) {
+                    (true, BlockEntityPart::ChestBase) => [0.76, 0.42, 0.28],
+                    (true, BlockEntityPart::ChestLid) => [0.82, 0.48, 0.32],
+                    (true, BlockEntityPart::ChestLatch) => [0.46, 0.72, 0.62],
+                    (false, BlockEntityPart::ChestBase) => [0.60, 0.40, 0.18],
+                    (false, BlockEntityPart::ChestLid) => [0.66, 0.46, 0.22],
+                    _ => [0.88, 0.74, 0.24],
+                };
+                for &idx in &[0usize, 1, 2, 0, 2, 3] {
+                    let p = q.positions[idx];
+                    out.push(EntityVertex {
+                        pos: [ox + p[0], oy + p[1], oz + p[2]],
+                        normal: q.normal,
+                        color,
+                        uv: q.uvs[idx],
+                        tex_mode: 0,
+                        tex_id: 0,
+                    });
+                }
             }
-            let base = Vec3::new(pos[0] as f32 + 0.5, pos[1] as f32, pos[2] as f32 + 0.5);
-            let rot_y = glam::Mat3::from_rotation_y(yaw);
-            // Hinge at the back edge of the chest (z = -0.44, y = 0.62)
-            let hinge_world = base + rot_y * Vec3::new(0.0, 0.62, -0.44);
-            let lid_rot = rot_y * glam::Mat3::from_rotation_x(-lid_angle_rad);
-            // Oak chest lid box extending forward from hinge
-            push_entity_box(
-                out,
-                hinge_world,
-                lid_rot,
-                Vec3::new(0.0, 0.16, 0.44),
-                Vec3::new(0.44, 0.16, 0.44),
-                0.0,
-                [0.64, 0.44, 0.20],
-            );
-            // Golden latch clasp at the front of the lid
-            push_entity_box(
-                out,
-                hinge_world,
-                lid_rot,
-                Vec3::new(0.0, 0.04, 0.89),
-                Vec3::new(0.07, 0.10, 0.04),
-                0.0,
-                [0.88, 0.74, 0.24],
-            );
         }
         crate::block_entities::BlockEntityRenderInfo::EnchantingBook { pos, book_yaw, book_open, bob_y } => {
+            use rc_mesh::block_entity_mesh::{BlockEntityPart, build_enchanting_book_mesh};
             // Obsidian pedestal base + red velvet cloth
             let origin = Vec3::new(pos[0] as f32 + 0.5, pos[1] as f32, pos[2] as f32 + 0.5);
             push_entity_box(out, origin, glam::Mat3::IDENTITY, Vec3::new(0.0, 0.36, 0.0), Vec3::new(0.48, 0.36, 0.48), 0.0, [0.10, 0.07, 0.16]);
             push_entity_box(out, origin, glam::Mat3::IDENTITY, Vec3::new(0.0, 0.74, 0.0), Vec3::new(0.42, 0.03, 0.42), 0.0, [0.68, 0.14, 0.18]);
-            // Floating rotating open spellbook
-            let book_origin = origin + Vec3::new(0.0, 1.16 + bob_y, 0.0);
-            let book_rot = glam::Mat3::from_rotation_y(book_yaw) * glam::Mat3::from_rotation_x(0.32);
-            let spread = 0.25 + book_open * 0.95;
-            let left_rot = book_rot * glam::Mat3::from_rotation_z(spread);
-            let right_rot = book_rot * glam::Mat3::from_rotation_z(-spread);
-            // Crimson leather covers + gold spine + cream parchment pages
-            push_entity_box(out, book_origin, left_rot, Vec3::new(-0.14, 0.0, 0.0), Vec3::new(0.14, 0.025, 0.20), 0.0, [0.62, 0.14, 0.14]);
-            push_entity_box(out, book_origin, right_rot, Vec3::new(0.14, 0.0, 0.0), Vec3::new(0.14, 0.025, 0.20), 0.0, [0.62, 0.14, 0.14]);
-            push_entity_box(out, book_origin, left_rot, Vec3::new(-0.13, 0.03, 0.0), Vec3::new(0.12, 0.02, 0.18), 0.0, [0.95, 0.91, 0.78]);
-            push_entity_box(out, book_origin, right_rot, Vec3::new(0.13, 0.03, 0.0), Vec3::new(0.12, 0.02, 0.18), 0.0, [0.95, 0.91, 0.78]);
-            push_entity_box(out, book_origin, book_rot, Vec3::ZERO, Vec3::new(0.03, 0.035, 0.20), 0.0, [0.88, 0.74, 0.24]);
+            // Floating rotating open spellbook built from exact Vanilla 1/16 geometry
+            let ox = pos[0] as f32;
+            let oy = pos[1] as f32;
+            let oz = pos[2] as f32;
+            for q in build_enchanting_book_mesh(0.35 + bob_y, book_yaw, book_open) {
+                let color = match q.part {
+                    BlockEntityPart::BookCoverLeft | BlockEntityPart::BookCoverRight => [0.62, 0.14, 0.14],
+                    BlockEntityPart::BookSpine => [0.88, 0.74, 0.24],
+                    _ => [0.95, 0.91, 0.78],
+                };
+                for &idx in &[0usize, 1, 2, 0, 2, 3] {
+                    let p = q.positions[idx];
+                    out.push(EntityVertex {
+                        pos: [ox + p[0], oy + p[1], oz + p[2]],
+                        normal: q.normal,
+                        color,
+                        uv: q.uvs[idx],
+                        tex_mode: 0,
+                        tex_id: 0,
+                    });
+                }
+            }
         }
         crate::block_entities::BlockEntityRenderInfo::SignPost { pos, yaw } => {
-            let origin = Vec3::new(pos[0] as f32 + 0.5, pos[1] as f32, pos[2] as f32 + 0.5);
-            let rot_y = glam::Mat3::from_rotation_y(yaw);
-            // Wooden post + oak sign plaque
-            push_entity_box(out, origin, rot_y, Vec3::new(0.0, 0.34, 0.0), Vec3::new(0.05, 0.34, 0.05), 0.0, [0.46, 0.32, 0.16]);
-            push_entity_box(out, origin, rot_y, Vec3::new(0.0, 0.84, 0.0), Vec3::new(0.46, 0.24, 0.04), 0.0, [0.66, 0.50, 0.28]);
+            use rc_mesh::block_entity_mesh::{BlockEntityPart, SignKind, build_sign_mesh};
+            let ox = pos[0] as f32;
+            let oy = pos[1] as f32;
+            let oz = pos[2] as f32;
+            for q in build_sign_mesh(SignKind::Standing, yaw) {
+                let color = match q.part {
+                    BlockEntityPart::SignPost => [0.46, 0.32, 0.16],
+                    _ => [0.66, 0.50, 0.28],
+                };
+                for &idx in &[0usize, 1, 2, 0, 2, 3] {
+                    let p = q.positions[idx];
+                    out.push(EntityVertex {
+                        pos: [ox + p[0], oy + p[1], oz + p[2]],
+                        normal: q.normal,
+                        color,
+                        uv: q.uvs[idx],
+                        tex_mode: 0,
+                        tex_id: 0,
+                    });
+                }
+            }
         }
     }
 }
@@ -1093,6 +1139,7 @@ pub(crate) fn append_first_person_hand(
     out: &mut Vec<EntityVertex>,
     camera: &Camera,
     held: HeldItemRenderInfo,
+    extruded_quads: Option<&[rc_mesh::item_model::ItemMeshQuad]>,
 ) {
     let fwd = camera.forward().normalize();
     let right = camera.right().normalize();
@@ -1134,26 +1181,48 @@ pub(crate) fn append_first_person_hand(
             (40, 16, 4, 12, 4),
         );
     } else if held.is_tool {
-        // Authentic Vanilla 3D extruded 16x16 tool/item: tight contiguous micro-layers (zero Venetian-blind gaps)
-        // angled forward-left like Mojang ItemInHandRenderer (`item/handheld`)
+        // Authentic Vanilla 3D extruded 16x16 tool/item: uses greedy-merged voxel extrusion
+        // from `rc_mesh::item_model::extrude_item_texture_rgba` when available.
         let tool_rot = glam::Mat3::from_rotation_y(0.56)
             * glam::Mat3::from_rotation_z(0.14)
             * glam::Mat3::from_rotation_x(-0.10);
         let mode = if held.enchanted { 1u32 | 0x10u32 } else { 1u32 };
-        for dz in [-0.0042_f32, -0.0030, -0.0018, -0.0006, 0.0006, 0.0018, 0.0030, 0.0042] {
-            let slice_off = tool_rot * Vec3::new(0.0, 0.0, dz);
-            push_entity_sprite_slice(
-                out,
-                world_origin,
-                hand_rot,
-                Vec3::new(-0.020, 0.062, -0.010) + slice_off,
-                tool_rot,
-                0.125,
-                0.125,
-                held.tint,
-                mode,
-                held.tile_idx,
-            );
+        if let Some(quads) = extruded_quads {
+            let full_rot = hand_rot * tool_rot;
+            let anchor = world_origin + hand_rot * Vec3::new(-0.020, 0.062, -0.010);
+            let scale = 0.25_f32;
+            for q in quads {
+                let wn = (full_rot * Vec3::from_array(q.normal)).normalize_or_zero().to_array();
+                for &idx in &[0usize, 1, 2, 0, 2, 3] {
+                    let lp = q.positions[idx];
+                    let centered = Vec3::new(lp[0] - 0.5, lp[1] - 0.5, lp[2] - 0.5) * scale;
+                    let wp = anchor + full_rot * centered;
+                    out.push(EntityVertex {
+                        pos: wp.to_array(),
+                        normal: wn,
+                        color: held.tint,
+                        uv: q.uvs[idx],
+                        tex_mode: mode,
+                        tex_id: held.tile_idx,
+                    });
+                }
+            }
+        } else {
+            for dz in [-0.0042_f32, -0.0030, -0.0018, -0.0006, 0.0006, 0.0018, 0.0030, 0.0042] {
+                let slice_off = tool_rot * Vec3::new(0.0, 0.0, dz);
+                push_entity_sprite_slice(
+                    out,
+                    world_origin,
+                    hand_rot,
+                    Vec3::new(-0.020, 0.062, -0.010) + slice_off,
+                    tool_rot,
+                    0.125,
+                    0.125,
+                    held.tint,
+                    mode,
+                    held.tile_idx,
+                );
+            }
         }
     } else {
         // Authentic 6-face Vanilla atlas-textured 3D held miniature block (~45 deg Y-angle, prominently above hotbar)

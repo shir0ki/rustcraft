@@ -116,7 +116,53 @@ impl App {
             }
             UiAction::Noop => {}
             UiAction::OpenRealms => {
-                self.set_toast("Minecraft Realms 需要登录 Microsoft 正版账号".to_owned());
+                self.audio.play(SoundEvent::UiClick);
+                self.push_screen(ScreenState::Realms);
+            }
+            UiAction::StartMicrosoftLogin => {
+                self.audio.play(SoundEvent::UiClick);
+                self.vanilla_modals.realms_auth_step = Some(rc_auth::AuthStep::DeviceCodeOAuth);
+                self.vanilla_modals.realms_device_code = None;
+                self.vanilla_modals.realms_status =
+                    "正在启动 Microsoft OAuth2 设备码登录...".to_owned();
+                let cache_path = self.config_path.with_file_name("rustcraft_auth_session.json");
+                self.auth_worker.start_microsoft_login(cache_path);
+                self.set_toast("已启动 Microsoft 正版登录");
+            }
+            UiAction::RefreshRealms => {
+                self.audio.play(SoundEvent::UiClick);
+                if !self.vanilla_modals.realms_session.is_online() {
+                    self.set_toast("请先登录 Microsoft 正版账号");
+                } else {
+                    self.vanilla_modals.realms_auth_step = Some(rc_auth::AuthStep::ResolveRealmAddress);
+                    self.vanilla_modals.realms_status = "正在向官方 Realms API 刷新列表...".to_owned();
+                    self.auth_worker
+                        .refresh_realms(self.vanilla_modals.realms_session.clone());
+                }
+            }
+            UiAction::ConnectRealm(idx) => {
+                if let Some(realm) = self.vanilla_modals.realms_list.get(idx).cloned() {
+                    self.audio.play(SoundEvent::UiClick);
+                    if realm.host.starts_with("realm#") {
+                        self.auth_worker.resolve_realm_join(
+                            self.vanilla_modals.realms_session.clone(),
+                            realm.realm_id,
+                            realm.name.clone(),
+                        );
+                        self.set_toast(format!("正在解析 Realm 地址: {}", realm.name));
+                    } else {
+                        self.clear_session_data(true);
+                        self.net = Some(NetBridge::spawn(
+                            realm.host.clone(),
+                            realm.port,
+                            self.vanilla_modals.realms_session.username.clone(),
+                            None,
+                            rc_proto::ServerEdition::Java,
+                        ));
+                        self.set_screen(ScreenState::InGame);
+                        self.set_toast(format!("正在连接 Realm: {}", realm.name));
+                    }
+                }
             }
             UiAction::QuitGame => {
                 self.stop_local_singleplayer_backend();
@@ -383,12 +429,14 @@ impl App {
                     self.entities.clear();
                     self.connecting_mp_name = Some(format!("直接连接 ({host}:{port})"));
                     self.connecting_mp_status = format!("正在连接至 {host}:{port} ...");
-                    self.net = Some(NetBridge::spawn(
+                    self.net = Some(NetBridge::spawn_with_session(
                         host.to_owned(),
                         port,
                         self.active_username.clone(),
                         None,
                         self.edition_state.edition,
+                        std::collections::HashMap::new(),
+                        self.active_mojang_session(),
                     ));
                     self.set_screen(ScreenState::ConnectingLocalServer);
                 }
@@ -399,12 +447,14 @@ impl App {
                 self.entities.clear();
                 self.connecting_mp_name = Some("直接连接 (127.0.0.1:25565)".to_owned());
                 self.connecting_mp_status = "正在连接至 127.0.0.1:25565 ...".to_owned();
-                self.net = Some(NetBridge::spawn(
+                self.net = Some(NetBridge::spawn_with_session(
                     "127.0.0.1".to_owned(),
                     25565,
                     self.active_username.clone(),
                     None,
                     self.edition_state.edition,
+                    std::collections::HashMap::new(),
+                    self.active_mojang_session(),
                 ));
                 self.set_screen(ScreenState::ConnectingLocalServer);
             }
@@ -549,7 +599,15 @@ impl App {
                     self.connecting_mp_name = Some(format!("{} ({}:{})", srv.name, host, port));
                     self.connecting_mp_status = format!("正在连接至 {host}:{port} ...");
                     self.push_chat(format!("CONNECTING TO {} ({}:{})...", srv.name, host, port));
-                    self.net = Some(NetBridge::spawn(host.to_owned(), port, srv.username, None, srv.edition));
+                    self.net = Some(NetBridge::spawn_with_session(
+                        host.to_owned(),
+                        port,
+                        srv.username,
+                        None,
+                        srv.edition,
+                        std::collections::HashMap::new(),
+                        self.active_mojang_session(),
+                    ));
                     self.set_screen(ScreenState::ConnectingLocalServer);
                 }
             }
@@ -743,6 +801,53 @@ impl App {
             }
             UiAction::StationAction(act_id) => {
                 self.audio.play(SoundEvent::UiClick);
+                if let Some(net) = self.net.as_ref() {
+                    let wid = self.remote_window_id.unwrap_or(1);
+                    match act_id {
+                        1 => {
+                            let rename = self.inventory.selected_item_name().to_owned();
+                            net.send_rename_item(rename.clone());
+                            net.send_container_click(wid, self.remote_window_state_id, 2, 0, 0);
+                            self.set_toast(format!("已发送铁砧操作至服务端: {rename}"));
+                        }
+                        2 => {
+                            net.send_container_click(wid, self.remote_window_state_id, 2, 0, 0);
+                            self.set_toast("已发送砂轮操作至服务端");
+                        }
+                        10..=12 => {
+                            let btn = act_id - 10;
+                            net.send_container_button_click(wid, btn);
+                            self.set_toast(format!("已发送附魔选项 #{} 至服务端", btn + 1));
+                        }
+                        20..=22 => {
+                            let btn = act_id - 20;
+                            net.send_container_button_click(wid, btn);
+                            self.set_toast(format!("已发送切石机配方 #{} 至服务端", btn + 1));
+                        }
+                        30..=32 => {
+                            let btn = act_id - 30;
+                            net.send_container_button_click(wid, btn);
+                            self.set_toast(format!("已发送织布机图案 #{} 至服务端", btn + 1));
+                        }
+                        40..=43 => {
+                            // Official Java 26.4.1 `minecraft:mob_effect` registry IDs (0-based)
+                            let (eff_id, lbl) = match act_id {
+                                40 => (0, "迅捷"),
+                                41 => (2, "急迫"),
+                                42 => (9, "生命恢复"),
+                                _ => (7, "跳跃提升"),
+                            };
+                            net.send_set_beacon(Some(eff_id), None);
+                            self.set_toast(format!("已发送信标主效果至服务端: {lbl}"));
+                        }
+                        50..=58 => {
+                            let slot = (act_id - 50) as i16;
+                            net.send_container_click(wid, self.remote_window_state_id, slot, 0, 0);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 match act_id {
                     1 => {
                         if let Some(msg) = self.inventory.anvil_repair_selected() {
@@ -763,7 +868,7 @@ impl App {
                         if let Some(msg) = self.inventory.enchant_tier(tier) {
                             self.set_toast(msg);
                         } else {
-                            self.set_toast(format!("经验不足：需要 {tier} 级经验"));
+                            self.set_toast(format!("经验或青金石不足：需要 {tier} 级经验与 {tier} 个青金石"));
                         }
                     }
                     20..=22 => {
@@ -786,13 +891,16 @@ impl App {
                     36 => self.set_toast("制图台：已复制当前地图"),
                     40..=43 => {
                         let (kind, lbl) = match act_id {
-                            40 => (crate::inventory::StatusEffectKind::Speed, "迅捷 I (3:00)"),
-                            41 => (crate::inventory::StatusEffectKind::Haste, "急迫 I (3:00)"),
-                            42 => (crate::inventory::StatusEffectKind::Regeneration, "生命恢复 I (3:00)"),
-                            _ => (crate::inventory::StatusEffectKind::JumpBoost, "跳跃提升 I (3:00)"),
+                            40 => (crate::inventory::StatusEffectKind::Speed, "迅捷 I"),
+                            41 => (crate::inventory::StatusEffectKind::Haste, "急迫 I"),
+                            42 => (crate::inventory::StatusEffectKind::Regeneration, "生命恢复 I"),
+                            _ => (crate::inventory::StatusEffectKind::JumpBoost, "跳跃提升 I"),
                         };
+                        if let Some(bpos) = self.block_entities.active_beacon_pos {
+                            self.block_entities.set_beacon_primary_effect(bpos, kind);
+                        }
                         self.inventory.add_effect(kind, 180.0);
-                        self.set_toast(format!("信标效果已激活: {lbl}"));
+                        self.set_toast(format!("信标主效果已切换: {lbl}"));
                     }
                     50..=58 => {
                         let slot = (act_id - 50) as usize;

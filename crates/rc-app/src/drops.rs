@@ -69,6 +69,32 @@ impl DroppedItemStore {
         self.items.len()
     }
 
+    /// Pull 1 dropped item resting above a hopper block at `block_pos` (Vanilla 1-block intake box).
+    pub fn take_one_above(&mut self, block_pos: [i32; 3]) -> Option<String> {
+        let bx = block_pos[0] as f32;
+        let by = block_pos[1] as f32;
+        let bz = block_pos[2] as f32;
+        for i in 0..self.items.len() {
+            let p = self.items[i].pos;
+            if p.x >= bx - 0.1
+                && p.x <= bx + 1.1
+                && p.z >= bz - 0.1
+                && p.z <= bz + 1.1
+                && p.y >= by + 0.5
+                && p.y <= by + 2.1
+            {
+                let id = self.items[i].item_id.clone();
+                if self.items[i].count > 1 {
+                    self.items[i].count -= 1;
+                } else {
+                    self.items.swap_remove(i);
+                }
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Step physics, magnetic player attraction, and pickup collection.
     /// Returns a list of `(item_id, count)` pairs picked up this tick.
     pub fn step(

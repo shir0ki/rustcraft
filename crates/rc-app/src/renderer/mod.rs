@@ -17,6 +17,50 @@ use crate::entity_meshes::{
 pub(super) const SHADOW_MAP_SIZE: u32 = 2048;
 pub(super) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+fn hash_shader_sources(world_wgsl: &str, post_wgsl: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in world_wgsl.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    for &b in post_wgsl.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Extract a 16×16 RGBA tile from the loaded Vanilla atlas and run `rc_mesh::item_model`
+/// greedy-merged 3D voxel extrusion (cached once per `tile_idx` on `WorldRenderer`).
+fn extrude_atlas_tile(
+    atlas_rgba: &[u8],
+    atlas_width: u32,
+    atlas_height: u32,
+    tile_idx: u32,
+) -> Vec<rc_mesh::item_model::ItemMeshQuad> {
+    const TILE_PX: u32 = 16;
+    let col = tile_idx % ATLAS_COLS;
+    let row = tile_idx / ATLAS_COLS;
+    let x0 = col.saturating_mul(TILE_PX);
+    let y0 = row.saturating_mul(TILE_PX);
+    if x0 + TILE_PX > atlas_width || y0 + TILE_PX > atlas_height {
+        return Vec::new();
+    }
+    let mut tile = vec![0u8; (TILE_PX * TILE_PX * 4) as usize];
+    let row_stride = (atlas_width * 4) as usize;
+    for py in 0..TILE_PX {
+        let src_off = ((y0 + py) as usize) * row_stride + (x0 as usize) * 4;
+        let dst_off = (py * TILE_PX * 4) as usize;
+        let len = (TILE_PX * 4) as usize;
+        if src_off + len <= atlas_rgba.len() {
+            tile[dst_off..dst_off + len].copy_from_slice(&atlas_rgba[src_off..src_off + len]);
+        }
+    }
+    rc_mesh::item_model::extrude_item_texture_rgba(TILE_PX, TILE_PX, &tile).unwrap_or_default()
+}
+
 
 mod hud_geom;
 mod pipelines;
@@ -33,7 +77,7 @@ pub use types::{
 };
 pub(crate) use types::EntityVertex;
 
-use hud_geom::{append_batch, append_touch_hud, build_hud_geometry, build_outline_lines};
+use hud_geom::{append_touch_hud, build_hud_geometry, build_outline_lines};
 use pipelines::{
     build_entity_pipeline, build_hud_pipeline, build_hud_tex_pipeline, build_line_pipeline,
     build_pipeline, build_post_pipeline, build_shadow_pipeline, build_sky_pipeline,
@@ -41,7 +85,7 @@ use pipelines::{
     create_taa_bind_group, select_present_mode,
 };
 use types::{
-    GpuGlobals, GpuSectionInstance, LineVertex, MegaBatch,
+    GpuGlobals, GpuSectionEntry, LineVertex,
     PostUniform, TemporalUniform,
 };
 
@@ -74,6 +118,7 @@ struct WorldGpu {
     taa_uniform_buf: wgpu::Buffer,
     taa_bind_groups: [wgpu::BindGroup; 2],
     post_pipeline: wgpu::RenderPipeline,
+    shader_source_hash: u64,
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
     post_uniform_buf: wgpu::Buffer,
@@ -84,8 +129,9 @@ struct WorldGpu {
     shadow_bind_group: wgpu::BindGroup,
     main_bind_group: wgpu::BindGroup,
     paperdoll_bind_group: wgpu::BindGroup,
-    opaque_batch: Option<MegaBatch>,
-    water_batch: Option<MegaBatch>,
+    sections: std::collections::HashMap<SectionPos, GpuSectionEntry>,
+    atlas_rgba: Vec<u8>,
+    extruded_item_cache: std::cell::RefCell<std::collections::HashMap<u32, Vec<rc_mesh::item_model::ItemMeshQuad>>>,
     render_meta: [u32; 4],
     destroy_stages: [u32; 10],
 }
@@ -557,6 +603,8 @@ impl GpuRenderer {
         );
         world.animated_tiles = atlas.animated_tiles.clone();
         world.last_anim_step = u64::MAX;
+        world.atlas_rgba = atlas.rgba.clone();
+        world.extruded_item_cache.borrow_mut().clear();
         true
     }
 
@@ -1214,6 +1262,7 @@ impl GpuRenderer {
             taa_uniform_buf,
             taa_bind_groups,
             post_pipeline,
+            shader_source_hash: hash_shader_sources(&shader_pack.world_wgsl(), &shader_pack.post_wgsl()),
             post_bgl,
             post_sampler,
             post_uniform_buf,
@@ -1224,8 +1273,9 @@ impl GpuRenderer {
             shadow_bind_group,
             main_bind_group,
             paperdoll_bind_group,
-            opaque_batch: None,
-            water_batch: None,
+            sections: std::collections::HashMap::new(),
+            atlas_rgba: atlas.rgba.clone(),
+            extruded_item_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             render_meta,
             destroy_stages,
         });
@@ -1234,21 +1284,30 @@ impl GpuRenderer {
 
     /// Hot-reload the 3D world, shadow, sky, water & post-process GPU pipelines
     /// from any built-in or external `ShaderPack` at runtime.
-    pub fn apply_shader_pack(&mut self, shader_pack: &dyn crate::shaders::ShaderPack) {
+    /// Skips recompilation (0ms switch) when WGSL sources are unchanged, and uses a
+    /// `wgpu` validation error scope so broken external shader packs never crash the client.
+    pub fn apply_shader_pack(&mut self, shader_pack: &dyn crate::shaders::ShaderPack) -> Result<(), String> {
         let Some(world) = self.world.as_mut() else {
-            return;
+            return Ok(());
         };
+        let world_wgsl = shader_pack.world_wgsl();
+        let post_wgsl = shader_pack.post_wgsl();
+        let src_hash = hash_shader_sources(&world_wgsl, &post_wgsl);
+        if src_hash == world.shader_source_hash {
+            return Ok(());
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let world_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustcraft-world-shader-reloaded"),
-            source: wgpu::ShaderSource::Wgsl(shader_pack.world_wgsl()),
+            source: wgpu::ShaderSource::Wgsl(world_wgsl),
         });
         let post_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustcraft-post-shader-reloaded"),
-            source: wgpu::ShaderSource::Wgsl(shader_pack.post_wgsl()),
+            source: wgpu::ShaderSource::Wgsl(post_wgsl),
         });
-        world.shadow_pipeline = build_shadow_pipeline(&self.device, &world.shadow_layout, &world_shader);
-        world.sky_pipeline = build_sky_pipeline(&self.device, &world.main_layout, &world_shader, HDR_FORMAT);
-        world.opaque_pipeline = build_pipeline(
+        let shadow_pipeline = build_shadow_pipeline(&self.device, &world.shadow_layout, &world_shader);
+        let sky_pipeline = build_sky_pipeline(&self.device, &world.main_layout, &world_shader, HDR_FORMAT);
+        let opaque_pipeline = build_pipeline(
             &self.device,
             &world.main_layout,
             &world_shader,
@@ -1258,7 +1317,7 @@ impl GpuRenderer {
             true,
             Some(wgpu::Face::Back),
         );
-        world.water_pipeline = build_pipeline(
+        let water_pipeline = build_pipeline(
             &self.device,
             &world.main_layout,
             &world_shader,
@@ -1268,12 +1327,22 @@ impl GpuRenderer {
             false,
             None,
         );
-        world.post_pipeline = build_post_pipeline(
+        let post_pipeline = build_post_pipeline(
             &self.device,
             &world.post_layout,
             &post_shader,
             self.config.format,
         );
+        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+            return Err(format!("WGSL validation failed: {err}"));
+        }
+        world.shadow_pipeline = shadow_pipeline;
+        world.sky_pipeline = sky_pipeline;
+        world.opaque_pipeline = opaque_pipeline;
+        world.water_pipeline = water_pipeline;
+        world.post_pipeline = post_pipeline;
+        world.shader_source_hash = src_hash;
+        Ok(())
     }
 
     pub fn render_loading(
@@ -1387,40 +1456,78 @@ impl GpuRenderer {
         self.upload_meshes_with_biomes(wrapped);
     }
 
+    /// Replace the entire per-section GPU cache (used on world load / dimension switch / clear).
     pub fn upload_meshes_with_biomes(
         &mut self,
         meshes: Vec<(SectionPos, SectionMesh, Option<([f32; 3], [f32; 3], [f32; 3])>)>,
     ) {
-        self.section_count = meshes.len();
+        let Some(world) = self.world.as_mut() else {
+            self.section_count = meshes.len();
+            return;
+        };
+        world.sections.clear();
+        let mut total_bytes = 0usize;
+        for (pos, mesh, biome_tints) in meshes {
+            if let Some(entry) = GpuSectionEntry::from_mesh(&self.device, pos, &mesh, biome_tints) {
+                total_bytes += entry.vbo_bytes();
+                world.sections.insert(pos, entry);
+            }
+        }
+        self.section_count = world.sections.len();
+        self.mega_vbo_bytes = total_bytes;
+    }
+
+    /// O(1) incremental GPU upload for a single modified/streamed section (Sodium-style).
+    pub fn upsert_section_mesh(
+        &mut self,
+        pos: SectionPos,
+        mesh: &SectionMesh,
+        biome_tints: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    ) {
         let Some(world) = self.world.as_mut() else {
             return;
         };
-        let (mut op_v, mut op_i, mut op_inst, mut op_d, mut op_pos) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut wt_v, mut wt_i, mut wt_inst, mut wt_d, mut wt_pos) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-
-        for (pos, mesh, biome_tints) in meshes {
-            let (has_tint, g, f, w) = match biome_tints {
-                Some((g, f, w)) => (1.0f32, [g[0], g[1], g[2], 1.0], [f[0], f[1], f[2], 1.0], [w[0], w[1], w[2], 1.0]),
-                None => (0.0f32, [1.0; 4], [1.0; 4], [1.0; 4]),
-            };
-            let inst = GpuSectionInstance {
-                offset_has_tint: [(pos.x * 16) as f32, (pos.y * 16) as f32, (pos.z * 16) as f32, has_tint],
-                grass_tint: g,
-                foliage_tint: f,
-                water_tint: w,
-            };
-            append_batch(pos, inst, mesh.vertices, mesh.indices, &mut op_v, &mut op_i, &mut op_inst, &mut op_d, &mut op_pos);
-            append_batch(pos, inst, mesh.water_vertices, mesh.water_indices, &mut wt_v, &mut wt_i, &mut wt_inst, &mut wt_d, &mut wt_pos);
+        if let Some(old) = world.sections.remove(&pos) {
+            self.mega_vbo_bytes = self.mega_vbo_bytes.saturating_sub(old.vbo_bytes());
         }
+        if let Some(entry) = GpuSectionEntry::from_mesh(&self.device, pos, mesh, biome_tints) {
+            self.mega_vbo_bytes += entry.vbo_bytes();
+            world.sections.insert(pos, entry);
+        }
+        self.section_count = world.sections.len();
+    }
 
-        world.opaque_batch =
-            MegaBatch::from_parts(&self.device, "rustcraft-opaque-vbo", op_v, op_i, op_inst, op_d, op_pos);
-        world.water_batch =
-            MegaBatch::from_parts(&self.device, "rustcraft-water-vbo", wt_v, wt_i, wt_inst, wt_d, wt_pos);
-        self.mega_vbo_bytes = world.opaque_batch.as_ref().map_or(0, |b| b.vbo_bytes)
-            + world.water_batch.as_ref().map_or(0, |b| b.vbo_bytes);
+    /// O(1) VRAM reclamation for a single emptied/unloaded section.
+    #[allow(dead_code)]
+    pub fn remove_section_mesh(&mut self, pos: SectionPos) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        if let Some(old) = world.sections.remove(&pos) {
+            self.mega_vbo_bytes = self.mega_vbo_bytes.saturating_sub(old.vbo_bytes());
+            self.section_count = world.sections.len();
+        }
+    }
+
+    /// Reclaim GPU buffers for unloaded chunk columns without touching remaining sections.
+    pub fn remove_chunk_columns(&mut self, cols: &std::collections::HashSet<(i32, i32)>) {
+        if cols.is_empty() {
+            return;
+        }
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let mut reclaimed = 0usize;
+        world.sections.retain(|sp, entry| {
+            if cols.contains(&(sp.x, sp.z)) {
+                reclaimed += entry.vbo_bytes();
+                false
+            } else {
+                true
+            }
+        });
+        self.mega_vbo_bytes = self.mega_vbo_bytes.saturating_sub(reclaimed);
+        self.section_count = world.sections.len();
     }
 
     pub fn set_upscaler(&mut self, mode: crate::upscaler::UpscalerMode) {
@@ -1557,11 +1664,21 @@ impl GpuRenderer {
         };
         let inv_view_proj = view_proj.inverse();
 
-        // Full 360-degree day/night orbit centered over the island.
+        // Full 360-degree day/night orbit centered on the player (texel-snapped to eliminate shadow shimmer).
         let sun_dir = Vec3::new(sun_angle.cos() * 0.92, sun_angle.sin(), 0.38).normalize();
-        let center = Vec3::new(8.0, 64.0, 8.0);
+        let shadow_half = 105.0_f32;
+        let texel_world = (shadow_half * 2.0) / 2048.0;
+        let raw_center = Vec3::new(cam.x, cam.y, cam.z);
+        let base_view = Mat4::look_at_rh(raw_center + sun_dir * 130.0, raw_center, Vec3::Y);
+        let center_ls = base_view.transform_point3(raw_center);
+        let snapped_ls = Vec3::new(
+            (center_ls.x / texel_world).floor() * texel_world,
+            (center_ls.y / texel_world).floor() * texel_world,
+            center_ls.z,
+        );
+        let center = base_view.inverse().transform_point3(snapped_ls);
         let light_view = Mat4::look_at_rh(center + sun_dir * 130.0, center, Vec3::Y);
-        let light_proj = Mat4::orthographic_rh(-105.0, 105.0, -105.0, 105.0, 10.0, 280.0);
+        let light_proj = Mat4::orthographic_rh(-shadow_half, shadow_half, -shadow_half, shadow_half, 10.0, 280.0);
         let light_view_proj = light_proj * light_view;
 
         let globals = GpuGlobals {
@@ -1574,7 +1691,9 @@ impl GpuRenderer {
                 world.render_meta[0],
                 (overlay.dimension_id & 0xFF)
                     | ((overlay.sodium_video.clouds as u32 & 0x3) << 8)
-                    | ((overlay.sodium_video.hide_sky_flashes as u32) << 10),
+                    | ((overlay.sodium_video.hide_sky_flashes as u32) << 10)
+                    | (((overlay.hand_light_level as u32) & 0xF) << 16)
+                    | ((overlay.hand_light_soul as u32) << 20),
                 world.render_meta[2],
                 world.render_meta[3],
             ],
@@ -1742,7 +1861,20 @@ impl GpuRenderer {
         ) && !(overlay.hide_hud && overlay.screen == crate::ui::ScreenState::InGame);
         let is_first_person = camera.perspective == crate::camera::CameraPerspective::FirstPerson;
         if show_in_game_hud && is_first_person {
-            append_first_person_hand(&mut self.scratch.hand_verts, camera, held_item);
+            let mut cache_borrow = world.extruded_item_cache.borrow_mut();
+            let extruded_ref = if held_item.occupied && held_item.is_tool {
+                let tid = held_item.tile_idx;
+                let w = world.atlas_width;
+                let h = world.atlas_height;
+                let rgba = &world.atlas_rgba;
+                let quads = cache_borrow
+                    .entry(tid)
+                    .or_insert_with(|| extrude_atlas_tile(rgba, w, h, tid));
+                if quads.is_empty() { None } else { Some(quads.as_slice()) }
+            } else {
+                None
+            };
+            append_first_person_hand(&mut self.scratch.hand_verts, camera, held_item, extruded_ref);
         }
         let hand_count = self.scratch.hand_vb.upload(&self.device, &self.queue, &self.scratch.hand_verts);
         {
@@ -2253,6 +2385,10 @@ impl GpuRenderer {
                 &mut hud_verts, &mut hud_tex_verts, &mut hud_top_verts, aspect,
                 overlay.sodium_video, overlay.ui_theme, &overlay.inventory.hud_sprites, overlay.cursor_ndc,
             ),
+            crate::ui::ScreenState::Realms => crate::ui::screens::append_realms_screen(
+                &mut hud_verts, &mut hud_tex_verts, &mut hud_top_verts, aspect,
+                overlay.vanilla_modals, overlay.ui_theme, &overlay.inventory.hud_sprites, overlay.cursor_ndc,
+            ),
             s @ (crate::ui::ScreenState::Anvil
                 | crate::ui::ScreenState::EnchantingTable
                 | crate::ui::ScreenState::Stonecutter
@@ -2477,9 +2613,9 @@ impl GpuRenderer {
                 label: Some("rustcraft-frame-encoder"),
             });
 
-        // Pass 0: 2048x2048 sun shadow map depth pass (skipped in Pure Vanilla mode for max FPS).
-        if overlay.shader_params.uses_shadows {
-        if let Some(batch) = &world.opaque_batch {
+        // Pass 0: 2048x2048 sun shadow map depth pass (shadow-frustum culled, skipped in Pure Vanilla).
+        if overlay.shader_params.uses_shadows && !world.sections.is_empty() {
+            let shadow_frustum = crate::frustum::Frustum::from_view_proj(light_view_proj);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rustcraft-shadow-pass"),
                 color_attachments: &[],
@@ -2496,12 +2632,20 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&world.shadow_pipeline);
             pass.set_bind_group(0, &world.shadow_bind_group, &[]);
-            batch.draw(&mut pass, self.supports_multi_draw_indirect);
-        }
+            for (&spos, sec) in &world.sections {
+                if let Some(sub) = &sec.opaque {
+                    if shadow_frustum.intersects_section(spos) {
+                        pass.set_vertex_buffer(0, sub.vbo.slice(..));
+                        pass.set_vertex_buffer(1, sec.instance_buf.slice(..));
+                        pass.set_index_buffer(sub.ibo.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                }
+            }
         }
 
-        let mut frame_vis_secs = 0usize;
-        let mut frame_tot_secs = 0usize;
+        let frame_vis_secs;
+        let frame_tot_secs;
         // Pass 1: Sky dome -> shadow-mapped opaque terrain -> Fresnel water -> block outline.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2536,20 +2680,54 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
 
             let frustum = crate::frustum::Frustum::from_view_proj(unjittered_vp);
-            if let Some(batch) = &world.opaque_batch {
+            let mut vis_opaque: Vec<(f32, &GpuSectionEntry)> = Vec::new();
+            let mut vis_water: Vec<(f32, &GpuSectionEntry)> = Vec::new();
+            frame_tot_secs = world.sections.len();
+            for (&spos, sec) in &world.sections {
+                if frustum.intersects_section(spos) {
+                    let center = Vec3::new(
+                        spos.x as f32 * 16.0 + 8.0,
+                        spos.y as f32 * 16.0 + 8.0,
+                        spos.z as f32 * 16.0 + 8.0,
+                    );
+                    let d2 = center.distance_squared(camera.pos);
+                    if sec.opaque.is_some() {
+                        vis_opaque.push((d2, sec));
+                    }
+                    if sec.water.is_some() {
+                        vis_water.push((d2, sec));
+                    }
+                }
+            }
+            frame_vis_secs = vis_opaque.len();
+            if !vis_opaque.is_empty() {
+                vis_opaque.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 pass.set_pipeline(&world.opaque_pipeline);
-                let (v, t) = batch.draw_culled(&mut pass, &frustum);
-                frame_vis_secs += v;
-                frame_tot_secs += t;
+                for (_, sec) in vis_opaque {
+                    if let Some(sub) = &sec.opaque {
+                        pass.set_vertex_buffer(0, sub.vbo.slice(..));
+                        pass.set_vertex_buffer(1, sec.instance_buf.slice(..));
+                        pass.set_index_buffer(sub.ibo.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                }
             }
             if let Some(eslice) = self.scratch.entity_vb.slice_for::<EntityVertex>(entity_count) {
                 pass.set_pipeline(&world.entity_pipeline);
                 pass.set_vertex_buffer(0, eslice);
                 pass.draw(0..entity_count, 0..1);
             }
-            if let Some(batch) = &world.water_batch {
+            if !vis_water.is_empty() {
+                vis_water.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 pass.set_pipeline(&world.water_pipeline);
-                let _ = batch.draw_culled_back_to_front(&mut pass, &frustum, camera.pos);
+                for (_, sec) in vis_water {
+                    if let Some(sub) = &sec.water {
+                        pass.set_vertex_buffer(0, sub.vbo.slice(..));
+                        pass.set_vertex_buffer(1, sec.instance_buf.slice(..));
+                        pass.set_index_buffer(sub.ibo.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                }
             }
             if let Some(lslice) = self.scratch.line_vb.slice_for::<LineVertex>(line_count) {
                 pass.set_bind_group(0, &world.shadow_bind_group, &[]);

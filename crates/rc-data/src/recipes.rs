@@ -69,10 +69,45 @@ pub const SMELT_RECIPES: &[SmeltRecipe] = &[
     SmeltRecipe { input_id: "raw_gold", output_id: "gold_ingot", smelt_secs: 5.0, xp_reward: 0.45 },
     SmeltRecipe { input_id: "gold_ore", output_id: "gold_ingot", smelt_secs: 5.0, xp_reward: 0.45 },
     SmeltRecipe { input_id: "oak_log", output_id: "coal", smelt_secs: 4.0, xp_reward: 0.20 },
+    SmeltRecipe { input_id: "raw_beef", output_id: "cooked_beef", smelt_secs: 5.0, xp_reward: 0.35 },
 ];
 
 pub fn find_smelt_recipe(input_id: &str) -> Option<&'static SmeltRecipe> {
     SMELT_RECIPES.iter().find(|r| r.input_id == input_id)
+}
+
+/// Returns true if `input_id` is an ore/raw metal/metal gear eligible for a Vanilla Blast Furnace.
+pub fn is_blast_furnace_input(input_id: &str) -> bool {
+    matches!(
+        input_id,
+        "raw_iron" | "raw_gold" | "raw_copper" | "ancient_debris"
+    ) || input_id.ends_with("_ore")
+        || input_id.starts_with("iron_")
+        || input_id.starts_with("golden_")
+        || input_id.starts_with("chainmail_")
+}
+
+/// Returns true if `input_id` is a cookable food item eligible for a Vanilla Smoker.
+pub fn is_smoker_input(input_id: &str) -> bool {
+    matches!(
+        input_id,
+        "raw_beef"
+            | "beef"
+            | "raw_porkchop"
+            | "porkchop"
+            | "raw_chicken"
+            | "chicken"
+            | "raw_mutton"
+            | "mutton"
+            | "raw_cod"
+            | "cod"
+            | "raw_salmon"
+            | "salmon"
+            | "raw_rabbit"
+            | "rabbit"
+            | "potato"
+            | "kelp"
+    )
 }
 
 /// Vanilla fuel burn duration in seconds (0.0 if not fuel).

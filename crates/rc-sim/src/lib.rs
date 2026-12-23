@@ -6,6 +6,12 @@
 //! - Vanilla water buoyancy, reduced underwater drag, and Spacebar upward swimming + shoreline pop-out
 //! - 0.6-block automatic slab step-up
 
+pub mod entity_interp;
+pub mod reconciliation;
+pub use entity_interp::{
+    EntityAnimPose, EntityAnimState, EntityPoseFlags, InterpolatedTransform, RemoteEntityTrack,
+    lerp_angle_deg, shortest_angle_delta, wrap_degrees,
+};
 pub mod vanilla_mechanics;
 pub mod vanilla_physics;
 
@@ -30,7 +36,7 @@ pub const PLAYER_HEIGHT: f64 = 1.8;
 pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
 pub const PLAYER_SNEAK_EYE_HEIGHT: f64 = 1.27;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Vec3 {
     pub x: f64,
     pub y: f64,

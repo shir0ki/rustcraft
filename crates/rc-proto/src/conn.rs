@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::chunk::{read_i32_be, read_i64_be};
 use crate::crypto::{Aes128Cfb8, generate_shared_secret, mojang_server_hash, rsa_pkcs1_v15_encrypt};
-use crate::nbt::{parse_biome_nbt_compound, read_uuid, skip_nbt_payload};
+use crate::nbt::read_uuid;
 use crate::text::decode_text_component_lossy;
 use crate::{
     HandshakeIntent, HandshakePacket, ProtoError, WorldEvent,
@@ -140,6 +140,19 @@ pub struct VanillaClientConn {
     registry: crate::java_registry::VanillaRegistryStore,
     config_resource_packs: Vec<WorldEvent>,
     pub(crate) brand_sent: bool,
+    mojang_session: Option<crate::mojang_auth::MojangSessionConfig>,
+}
+
+fn parse_uuid_hex_bytes(uuid: &str) -> Option<[u8; 16]> {
+    let clean: String = uuid.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 impl VanillaClientConn {
@@ -150,12 +163,28 @@ impl VanillaClientConn {
         username: &str,
         timeout: Duration,
     ) -> Result<Self, ProtoError> {
+        Self::connect_with_session(host, port, protocol_version, username, None, timeout).await
+    }
+
+    pub async fn connect_with_session(
+        host: &str,
+        port: u16,
+        protocol_version: i32,
+        username: &str,
+        mojang_session: Option<crate::mojang_auth::MojangSessionConfig>,
+        timeout: Duration,
+    ) -> Result<Self, ProtoError> {
         let stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
             .await
             .map_err(|_| ProtoError::Io("connection timed out".to_owned()))?
             .map_err(|e| ProtoError::Io(e.to_string()))?;
 
         let _ = stream.set_nodelay(true);
+
+        let login_uuid = mojang_session
+            .as_ref()
+            .and_then(|s| parse_uuid_hex_bytes(&s.profile_uuid))
+            .unwrap_or_else(|| offline_uuid_bytes(username));
 
         let mut conn = Self {
             stream,
@@ -168,6 +197,7 @@ impl VanillaClientConn {
             registry: crate::java_registry::VanillaRegistryStore::default(),
             config_resource_packs: Vec::new(),
             brand_sent: false,
+            mojang_session,
         };
 
         // 1. Handshake (Login intent)
@@ -186,7 +216,7 @@ impl VanillaClientConn {
         let mut login = Vec::with_capacity(username.len() + 20);
         write_varint(&mut login, 0x00);
         write_string(&mut login, username);
-        login.extend_from_slice(&offline_uuid_bytes(username));
+        login.extend_from_slice(&login_uuid);
         conn.send_raw(&login).await?;
 
         Ok(conn)
@@ -285,42 +315,7 @@ impl VanillaClientConn {
         body: &[u8],
         store: &mut crate::java_registry::VanillaRegistryStore,
     ) -> Result<(), ProtoError> {
-        let mut c = 0;
-        let registry_id = read_string(body, &mut c, 256)?;
-        let entry_count = read_varint(body, &mut c)?;
-        if !(0..=65_536).contains(&entry_count) {
-            return Err(ProtoError::Io(format!("invalid RegistryData entry_count: {entry_count}")));
-        }
-        let mut entries = Vec::with_capacity((entry_count as usize).min(4096));
-        let is_biome_reg = registry_id == "minecraft:worldgen/biome"
-            || registry_id.ends_with("/biome");
-        for _ in 0..(entry_count as usize) {
-            let entry_id = read_string(body, &mut c, 256)?;
-            if c >= body.len() {
-                break;
-            }
-            let has_data = body[c] != 0;
-            c += 1;
-            if has_data && c < body.len() {
-                let tag = body[c];
-                c += 1;
-                if is_biome_reg && tag == 10 {
-                    match parse_biome_nbt_compound(body, &mut c, &entry_id) {
-                        Ok(atmo) => store.register_biome(entry_id.clone(), atmo),
-                        Err(_) => {
-                            entries.push(entry_id);
-                            break;
-                        }
-                    }
-                } else if skip_nbt_payload(body, &mut c, tag, 0).is_err() {
-                    entries.push(entry_id);
-                    break;
-                }
-            }
-            entries.push(entry_id);
-        }
-        store.register_registry_entries(registry_id, entries);
-        Ok(())
+        store.apply_registry_data_packet(body).map(|_| ())
     }
 
     /// Parse Configuration `UpdateTags (0x0D)` registries and tag ID lists into `VanillaRegistryStore`.
@@ -478,7 +473,10 @@ impl VanillaClientConn {
                             let shared_secret = generate_shared_secret()?;
                             let server_hash = mojang_server_hash(&server_id, &shared_secret, public_key);
                             if should_auth {
-                                let session = crate::mojang_auth::MojangSessionConfig::load(None)
+                                let session = self
+                                    .mojang_session
+                                    .clone()
+                                    .or_else(|| crate::mojang_auth::MojangSessionConfig::load(None))
                                     .ok_or_else(|| {
                                         ProtoError::Io(
                                             "online-mode server requires Mojang session config, but none was found"
@@ -1311,5 +1309,386 @@ mod v71_uuid_tests {
                 0xa2, 0x16, 0x7e, 0x7d, 0x75, 0x39, 0xba, 0x7f,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod v76_workstation_protocol_tests {
+    use super::*;
+    use crate::{
+        SlotItem, encode_container_button_click, encode_container_click, encode_rename_item,
+        encode_select_trade, encode_set_beacon,
+    };
+
+    #[test]
+    fn c2s_workstation_packets_encode_and_decode_roundtrip_779_and_769() {
+        // 1. ContainerClick with changed_slots map (empty + populated) & carried item
+        let changed = [
+            (0i16, None),
+            (36i16, Some(SlotItem { item_id: 1070, count: 1 })),
+        ];
+        let carried = Some(SlotItem { item_id: 805, count: 16 });
+        for (proto, expected_pid) in [(779, 0x12), (769, 0x0F)] {
+            let pkt = encode_container_click(proto, 3, 42, 36, 0, 1, &changed, carried);
+            let mut c = 0usize;
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), expected_pid);
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 3); // window_id
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 42); // state_id
+            assert_eq!(i16::from_be_bytes([pkt[c], pkt[c + 1]]), 36);
+            c += 2;
+            assert_eq!(pkt[c] as i8, 0);
+            c += 1;
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1); // mode = quick_move
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 2); // 2 changed slots
+            // Slot 0 -> empty
+            assert_eq!(i16::from_be_bytes([pkt[c], pkt[c + 1]]), 0);
+            c += 2;
+            if proto >= 770 {
+                // HashedStack wire format (26.4.1 / 779)
+                assert_eq!(pkt[c], 0);
+                c += 1;
+                // Slot 36 -> present, item_id=1070, count=1, 0 added hashes, 0 removed IDs
+                assert_eq!(i16::from_be_bytes([pkt[c], pkt[c + 1]]), 36);
+                c += 2;
+                assert_eq!(pkt[c], 1);
+                c += 1;
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1070);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                // Carried -> present, item_id=805, count=16, 0 added hashes, 0 removed IDs
+                assert_eq!(pkt[c], 1);
+                c += 1;
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 805);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 16);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+            } else {
+                // Full Slot wire format (1.21.4 / 769)
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                // Slot 36 -> 1x item 1070 (0 added, 0 removed)
+                assert_eq!(i16::from_be_bytes([pkt[c], pkt[c + 1]]), 36);
+                c += 2;
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1070);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                // Carried -> 16x item 805
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 16);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 805);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+                assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0);
+            }
+            assert_eq!(c, pkt.len());
+        }
+
+        // 2. ContainerButtonClick (Enchanting Table / Loom / Stonecutter / Lectern)
+        for (proto, expected_pid) in [(779, 0x11), (769, 0x0E)] {
+            let pkt = encode_container_button_click(proto, 5, 2);
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), expected_pid);
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 5);
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 2);
+            assert_eq!(c, pkt.len());
+        }
+
+        // 3. RenameItem (Anvil)
+        for (proto, expected_pid) in [(779, 0x31), (769, 0x29)] {
+            let pkt = encode_rename_item(proto, "Excalibur 锋利V");
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), expected_pid);
+            assert_eq!(read_string(&pkt, &mut c, 64).unwrap(), "Excalibur 锋利V");
+            assert_eq!(c, pkt.len());
+        }
+
+        // 4. SelectTrade (Villager)
+        for (proto, expected_pid) in [(779, 0x34), (769, 0x2E)] {
+            let pkt = encode_select_trade(proto, 4);
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), expected_pid);
+            assert_eq!(read_varint(&pkt, &mut c).unwrap(), 4);
+            assert_eq!(c, pkt.len());
+        }
+
+        // 5. SetBeacon (primary + secondary, primary-only, none)
+        for (proto, expected_pid) in [(779, 0x35), (769, 0x32)] {
+            let pkt_both = encode_set_beacon(proto, Some(1), Some(10));
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt_both, &mut c).unwrap(), expected_pid);
+            assert_eq!(pkt_both[c], 1); c += 1;
+            assert_eq!(read_varint(&pkt_both, &mut c).unwrap(), 1);
+            assert_eq!(pkt_both[c], 1); c += 1;
+            assert_eq!(read_varint(&pkt_both, &mut c).unwrap(), 10);
+            assert_eq!(c, pkt_both.len());
+
+            let pkt_primary = encode_set_beacon(proto, Some(3), None);
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt_primary, &mut c).unwrap(), expected_pid);
+            assert_eq!(pkt_primary[c], 1); c += 1;
+            assert_eq!(read_varint(&pkt_primary, &mut c).unwrap(), 3);
+            assert_eq!(pkt_primary[c], 0); c += 1;
+            assert_eq!(c, pkt_primary.len());
+
+            let pkt_none = encode_set_beacon(proto, None, None);
+            let mut c = 0;
+            assert_eq!(read_varint(&pkt_none, &mut c).unwrap(), expected_pid);
+            assert_eq!(pkt_none[c], 0); c += 1;
+            assert_eq!(pkt_none[c], 0); c += 1;
+            assert_eq!(c, pkt_none.len());
+        }
+    }
+
+    #[test]
+    fn s2c_container_data_slot_respawn_and_experience_decode_779_and_769() {
+        // ContainerSetData (0x14 on both 779 & 769): furnace burn progress property=2, value=140
+        let mut d_buf = Vec::new();
+        write_varint(&mut d_buf, 2);
+        d_buf.extend_from_slice(&2i16.to_be_bytes());
+        d_buf.extend_from_slice(&140i16.to_be_bytes());
+        assert!(matches!(
+            VanillaClientConn::parse_play_event_779(0x14, &d_buf).unwrap(),
+            Some(WorldEvent::ContainerSetData { window_id: 2, property: 2, value: 140 })
+        ));
+        assert!(matches!(
+            VanillaClientConn::parse_play_event(0x14, &d_buf).unwrap(),
+            Some(WorldEvent::ContainerSetData { window_id: 2, property: 2, value: 140 })
+        ));
+
+        // ContainerSetSlot (0x15 on both 779 & 769): populated & empty + truncated error
+        let mut s_buf = Vec::new();
+        write_varint(&mut s_buf, 1);
+        write_varint(&mut s_buf, 9);
+        s_buf.extend_from_slice(&2i16.to_be_bytes());
+        write_varint(&mut s_buf, 64);
+        write_varint(&mut s_buf, 312);
+        assert!(matches!(
+            VanillaClientConn::parse_play_event_779(0x15, &s_buf).unwrap(),
+            Some(WorldEvent::ContainerSetSlot { window_id: 1, state_id: 9, slot: 2, item_count: 64, item_id: 312 })
+        ));
+        assert!(matches!(
+            VanillaClientConn::parse_play_event(0x15, &s_buf).unwrap(),
+            Some(WorldEvent::ContainerSetSlot { window_id: 1, state_id: 9, slot: 2, item_count: 64, item_id: 312 })
+        ));
+        // Empty slot (count = 0, no item_id)
+        let mut empty_slot = Vec::new();
+        write_varint(&mut empty_slot, 1);
+        write_varint(&mut empty_slot, 10);
+        empty_slot.extend_from_slice(&2i16.to_be_bytes());
+        write_varint(&mut empty_slot, 0);
+        assert!(matches!(
+            VanillaClientConn::parse_play_event_779(0x15, &empty_slot).unwrap(),
+            Some(WorldEvent::ContainerSetSlot { window_id: 1, state_id: 10, slot: 2, item_count: 0, item_id: 0 })
+        ));
+        // Truncated ContainerSetSlot must fail cleanly
+        assert!(VanillaClientConn::parse_play_event_779(0x15, &s_buf[..4]).is_err());
+
+        // SetExperience (0x6A on 779, 0x60 on 769)
+        let mut xp_buf = Vec::new();
+        xp_buf.extend_from_slice(&0.75f32.to_be_bytes());
+        write_varint(&mut xp_buf, 30);
+        write_varint(&mut xp_buf, 1395);
+        match VanillaClientConn::parse_play_event_779(0x6A, &xp_buf).unwrap() {
+            Some(WorldEvent::ExperienceUpdate { progress, level: 30, total_xp: 1395 }) => {
+                assert!((progress - 0.75).abs() < 1e-6);
+            }
+            other => panic!("unexpected 779 xp: {other:?}"),
+        }
+        match VanillaClientConn::parse_play_event(0x60, &xp_buf).unwrap() {
+            Some(WorldEvent::ExperienceUpdate { progress, level: 30, total_xp: 1395 }) => {
+                assert!((progress - 0.75).abs() < 1e-6);
+            }
+            other => panic!("unexpected 769 xp: {other:?}"),
+        }
+
+        // Respawn (0x55 on 779, 0x4B on 769) + truncated check
+        let mut r_buf = Vec::new();
+        write_varint(&mut r_buf, 2);
+        write_string(&mut r_buf, "minecraft:the_end");
+        match VanillaClientConn::parse_play_event_779(0x55, &r_buf).unwrap() {
+            Some(WorldEvent::DimensionRespawn { dimension_name }) => {
+                assert_eq!(dimension_name, "minecraft:the_end");
+            }
+            other => panic!("unexpected 779 respawn: {other:?}"),
+        }
+        match VanillaClientConn::parse_play_event(0x4B, &r_buf).unwrap() {
+            Some(WorldEvent::DimensionRespawn { dimension_name }) => {
+                assert_eq!(dimension_name, "minecraft:the_end");
+            }
+            other => panic!("unexpected 769 respawn: {other:?}"),
+        }
+        assert!(VanillaClientConn::parse_play_event_779(0x55, &[2]).is_err());
+
+        // Truncated ContainerSetContent must not fabricate bogus (item_count, 0) slots
+        let mut trunc_cc = Vec::new();
+        write_varint(&mut trunc_cc, 1);
+        write_varint(&mut trunc_cc, 2);
+        write_varint(&mut trunc_cc, 1);
+        write_varint(&mut trunc_cc, 5); // item_count=5, missing item_id/added/removed
+        match VanillaClientConn::parse_play_event_779(0x13, &trunc_cc).unwrap() {
+            Some(WorldEvent::ContainerSetContent { slots, .. }) => assert!(slots.is_empty()),
+            other => panic!("unexpected truncated container content: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod v77_sync_protocol_tests {
+    use super::*;
+    use crate::{
+        EntityMetadataValue, MoveFlags, PlayerCommandAction, PlayerPositionSync, SequenceCounter,
+        WorldEvent, encode_confirm_teleport, encode_move_player_pos, encode_move_player_pos_rot,
+        encode_move_player_rot, encode_move_player_status_only, encode_player_command,
+        encode_use_item, encode_use_item_on, read_varint, read_varlong, write_string, write_varint,
+    };
+
+    #[test]
+    fn c2s_high_freq_move_command_and_use_packets_roundtrip_779_and_769() {
+        let flags = MoveFlags { on_ground: true, horizontal_collision: true };
+        assert_eq!(flags.to_wire_byte(), 0x03);
+
+        // ConfirmTeleportation
+        let tp_779 = encode_confirm_teleport(779, 99, 1.0, 64.0, -2.0, 45.0, -10.0);
+        let mut c = 0;
+        assert_eq!(read_varint(&tp_779, &mut c).unwrap(), 0x00);
+        assert_eq!(read_varint(&tp_779, &mut c).unwrap(), 99);
+        assert_eq!(c + 32, tp_779.len());
+        let tp_769 = encode_confirm_teleport(769, 99, 1.0, 64.0, -2.0, 45.0, -10.0);
+        let mut c = 0;
+        assert_eq!(read_varint(&tp_769, &mut c).unwrap(), 0x00);
+        assert_eq!(read_varint(&tp_769, &mut c).unwrap(), 99);
+        assert_eq!(c, tp_769.len());
+
+        // MovePlayerPos / PosRot / Rot / StatusOnly
+        for (proto, p_id, pr_id, r_id, s_id) in [(779, 0x1E, 0x1F, 0x20, 0x21), (769, 0x1C, 0x1D, 0x1E, 0x1F)] {
+            let p_pos = encode_move_player_pos(proto, 10.5, 64.0, -5.25, flags);
+            let mut c = 0;
+            assert_eq!(read_varint(&p_pos, &mut c).unwrap(), p_id);
+            assert_eq!(p_pos.last().copied().unwrap(), 0x03);
+            assert_eq!(p_pos.len(), c + 24 + 1);
+
+            let p_pr = encode_move_player_pos_rot(proto, 10.5, 64.0, -5.25, 90.0, 0.0, flags);
+            let mut c = 0;
+            assert_eq!(read_varint(&p_pr, &mut c).unwrap(), pr_id);
+            assert_eq!(p_pr.last().copied().unwrap(), 0x03);
+            assert_eq!(p_pr.len(), c + 32 + 1);
+
+            let p_rot = encode_move_player_rot(proto, 90.0, -15.0, MoveFlags { on_ground: false, horizontal_collision: true });
+            let mut c = 0;
+            assert_eq!(read_varint(&p_rot, &mut c).unwrap(), r_id);
+            assert_eq!(p_rot.last().copied().unwrap(), 0x02);
+            assert_eq!(p_rot.len(), c + 8 + 1);
+
+            let p_st = encode_move_player_status_only(proto, flags);
+            let mut c = 0;
+            assert_eq!(read_varint(&p_st, &mut c).unwrap(), s_id);
+            assert_eq!(p_st[c], 0x03);
+        }
+
+        // PlayerCommand (StartFallFlying = 8)
+        let cmd = encode_player_command(779, 12, PlayerCommandAction::StartFallFlying as i32, 0);
+        let mut c = 0;
+        assert_eq!(read_varint(&cmd, &mut c).unwrap(), 0x2A);
+        assert_eq!(read_varint(&cmd, &mut c).unwrap(), 12);
+        assert_eq!(read_varint(&cmd, &mut c).unwrap(), 8);
+        assert_eq!(read_varint(&cmd, &mut c).unwrap(), 0);
+        assert_eq!(c, cmd.len());
+
+        // SequenceCounter + UseItem / UseItemOn
+        let mut seq = SequenceCounter::new();
+        let s1 = seq.next();
+        let s2 = seq.next();
+        assert_eq!((s1, s2), (1, 2));
+        let u = encode_use_item(779, 0, s1, 10.0, 20.0);
+        let mut c = 0;
+        assert_eq!(read_varint(&u, &mut c).unwrap(), 0x43);
+        assert_eq!(read_varint(&u, &mut c).unwrap(), 0);
+        assert_eq!(read_varint(&u, &mut c).unwrap(), 1);
+        assert_eq!(u.len(), c + 8);
+
+        let uo = encode_use_item_on(779, 0, 5, 64, -3, 1, [0.5, 1.0, 0.5], false, false, s2);
+        let mut c = 0;
+        assert_eq!(read_varint(&uo, &mut c).unwrap(), 0x42);
+        assert_eq!(read_varint(&uo, &mut c).unwrap(), 0);
+        let pos_i64 = i64::from_be_bytes(uo[c..c + 8].try_into().unwrap());
+        c += 8;
+        assert_eq!(unpack_block_pos(pos_i64), (5, 64, -3));
+        assert_eq!(read_varint(&uo, &mut c).unwrap(), 1);
+        c += 12 + 2;
+        assert_eq!(read_varint(&uo, &mut c).unwrap(), 2);
+        assert_eq!(c, uo.len());
+    }
+
+    #[test]
+    fn s2c_player_pos_section_blocks_entity_data_attrs_and_chat_decode() {
+        // 1. SynchronizePlayerPosition (with velocity & relative flags) + truncation check
+        let mut tp = Vec::new();
+        write_varint(&mut tp, 77);
+        for v in [1.0f64, 2.0, 3.0, 0.1, 0.2, 0.3] {
+            tp.extend_from_slice(&v.to_be_bytes());
+        }
+        tp.extend_from_slice(&90.0f32.to_be_bytes());
+        tp.extend_from_slice(&(-5.0f32).to_be_bytes());
+        tp.extend_from_slice(&(PlayerPositionSync::REL_X | PlayerPositionSync::REL_DELTA_Y).to_be_bytes());
+        let p = VanillaClientConn::parse_player_position_sync(&tp).unwrap();
+        assert_eq!(p.teleport_id, 77);
+        assert_eq!(p.relatives, PlayerPositionSync::REL_X | PlayerPositionSync::REL_DELTA_Y);
+        let (pos, vel, yaw, pitch) = p.apply_to([10.0, 0.0, 0.0], [0.0, 0.5, 0.0], 0.0, 0.0);
+        assert_eq!(pos, [11.0, 2.0, 3.0]);
+        assert!((vel[1] - 0.7).abs() < 1e-9);
+        assert_eq!((yaw, pitch), (90.0, -5.0));
+        assert!(VanillaClientConn::parse_player_position_sync(&tp[..12]).is_err());
+
+        // 2. SectionBlocksUpdate (bounded + exact coords)
+        let mut sbu = Vec::new();
+        let packed_sp = ((1i64 & 0x3F_FFFF) << 42) | ((2i64 & 0x3F_FFFF) << 20) | (4i64 & 0xF_FFFF);
+        sbu.extend_from_slice(&packed_sp.to_be_bytes());
+        write_varint(&mut sbu, 1);
+        let entry = (34i64 << 12) | (3 << 8) | (5 << 4) | 7;
+        let mut ev = entry as u64; loop { let mut b = (ev & 0x7F) as u8; ev >>= 7; if ev != 0 { b |= 0x80; } sbu.push(b); if ev == 0 { break; } }
+        let changes = VanillaClientConn::parse_section_blocks_update(&sbu).unwrap();
+        assert_eq!(changes, vec![(19, 71, 37, 34)]);
+        // Reject negative / absurd count
+        let mut bad_sbu = packed_sp.to_be_bytes().to_vec();
+        write_varint(&mut bad_sbu, -1);
+        assert!(VanillaClientConn::parse_section_blocks_update(&bad_sbu).is_err());
+
+        // 3. SetEntityData (health + flags + pose, skipping leading VarInt cleanly)
+        let mut ed = Vec::new();
+        write_varint(&mut ed, 55);
+        ed.push(1); write_varint(&mut ed, 1); write_varint(&mut ed, 300); // air ticks VarInt
+        ed.push(0); write_varint(&mut ed, 0); ed.push(0x20); // invisible flag byte
+        ed.push(9); write_varint(&mut ed, 3); ed.extend_from_slice(&14.5f32.to_be_bytes()); // health float
+        ed.push(6); write_varint(&mut ed, 20); write_varint(&mut ed, 5); // pose=5 (crouching)
+        ed.push(0xFF);
+        let parsed_ed = VanillaClientConn::parse_set_entity_data(&ed).unwrap();
+        assert_eq!(parsed_ed.entity_id, 55);
+        assert_eq!(parsed_ed.flags, Some(0x20));
+        assert_eq!(parsed_ed.health, Some(14.5));
+        assert_eq!(parsed_ed.pose, Some(5));
+        assert!(parsed_ed.entries.iter().any(|e| matches!(e.value, EntityMetadataValue::Pose(5))));
+        assert!(matches!(
+            VanillaClientConn::parse_play_event(0x5C, &ed).unwrap(),
+            Some(WorldEvent::EntityMetadataFlags { entity_id: 55, flags: 0x20 })
+        ));
+
+        // 4. UpdateAttributes (movement_speed + 1 modifier)
+        let mut attr = Vec::new();
+        write_varint(&mut attr, 1);
+        write_varint(&mut attr, 1);
+        write_varint(&mut attr, 17); // attribute id
+        attr.extend_from_slice(&0.1f64.to_be_bytes());
+        write_varint(&mut attr, 1);
+        write_string(&mut attr, "minecraft:sprinting");
+        attr.extend_from_slice(&0.3f64.to_be_bytes());
+        attr.push(2); // multiply_total
+        let parsed_attr = VanillaClientConn::parse_update_attributes(&attr).unwrap();
+        assert_eq!(parsed_attr.entity_id, 1);
+        assert_eq!(parsed_attr.entries.len(), 1);
+        assert!((parsed_attr.entries[0].base_value - 0.1).abs() < 1e-9);
+        assert_eq!(parsed_attr.entries[0].modifier_count, 1);
+
+        // 5. DisguisedChat + SystemChat empty guard
+        assert!(VanillaClientConn::parse_disguised_chat(&[]).is_err());
+        let _ = read_varlong;
     }
 }

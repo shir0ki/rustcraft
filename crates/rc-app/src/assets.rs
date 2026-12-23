@@ -148,8 +148,11 @@ pub struct VanillaAtlas {
     pub animated_tiles: Vec<AnimatedTileStrip>,
     /// Data-driven block models parsed from `assets/minecraft/models/block/*.json` inside `minecraft.jar`.
     pub block_models: HashMap<String, ParsedBlockModel>,
+    /// Full v76 `rc-mesh` raw JSON block models for parent-chain resolution & element rotation meshing.
+    pub raw_block_models: HashMap<String, rc_mesh::block_model::RawBlockModel>,
     /// Blockstate short-name -> primary model stem parsed from `assets/minecraft/blockstates/*.json`.
     pub blockstate_models: HashMap<String, String>,
+    pub blockstate_defs: HashMap<String, rc_mesh::blockstate::BlockStateDefinition>,
     /// 1.21.4 Client item model definitions parsed from `assets/minecraft/items/*.json`.
     pub item_model_defs: HashMap<String, ParsedItemModelDef>,
 }
@@ -175,7 +178,9 @@ impl VanillaAtlas {
             gui_sprites: HashMap::new(),
             animated_tiles: Vec::new(),
             block_models: HashMap::new(),
+            raw_block_models: HashMap::new(),
             blockstate_models: HashMap::new(),
+            blockstate_defs: HashMap::new(),
             item_model_defs: HashMap::new(),
         }
     }
@@ -318,6 +323,40 @@ impl VanillaAtlas {
     /// 1.21.4 Look up a parsed client item model definition (`assets/minecraft/items/<short>.json`).
     pub fn resolve_item_model_def(&self, short: &str) -> Option<&ParsedItemModelDef> {
         self.item_model_defs.get(short)
+    }
+
+    /// Resolve full Vanilla `blockstates/*.json` models (variants + multipart + coordinate-hashed weights)
+    /// for `block_id` and its property map at world block coordinates `pos`.
+    #[allow(dead_code)]
+    pub fn resolve_blockstate_models(
+        &self,
+        block_id: &str,
+        props: &std::collections::BTreeMap<String, String>,
+        pos: [i32; 3],
+    ) -> Vec<rc_mesh::blockstate::AppliedModelRef> {
+        let key = block_id.strip_prefix("minecraft:").unwrap_or(block_id);
+        let Some(def) = self.blockstate_defs.get(key) else {
+            return Vec::new();
+        };
+        def.select_models(props, pos)
+    }
+
+    /// Resolve a full Vanilla JSON block model (walking `parent` inheritance & `#texture` variables)
+    /// via `rc_mesh::block_model::resolve_block_model_chain`.
+    #[allow(dead_code)]
+    pub fn resolve_mc_block_model(&self, short: &str) -> Option<rc_mesh::block_model::ResolvedBlockModel> {
+        let stem = self
+            .blockstate_models
+            .get(short)
+            .map(String::as_str)
+            .unwrap_or(short);
+        rc_mesh::block_model::resolve_block_model_chain(stem, |id| {
+            let key = id
+                .strip_prefix("minecraft:")
+                .unwrap_or(id);
+            let key = key.strip_prefix("block/").unwrap_or(key);
+            self.raw_block_models.get(key).cloned()
+        })
     }
 
     /// 1.15.2 Resolve `gui_light` (`true` = `"front"` flat shading, `false` = `"side"` 3D block shading)
@@ -1033,6 +1072,26 @@ fn load_from_jar<F: FnMut(usize, usize)>(path: &Path, on_progress: &mut F) -> Re
         tile_index: index,
         gui_sprites,
         animated_tiles,
+        raw_block_models: {
+            let mut raw = HashMap::with_capacity(model_entries.len());
+            for mpath in &model_entries {
+                let Some(stem) = mpath
+                    .strip_prefix("assets/minecraft/models/block/")
+                    .and_then(|s| s.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if let Ok(mut zf) = zip.by_name(mpath) {
+                    let mut text = String::new();
+                    if zf.read_to_string(&mut text).is_ok() {
+                        if let Some(parsed) = rc_mesh::block_model::parse_raw_block_model_json(&text) {
+                            raw.insert(stem.to_owned(), parsed);
+                        }
+                    }
+                }
+            }
+            raw
+        },
         block_models: {
             let mut models = HashMap::with_capacity(model_entries.len());
             for mpath in &model_entries {
@@ -1052,6 +1111,26 @@ fn load_from_jar<F: FnMut(usize, usize)>(path: &Path, on_progress: &mut F) -> Re
                 }
             }
             models
+        },
+        blockstate_defs: {
+            let mut defs = HashMap::with_capacity(blockstate_entries.len());
+            for bpath in &blockstate_entries {
+                let Some(stem) = bpath
+                    .strip_prefix("assets/minecraft/blockstates/")
+                    .and_then(|s| s.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if let Ok(mut zf) = zip.by_name(bpath) {
+                    let mut text = String::new();
+                    if zf.read_to_string(&mut text).is_ok() {
+                        if let Ok(parsed) = rc_mesh::blockstate::parse_blockstate_json(&text) {
+                            defs.insert(stem.to_owned(), parsed);
+                        }
+                    }
+                }
+            }
+            defs
         },
         blockstate_models: {
             let mut bs = HashMap::with_capacity(blockstate_entries.len());

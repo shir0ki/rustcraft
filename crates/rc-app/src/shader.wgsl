@@ -5,9 +5,10 @@
 //   * Authentic Vanilla day -> sunrise/sunset horizon glow -> starlit night transitions
 //   * Crisp square Vanilla Sun & Moon + classic flat drifting Vanilla clouds
 //   * Linear-space biome grass/foliage/water tints & smooth underwater/distance fog (zero artificial tone-map washout)
-// - Shader Pack mode (`bsl_params.x >= 0.5`, BSL / Complementary / SEUS / custom):
-//   * 2048x2048 3x3 PCF soft shadows, Rayleigh/Mie sky, volumetric FBM clouds,
-//     wind-waving foliage, Fresnel/caustic water, wet rain sheen, volumetric sun shafts & ACES tone mapping
+// - Shader Pack mode (`bsl_params.x >= 0.5`, Warm Daylight / Crisp Daylight / Cinematic Golden / custom):
+//   * 2048x2048 rotated Poisson-disk PCF soft shadows, Rayleigh/Mie sky, volumetric FBM clouds,
+//     wind-waving foliage with subsurface scattering, Fresnel/caustic/moonlit water, wet rain sheen,
+//     volumetric sun shafts & ACES tone mapping
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -534,22 +535,41 @@ fn sample_atlas_tile(tile_idx: u32, uv: vec2<f32>) -> vec4<f32> {
     return mix(c0, avg, mip_blend);
 }
 
-fn sample_shadow(light_pos: vec4<f32>, ndotl: f32) -> f32 {
+fn sample_shadow(light_pos: vec4<f32>, ndotl: f32, frag_xy: vec2<f32>) -> f32 {
     let proj = light_pos.xyz / light_pos.w;
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z > 1.0 || proj.z < 0.0) {
         return 1.0;
     }
-    let bias = max(0.0022 * (1.0 - ndotl), 0.00055);
-    let texel = 1.0 / 2048.0;
+    let bias = max(0.0020 * (1.0 - ndotl), 0.00048);
+    let texel = 1.35 / 2048.0;
+    // Interleaved Gradient Noise per-pixel angle rotation eliminates regular grid banding
+    let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let ang = ign * 6.2831853;
+    let s = sin(ang);
+    let c = cos(ang);
+    let rot = mat2x2<f32>(vec2<f32>(c, s), vec2<f32>(-s, c));
+    let taps = array<vec2<f32>, 9>(
+        vec2<f32>( 0.000,  0.000),
+        vec2<f32>( 0.955, -0.181),
+        vec2<f32>(-0.562,  0.808),
+        vec2<f32>(-0.841, -0.521),
+        vec2<f32>( 0.344,  0.918),
+        vec2<f32>( 0.482, -0.785),
+        vec2<f32>(-0.946,  0.224),
+        vec2<f32>( 0.112,  0.468),
+        vec2<f32>(-0.295, -0.372),
+    );
     var sum = 0.0;
-    for (var oy = -1; oy <= 1; oy++) {
-        for (var ox = -1; ox <= 1; ox++) {
-            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
-            sum += textureSampleCompare(shadow_map, shadow_sampler, uv + offset, proj.z - bias);
-        }
+    for (var i = 0u; i < 9u; i++) {
+        let offset = (rot * taps[i]) * texel;
+        sum += textureSampleCompare(shadow_map, shadow_sampler, uv + offset, proj.z - bias);
     }
-    return sum / 9.0;
+    let raw_shadow = sum / 9.0;
+    // Smoothly fade shadow map edges into lit terrain to avoid harsh rectangular cutoffs
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.0, 0.06, edge);
+    return mix(1.0, raw_shadow, edge_fade);
 }
 
 /// Procedural 16x16 pixel-aligned Minecraft block-breaking crack mask (stage 0..9).
@@ -795,8 +815,16 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Mojang 16-level non-linear lightmap brightness curve (smoothly interpolated per vertex!)
+    let hand_lvl = f32((globals.render_meta.y >> 16u) & 0xFu) / 15.0;
+    let hand_is_soul = ((globals.render_meta.y >> 20u) & 1u) != 0u;
+    let hand_radius = max(hand_lvl * 14.5, 0.001);
+    let hand_atten = select(
+        0.0,
+        pow(clamp(1.0 - dist / hand_radius, 0.0, 1.0), 1.85) * hand_lvl * (0.45 + 0.55 * max(dot(n, view_dir), 0.0)),
+        hand_lvl > 0.01,
+    );
     let sky_curve = vanilla_light_curve(input.light_levels.x);
-    let blk_curve = vanilla_light_curve(input.light_levels.y);
+    let blk_curve = vanilla_light_curve(max(input.light_levels.y, hand_atten * 0.92));
     let face_shade = vanilla_face_shade(input.normal_idx);
 
     var shaded = vec3<f32>(0.0);
@@ -875,32 +903,46 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         // =====================================================================
-        // PLUGGABLE SHADER PACK PIPELINE (BSL / Complementary / SEUS)
+        // PLUGGABLE SHADER PACK PIPELINE (MODERN WGSL PBR & ATMOSPHERE)
         // =====================================================================
         if (is_water) {
             let wp = input.world_pos.xz;
-            let w1 = sin(wp.x * 2.6 + time * 2.2) * cos(wp.y * 2.1 - time * 1.7);
-            let w2 = sin((wp.x - wp.y) * 4.3 - time * 2.9);
-            let bump = vec3<f32>(w1 * 0.09 + w2 * 0.045, 1.0, (w1 - w2) * 0.075);
-            n = normalize(mix(n, normalize(bump), 0.85));
+            let w1 = sin(wp.x * 2.5 + time * 2.1) * cos(wp.y * 2.0 - time * 1.6);
+            let w2 = sin((wp.x - wp.y) * 4.1 - time * 2.8);
+            let w3 = cos((wp.x * 1.7 + wp.y * 2.9) * 2.2 + time * 1.9);
+            let bump = vec3<f32>(w1 * 0.085 + w2 * 0.040 + w3 * 0.025, 1.0, (w1 - w2) * 0.072 + w3 * 0.028);
+            n = normalize(mix(n, normalize(bump), 0.88));
         }
 
-        let sky_factor = clamp(sky_curve, 0.04, 1.0);
+        let dim_id = globals.render_meta.y & 0xFFu;
+        let sky_factor = select(clamp(sky_curve, 0.012, 1.0), 0.0, dim_id != 0u);
         let ndotl = max(dot(n, sun_dir), 0.0);
         // 1.21.6+ Vibrant Visuals Pixel-Locked Shadow Snap (snaps shadow sample to 1/16 block texel grid)
         let snapped_world = floor(input.world_pos * 16.0 + 0.5) / 16.0;
         let snapped_light_pos = globals.light_view_proj * vec4<f32>(snapped_world, 1.0);
-        let shadow = sample_shadow(snapped_light_pos, ndotl);
+        let shadow = select(sample_shadow(snapped_light_pos, ndotl, input.clip_pos.xy), 1.0, dim_id != 0u);
 
-        // Hemisphere sky ambient + subtle Vanilla face-shade readability
+        // Hemisphere sky ambient + dimension-accurate Nether/End atmosphere
         let face_readability = mix(0.75, 1.0, face_shade);
         let sky_hemi_day = mix(0.34, 0.58, n.y * 0.5 + 0.5) * vec3<f32>(0.80, 0.90, 1.08);
-        let sky_hemi_night = mix(0.06, 0.14, n.y * 0.5 + 0.5) * vec3<f32>(0.42, 0.58, 1.02);
+        let sky_hemi_night = mix(0.05, 0.13, n.y * 0.5 + 0.5) * vec3<f32>(0.42, 0.58, 1.02);
         var ambient = mix(sky_hemi_night, sky_hemi_day, day * (1.0 - rain * 0.45)) * sky_factor * face_readability;
+        if (dim_id == 1u) {
+            // Nether: warm crimson-amber volumetric bounce from lava seas & netherrack
+            let lava_bounce = mix(0.42, 0.24, n.y * 0.5 + 0.5);
+            ambient = vec3<f32>(0.54, 0.24, 0.18) * lava_bounce * face_readability;
+        } else if (dim_id == 2u) {
+            // The End: eerie violet-lavender void hemisphere light
+            let void_hemi = mix(0.30, 0.48, n.y * 0.5 + 0.5);
+            ambient = vec3<f32>(0.40, 0.34, 0.56) * void_hemi * face_readability;
+        } else {
+            // Subtle moody cave ambient floor so unlit deep caves feel genuinely atmospheric
+            ambient += vec3<f32>(0.012, 0.014, 0.020) * (1.0 - sky_factor);
+        }
         let bounce = max(-n.y, 0.0) * 0.10 * day * sky_factor * vec3<f32>(0.92, 0.82, 0.65);
         // 1.21.6+ Vibrant Visuals Animated Underwater Caustics on sunlit submerged terrain
         var caustics = vec3<f32>(0.0);
-        if (!is_water && input.world_pos.y < 62.6 && sky_factor > 0.35 && day > 0.15) {
+        if (!is_water && dim_id == 0u && input.world_pos.y < 62.6 && sky_factor > 0.35 && day > 0.15) {
             let cp = input.world_pos.xz * 1.85;
             let c1 = sin(cp.x + time * 1.8 + sin(cp.y * 0.9 - time * 1.2));
             let c2 = cos(cp.y * 1.1 - time * 1.5 + cos(cp.x * 0.8 + time * 1.4));
@@ -910,10 +952,13 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         ambient += caustics;
         ambient += bounce;
 
-        // Warm Torch / Glowstone block light with gentle candle flicker
-        let flicker = 0.96 + 0.04 * sin(time * 7.5 + input.world_pos.x * 1.7);
-        let torch_tint = mix(vec3<f32>(1.22, 0.72, 0.32), vec3<f32>(1.18, 0.94, 0.68), blk_curve);
-        let torch_light = torch_tint * blk_curve * flicker * 1.24;
+        // Warm Torch / Glowstone block light + dynamic handheld torch/soul-lantern glow
+        let flicker = 0.96 + 0.04 * sin(time * 7.5 + input.world_pos.x * 1.7 + input.world_pos.z * 1.3);
+        let cave_boost = mix(1.28, 1.0, smoothstep(0.05, 0.45, sky_factor * day));
+        let torch_tint = mix(vec3<f32>(1.26, 0.68, 0.28), vec3<f32>(1.20, 0.95, 0.70), blk_curve);
+        let hand_tint = select(vec3<f32>(1.28, 0.76, 0.34), vec3<f32>(0.36, 0.92, 1.15), hand_is_soul);
+        let hand_glow = hand_tint * hand_atten * flicker * 0.95 * cave_boost;
+        let torch_light = torch_tint * blk_curve * flicker * 1.26 * cave_boost + hand_glow;
 
         ambient += vec3<f32>(0.54, 0.58, 0.66) * night_vision;
 
@@ -925,12 +970,22 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         let sun_strength = 1.15 * (1.0 - rain * 0.72);
         let sun_light = sun_col * ndotl * shadow * sun_strength * day * sky_factor;
 
+        // Back-lit subsurface scattering on foliage/grass when looking toward the sun
+        let is_foliage_sss = !is_water && (input.flags == 2u || input.flags == 3u || input.flags == 6u);
+        var sss_light = vec3<f32>(0.0);
+        if (is_foliage_sss) {
+            let back_scatter = pow(max(dot(-view_dir, sun_dir), 0.0), 3.0);
+            sss_light = sun_col * vec3<f32>(0.42, 0.56, 0.24) * back_scatter * (0.35 + 0.65 * shadow) * day * sky_factor * (1.0 - rain * 0.7);
+        }
+
         let moon_ndotl = max(dot(n, -sun_dir), 0.0);
         let moon_light = vec3<f32>(0.22, 0.32, 0.56) * moon_ndotl * (1.0 - day) * 0.42 * sky_factor;
         let hide_sky_flashes = ((globals.render_meta.y >> 10u) & 1u) != 0u;
         let flash_light = select(vec3<f32>(0.75, 0.84, 1.0) * thunder * sky_factor, vec3<f32>(0.0), hide_sky_flashes);
 
-        shaded = base * (ambient + sun_light + moon_light + torch_light + flash_light) * input.ao;
+        // Emissive blocks (torches, glowstone, lava, sea lanterns) radiate HDR energy into the Karis Bloom pass
+        let emissive_glow = select(vec3<f32>(0.0), base * vec3<f32>(1.35, 1.24, 1.08), is_emissive);
+        shaded = base * (ambient + sun_light + sss_light + moon_light + torch_light + flash_light) * input.ao + emissive_glow;
 
         // Wet rain puddle specular sheen on exposed top faces
         if (!is_water && rain > 0.05 && n.y > 0.7 && sky_factor > 0.82) {
@@ -943,6 +998,8 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         if (is_water) {
             let half_v = normalize(sun_dir + view_dir);
             let spec = pow(max(dot(n, half_v), 0.0), 180.0) * shadow * day * (1.0 - rain * 0.7);
+            let moon_half = normalize(-sun_dir + view_dir);
+            let moon_spec = pow(max(dot(n, moon_half), 0.0), 96.0) * (1.0 - day) * (1.0 - rain * 0.75) * 0.42;
             let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 4.0);
             let refl = sky_color(reflect(-view_dir, n), true);
             let cp = input.world_pos.xz * 1.45 + vec2<f32>(time * 0.6, -time * 0.45);
@@ -951,7 +1008,8 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
             let caustic = pow(clamp(c1 * c2 * 2.2, 0.0, 1.0), 3.0) * day * shadow * 0.45 * (1.0 - rain * 0.6);
             let aqua_body = mix(shaded, vec3<f32>(0.10, 0.44, 0.66) * (0.35 + 0.65 * day), 0.42);
             shaded = mix(aqua_body + vec3<f32>(0.30, 0.68, 0.84) * caustic, refl, clamp(fresnel * 0.56, 0.08, 0.72))
-                + sun_col * spec * 1.65;
+                + sun_col * spec * 1.65
+                + vec3<f32>(0.55, 0.70, 0.98) * moon_spec;
             alpha = clamp(0.56 + fresnel * 0.36, 0.56, 0.90);
         }
 

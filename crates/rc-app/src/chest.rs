@@ -75,6 +75,62 @@ impl ChestStore {
         self.chests.get(&pos)
     }
 
+    /// Peek the first non-empty stack's `catalog_idx` in the chest at `pos` (for hopper transfer).
+    pub fn peek_first_item(&self, pos: [i32; 3]) -> Option<usize> {
+        let slots = self.chests.get(&pos)?;
+        slots.iter().flatten().next().map(|s| s.catalog_idx)
+    }
+
+    /// Remove 1 item from the first non-empty slot in the chest at `pos`.
+    pub fn take_one_from(&mut self, pos: [i32; 3]) -> Option<usize> {
+        let slots = self.chests.get_mut(&pos)?;
+        for slot in slots.iter_mut() {
+            if let Some(st) = slot.as_mut() {
+                let idx = st.catalog_idx;
+                if st.count > 1 {
+                    st.count -= 1;
+                } else {
+                    *slot = None;
+                }
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Check whether a chest at `pos` can accept 1 item of `catalog_idx`.
+    pub fn can_insert_one_at(&self, pos: [i32; 3], catalog_idx: usize, max_stack: u8) -> bool {
+        let Some(slots) = self.chests.get(&pos) else {
+            return true;
+        };
+        let cap = max_stack.max(1);
+        slots.iter().any(|s| match s {
+            None => true,
+            Some(st) => st.catalog_idx == catalog_idx && st.count < cap,
+        })
+    }
+
+    /// Insert 1 item of `catalog_idx` into the chest at `pos` (stacking first, then empty slot).
+    pub fn insert_one_at(&mut self, pos: [i32; 3], catalog_idx: usize, max_stack: u8) -> bool {
+        let slots = self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        let cap = max_stack.max(1);
+        for slot in slots.iter_mut() {
+            if let Some(st) = slot.as_mut() {
+                if st.catalog_idx == catalog_idx && st.count < cap {
+                    st.count += 1;
+                    return true;
+                }
+            }
+        }
+        for slot in slots.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(ItemStack { catalog_idx, count: 1 });
+                return true;
+            }
+        }
+        false
+    }
+
     /// Move the currently selected hotbar stack into the open chest.
     pub fn store_selected(&mut self, inv: &mut PlayerInventory) -> Option<String> {
         let pos = self.active_pos?;

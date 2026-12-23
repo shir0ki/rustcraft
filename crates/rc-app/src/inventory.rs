@@ -1563,11 +1563,14 @@ impl PlayerInventory {
         let offered = crate::armor::enchanting_slot_levels(self.enchanting_bookshelves, 4);
         let req_level = offered[tier_idx] as u32;
         let spend_lvls = crate::armor::ENCHANTING_LAPIS_COSTS[tier_idx] as u32;
-        if self.mode != GameMode::Creative && self.xp_level < req_level.max(spend_lvls) {
-            return None;
-        }
         if self.mode != GameMode::Creative {
+            if self.xp_level < req_level.max(spend_lvls)
+                || self.count_item("lapis_lazuli") < spend_lvls
+            {
+                return None;
+            }
             self.xp_level -= spend_lvls;
+            self.consume_item("lapis_lazuli", spend_lvls as u8);
         }
         let label = match tier {
             1 => {
@@ -1699,11 +1702,14 @@ impl PlayerInventory {
         }
     }
 
-    /// Load the currently selected hotbar item into the Furnace input slot if smeltable.
+    /// Load the currently selected hotbar item into the Furnace input slot if smeltable by the active variant.
     pub fn furnace_load_input_from_selected(&mut self) -> Option<String> {
         let st = self.hotbar[self.selected_slot].clone()?;
         let item_id = self.catalog[st.catalog_idx].id;
         let item_name = self.catalog[st.catalog_idx].name;
+        if !self.furnace.variant.accepts_input(item_id) {
+            return None;
+        }
         find_smelt_recipe(item_id)?;
         let take = st.count.min(8);
         let added = if let Some(existing) = self.furnace.input.as_mut() {
@@ -2005,26 +2011,31 @@ impl PlayerInventory {
         }
     }
 
-    pub fn tick_furnace(&mut self, dt: f32) {
-        if self.furnace.burn_remaining > 0.0 {
-            self.furnace.burn_remaining = (self.furnace.burn_remaining - dt).max(0.0);
+    pub fn step_furnace_state(furnace: &mut FurnaceState, catalog: &[ItemDef], dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if furnace.burn_remaining > 0.0 {
+            furnace.burn_remaining = (furnace.burn_remaining - dt).max(0.0);
         }
 
-        let recipe = self
-            .furnace
-            .input
-            .as_ref()
-            .and_then(|st| find_smelt_recipe(self.catalog[st.catalog_idx].id));
+        let recipe = furnace.input.as_ref().and_then(|st| {
+            let input_id = catalog.get(st.catalog_idx)?.id;
+            if !furnace.variant.accepts_input(input_id) {
+                return None;
+            }
+            find_smelt_recipe(input_id)
+        });
         let Some(recipe) = recipe else {
-            self.furnace.smelt_progress = 0.0;
-            self.furnace.smelt_duration = 0.0;
+            furnace.smelt_progress = 0.0;
+            furnace.smelt_duration = 0.0;
             return;
         };
-        let Some(out_idx) = self.find_catalog_idx(recipe.output_id) else {
+        let Some(out_idx) = catalog.iter().position(|d| d.id == recipe.output_id) else {
             return;
         };
         // Check if output slot can accept out_idx
-        let can_output = match &self.furnace.output {
+        let can_output = match &furnace.output {
             None => true,
             Some(o) => o.catalog_idx == out_idx && o.count < 64,
         };
@@ -2033,44 +2044,51 @@ impl PlayerInventory {
         }
 
         // Ignite next fuel item if burn ran out
-        if self.furnace.burn_remaining <= 0.0 {
-            if let Some(fuel_st) = self.furnace.fuel.as_mut() {
-                let burn = fuel_burn_secs(self.catalog[fuel_st.catalog_idx].id);
+        if furnace.burn_remaining <= 0.0 {
+            if let Some(fuel_st) = furnace.fuel.as_mut() {
+                let burn = catalog
+                    .get(fuel_st.catalog_idx)
+                    .map(|d| fuel_burn_secs(d.id))
+                    .unwrap_or(0.0);
                 if burn > 0.0 {
-                    self.furnace.burn_remaining = burn;
-                    self.furnace.burn_max = burn;
+                    furnace.burn_remaining = burn;
+                    furnace.burn_max = burn;
                     if fuel_st.count > 1 {
                         fuel_st.count -= 1;
                     } else {
-                        self.furnace.fuel = None;
+                        furnace.fuel = None;
                     }
                 }
             }
         }
 
-        if self.furnace.burn_remaining > 0.0 {
-            let speed_scale = self.furnace.variant.smelt_duration_secs() / 10.0;
+        if furnace.burn_remaining > 0.0 {
+            let speed_scale = furnace.variant.smelt_duration_secs() / 10.0;
             let effective_smelt_secs = (recipe.smelt_secs * speed_scale).max(0.5);
-            self.furnace.smelt_duration = effective_smelt_secs;
-            self.furnace.smelt_progress += dt;
-            if self.furnace.smelt_progress >= effective_smelt_secs {
-                self.furnace.smelt_progress = 0.0;
-                if let Some(inp) = self.furnace.input.as_mut() {
+            furnace.smelt_duration = effective_smelt_secs;
+            furnace.smelt_progress += dt;
+            if furnace.smelt_progress >= effective_smelt_secs {
+                furnace.smelt_progress = 0.0;
+                if let Some(inp) = furnace.input.as_mut() {
                     if inp.count > 1 {
                         inp.count -= 1;
                     } else {
-                        self.furnace.input = None;
+                        furnace.input = None;
                     }
                 }
-                if let Some(out) = self.furnace.output.as_mut() {
+                if let Some(out) = furnace.output.as_mut() {
                     out.count = (out.count + 1).min(64);
                 } else {
-                    self.furnace.output = Some(ItemStack { catalog_idx: out_idx, count: 1 });
+                    furnace.output = Some(ItemStack { catalog_idx: out_idx, count: 1 });
                 }
             }
         } else {
-            self.furnace.smelt_progress = (self.furnace.smelt_progress - dt * 0.5).max(0.0);
+            furnace.smelt_progress = (furnace.smelt_progress - dt * 0.5).max(0.0);
         }
+    }
+
+    pub fn tick_furnace(&mut self, dt: f32) {
+        Self::step_furnace_state(&mut self.furnace, &self.catalog, dt);
     }
 
     pub fn filtered_catalog_indices(&self) -> Vec<usize> {
@@ -2256,9 +2274,13 @@ mod v70_station_tests {
         assert_eq!(inv.crafter_disabled_mask, 0);
 
         inv.xp_level = 5;
+        // Survival enchanting requires lapis_lazuli (1/2/3 for tiers 1/2/3)
+        assert!(inv.enchant_tier(1).is_none());
+        inv.give_item("lapis_lazuli", 3);
         assert!(inv.enchant_tier(1).is_some());
         assert_eq!(inv.armor_loadout.sharpness, 1);
         assert_eq!(inv.xp_level, 4);
+        assert_eq!(inv.count_item("lapis_lazuli"), 2);
         assert!(inv.grindstone_disenchant().is_some());
         assert_eq!(inv.armor_loadout.sharpness, 0);
         assert_eq!(inv.xp_level, 5);

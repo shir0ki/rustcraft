@@ -134,6 +134,104 @@ pub fn biome_tint_by_id(biome_id: u32) -> BiomeTint {
     }
 }
 
+use crate::block_model::{BlockFace, ResolvedBlockModel};
+
+/// Rich textured quad emitted from a `ResolvedBlockModel` with UV coordinates and mapped `cullface`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TexturedModelQuad {
+    pub quad: MeshQuad,
+    pub uvs: [[f32; 2]; 4],
+    pub cullface: Option<BlockFace>,
+    pub texture: String,
+}
+
+fn rotate_point_y_norm(p: [f32; 3], rot_y_deg: u16) -> [f32; 3] {
+    match rot_y_deg % 360 {
+        90 => [1.0 - p[2], p[1], p[0]],
+        180 => [1.0 - p[0], p[1], 1.0 - p[2]],
+        270 => [p[2], p[1], 1.0 - p[0]],
+        _ => p,
+    }
+}
+
+fn rotate_normal_y(n: [f32; 3], rot_y_deg: u16) -> [f32; 3] {
+    match rot_y_deg % 360 {
+        90 => [-n[2], n[1], n[0]],
+        180 => [-n[0], n[1], -n[2]],
+        270 => [n[2], n[1], -n[0]],
+        _ => n,
+    }
+}
+
+fn face_corners_pixel(face: BlockFace, from: [f32; 3], to: [f32; 3]) -> [[f32; 3]; 4] {
+    let [x0, y0, z0] = from;
+    let [x1, y1, z1] = to;
+    match face {
+        BlockFace::Up => [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+        BlockFace::Down => [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+        BlockFace::South => [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+        BlockFace::North => [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+        BlockFace::East => [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+        BlockFace::West => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+    }
+}
+
+/// Build world-offset quads from a `ResolvedBlockModel`, applying element rotation (`±22.5°`/`±45°` + `rescale`),
+/// blockstate Y rotation (`0/90/180/270`), UV rotation, and `cullface` culling against `neighbor_opaque`
+/// (indexed by `BlockFace::index()`: 0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East).
+pub fn build_resolved_model_quads<F>(
+    model: &ResolvedBlockModel,
+    origin: [f32; 3],
+    rot_y_deg: u16,
+    neighbor_opaque: [bool; 6],
+    mut tile_lookup: F,
+) -> Vec<TexturedModelQuad>
+where
+    F: FnMut(&str) -> u32,
+{
+    let [ox, oy, oz] = origin;
+    let mut out = Vec::new();
+    for elem in &model.elements {
+        for (&dir, face) in &elem.faces {
+            let mapped_cull = face.cullface.map(|cf| cf.rotate_y(rot_y_deg));
+            if let Some(cf) = mapped_cull {
+                if neighbor_opaque[cf.index()] {
+                    continue;
+                }
+            }
+            let raw_corners = face_corners_pixel(dir, elem.from, elem.to);
+            let mut corners = [[0.0f32; 3]; 4];
+            for (i, pt) in raw_corners.into_iter().enumerate() {
+                let rotated_px = match elem.rotation {
+                    Some(rot) => rot.apply_point(pt),
+                    None => pt,
+                };
+                let norm = [rotated_px[0] / 16.0, rotated_px[1] / 16.0, rotated_px[2] / 16.0];
+                let ry = rotate_point_y_norm(norm, rot_y_deg);
+                corners[i] = [ox + ry[0], oy + ry[1], oz + ry[2]];
+            }
+            let elem_normal = match elem.rotation {
+                Some(rot) => rot.apply_normal(dir.normal()),
+                None => dir.normal(),
+            };
+            let mapped_normal = rotate_normal_y(elem_normal, rot_y_deg);
+            let uvs = face.uv_corners(dir, elem.from, elem.to);
+            let tile_idx = tile_lookup(&face.texture);
+            out.push(TexturedModelQuad {
+                quad: MeshQuad {
+                    corners,
+                    normal: mapped_normal,
+                    tile_idx,
+                },
+                uvs,
+                cullface: mapped_cull,
+                texture: face.texture.clone(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +241,34 @@ mod tests {
         assert_eq!(build_non_cube_quads(NonCubeKind::StairNorth, [0.0; 3], 1).len(), 12);
         assert_eq!(build_non_cube_quads(NonCubeKind::CrossPlant, [0.0; 3], 2).len(), 4);
         assert_eq!(build_non_cube_quads(NonCubeKind::FluidSloped(0), [0.0; 3], 3).len(), 1);
+    }
+
+    #[test]
+    fn resolved_model_quads_apply_cullface_rotation_and_uv_rotation() {
+        let json = r##"{
+            "textures": { "side": "minecraft:block/oak_planks" },
+            "elements": [{
+                "from": [0, 0, 0],
+                "to": [16, 16, 16],
+                "rotation": { "origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true },
+                "faces": {
+                    "north": { "texture": "#side", "cullface": "north", "rotation": 180 },
+                    "up": { "texture": "#side", "cullface": "up" }
+                }
+            }]
+        }"##;
+        let resolved = crate::block_model::resolve_block_model_chain("test:rot", |_| {
+            crate::block_model::parse_raw_block_model_json(json)
+        })
+        .unwrap();
+
+        // With rot_y_deg = 90, north cullface maps to East (index 5). Setting East opaque culls it!
+        let mut neighbors = [false; 6];
+        neighbors[BlockFace::East.index()] = true;
+        let quads = build_resolved_model_quads(&resolved, [10.0, 20.0, 30.0], 90, neighbors, |_| 7);
+        assert_eq!(quads.len(), 1, "north face rotated to east must be culled by opaque east neighbor");
+        assert_eq!(quads[0].cullface, Some(BlockFace::Up));
+        assert_eq!(quads[0].quad.tile_idx, 7);
+        assert_eq!(quads[0].texture, "minecraft:block/oak_planks");
     }
 }

@@ -80,6 +80,8 @@ enum AudioCmd {
 pub struct SoundEngine {
     tx: Option<Sender<AudioCmd>>,
     sfx_map: HashMap<SoundEvent, Vec<PathBuf>>,
+    pub sound_registry: rc_data::sounds::SoundRegistry,
+    sounds_root: PathBuf,
     pub music_tracks: Vec<PathBuf>,
     pub sfx_count: usize,
     pub music_enabled: bool,
@@ -180,9 +182,21 @@ impl SoundEngine {
             })
             .is_ok();
 
+        let sounds_root = crate::game_assets::unified_assets_root().join("sounds");
+        let sound_registry = [
+            sounds_root.join("sounds.json"),
+            crate::game_assets::unified_assets_root().join("sounds.json"),
+        ]
+        .into_iter()
+        .find_map(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| rc_data::sounds::SoundRegistry::parse_sounds_json(&raw).ok())
+        .unwrap_or_default();
+
         Self {
             tx: if spawn_ok { Some(tx) } else { None },
             sfx_map,
+            sound_registry,
+            sounds_root,
             music_tracks,
             sfx_count,
             music_enabled: true,
@@ -206,6 +220,71 @@ impl SoundEngine {
         if let Some(tx) = &self.tx {
             let _ = tx.send(AudioCmd::SetMusicVolume(music_vol));
         }
+    }
+
+    /// Resolve and play any Vanilla `sounds.json` sound event (e.g. `minecraft:block.stone.break`)
+    /// respecting the user's per-category volume sliders and optional 3D spatial positioning.
+    #[allow(dead_code)]
+    pub fn play_vanilla_event(&mut self, event_id: &str, emitter: Option<[f32; 3]>) -> bool {
+        let Some(tx) = &self.tx else { return false };
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let Some(resolved) = self.sound_registry.resolve_sound_event(event_id, self.rng) else {
+            return false;
+        };
+        let cat = match rc_data::sounds::classify_sound_event(event_id) {
+            rc_data::sounds::SoundCategory::Music => SoundCategory::Music,
+            rc_data::sounds::SoundCategory::Records => SoundCategory::Records,
+            rc_data::sounds::SoundCategory::Weather => SoundCategory::Weather,
+            rc_data::sounds::SoundCategory::Blocks => SoundCategory::Blocks,
+            rc_data::sounds::SoundCategory::Hostile => SoundCategory::Hostile,
+            rc_data::sounds::SoundCategory::Neutral => SoundCategory::Neutral,
+            rc_data::sounds::SoundCategory::Players => SoundCategory::Players,
+            rc_data::sounds::SoundCategory::Ambient => SoundCategory::Ambient,
+            rc_data::sounds::SoundCategory::Master | rc_data::sounds::SoundCategory::Voice => {
+                SoundCategory::Ui
+            }
+        };
+        let gain = self.settings.category_gain(cat);
+        if gain <= 0.001 {
+            return false;
+        }
+        let rel = resolved
+            .resource_path
+            .strip_prefix("minecraft:sounds/")
+            .or_else(|| resolved.resource_path.strip_prefix("sounds/"))
+            .unwrap_or(&resolved.resource_path);
+        let path = self.sounds_root.join(rel);
+        if !path.is_file() {
+            return false;
+        }
+        let vol = (resolved.volume * gain).clamp(0.0, 1.0);
+        let pitch = resolved.pitch.clamp(0.5, 2.0);
+        if let Some(pos) = emitter {
+            if self.settings.directional_audio {
+                let ear_half = 0.20;
+                let left_ear = [
+                    self.listener_pos[0] - self.listener_right[0] * ear_half,
+                    self.listener_pos[1] - self.listener_right[1] * ear_half,
+                    self.listener_pos[2] - self.listener_right[2] * ear_half,
+                ];
+                let right_ear = [
+                    self.listener_pos[0] + self.listener_right[0] * ear_half,
+                    self.listener_pos[1] + self.listener_right[1] * ear_half,
+                    self.listener_pos[2] + self.listener_right[2] * ear_half,
+                ];
+                let _ = tx.send(AudioCmd::PlaySfx3D {
+                    path,
+                    vol,
+                    pitch,
+                    emitter: pos,
+                    left_ear,
+                    right_ear,
+                });
+                return true;
+            }
+        }
+        let _ = tx.send(AudioCmd::PlaySfx(path, vol, pitch));
+        true
     }
 
     pub fn play(&mut self, event: SoundEvent) {

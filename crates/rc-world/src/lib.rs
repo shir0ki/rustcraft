@@ -8,6 +8,7 @@ pub mod vanilla_blocks;
 pub mod dimension;
 pub mod lighting;
 pub mod light;
+pub use light::LightMap;
 pub mod redstone;
 pub mod save;
 
@@ -209,6 +210,7 @@ impl BlockProps {
     }
 }
 
+#[derive(Clone)]
 pub struct BlockRegistry {
     props: Vec<BlockProps>,
     /// True when `props` is indexed directly by official Mojang protocol `state_id`.
@@ -713,7 +715,25 @@ impl World {
         self.sections.keys().copied().collect()
     }
 
-    /// Unload every section in chunk column `(cx, cz)` (driven by S2C `ForgetLevelChunk`).
+    /// Iterate over loaded section positions within chunk column bounds `[cx0..=cx1] x [cz0..=cz1]`
+    /// without allocating a full-world `Vec`.
+    pub fn for_each_section_in_columns<F: FnMut(SectionPos)>(
+        &self,
+        cx0: i32,
+        cx1: i32,
+        cz0: i32,
+        cz1: i32,
+        mut f: F,
+    ) {
+        for &sp in self.sections.keys() {
+            if sp.x >= cx0 && sp.x <= cx1 && sp.z >= cz0 && sp.z <= cz1 {
+                f(sp);
+            }
+        }
+    }
+
+    /// Unload every section (and matching light sections) in chunk column `(cx, cz)`
+    /// (driven by S2C `ForgetLevelChunk`), shrinking excess map capacity to prevent leaks.
     pub fn remove_chunk_column(&mut self, cx: i32, cz: i32) -> Vec<SectionPos> {
         let removed: Vec<SectionPos> = self
             .sections
@@ -724,7 +744,69 @@ impl World {
         for sp in &removed {
             self.sections.remove(sp);
         }
+        self.light_map.remove_chunk_column(cx, cz);
+        if !removed.is_empty() && self.sections.capacity() > self.sections.len().saturating_mul(4).max(64) {
+            self.sections.shrink_to_fit();
+        }
         removed
+    }
+
+    /// Unload every block and light section in chunk column `(cx, cz)`, reclaiming memory.
+    /// Returns the number of unloaded block sections.
+    pub fn unload_chunk_column(&mut self, cx: i32, cz: i32) -> usize {
+        self.remove_chunk_column(cx, cz).len()
+    }
+
+    /// Unload all chunk columns outside Chebyshev distance `radius` from `(center_cx, center_cz)`.
+    /// Reclaims both block sections and light sections, and returns the sorted list of unloaded
+    /// `(cx, cz)` column coordinates so the GPU renderer can evict matching section buffers.
+    pub fn unload_chunks_outside(
+        &mut self,
+        center_cx: i32,
+        center_cz: i32,
+        radius: i32,
+    ) -> Vec<(i32, i32)> {
+        let r = radius.max(0);
+        let r_u32 = r as u32;
+        let mut unloaded_cols: Vec<(i32, i32)> = Vec::new();
+        self.sections.retain(|sp, _| {
+            let keep = sp.x.abs_diff(center_cx).max(sp.z.abs_diff(center_cz)) <= r_u32;
+            if !keep {
+                unloaded_cols.push((sp.x, sp.z));
+            }
+            keep
+        });
+        self.light_map.remove_chunks_outside(center_cx, center_cz, r);
+        unloaded_cols.sort_unstable();
+        unloaded_cols.dedup();
+        if !unloaded_cols.is_empty()
+            && self.sections.capacity() > self.sections.len().saturating_mul(4).max(64)
+        {
+            self.sections.shrink_to_fit();
+        }
+        unloaded_cols
+    }
+
+    /// Batch incremental light update for `SectionBlocksUpdate` / multi-block changes.
+    pub fn update_light_for_blocks(
+        &mut self,
+        registry: &BlockRegistry,
+        positions: &[[i32; 3]],
+        has_sky_light: bool,
+    ) {
+        let mut lm = std::mem::take(&mut self.light_map);
+        lm.update_blocks_with_sky(self, registry, positions, has_sky_light);
+        self.light_map = lm;
+    }
+
+    #[inline]
+    pub fn light_section_count(&self) -> usize {
+        self.light_map.section_count()
+    }
+
+    #[inline]
+    pub fn light_memory_bytes(&self) -> usize {
+        self.light_map.approx_memory_bytes()
     }
 
     /// Clear all loaded sections and light data (used on server dimension respawn).
@@ -736,6 +818,48 @@ impl World {
     #[inline]
     pub fn get_light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
         self.light_map.get(x, y, z)
+    }
+
+    #[inline]
+    pub fn light_map(&self) -> &light::LightMap {
+        &self.light_map
+    }
+
+    #[inline]
+    pub fn set_has_sky_light(&mut self, has_sky_light: bool) {
+        self.light_map.set_has_sky_light(has_sky_light);
+    }
+
+    /// Apply Vanilla 2048-byte sky nibble array from server `UpdateLight` / `LevelChunkWithLight`.
+    pub fn apply_sky_light_section(&mut self, sp: SectionPos, nibbles: &[u8; 2048]) {
+        self.light_map.apply_sky_nibble_section(sp, nibbles);
+    }
+
+    /// Apply Vanilla 2048-byte block nibble array from server `UpdateLight` / `LevelChunkWithLight`.
+    pub fn apply_block_light_section(&mut self, sp: SectionPos, nibbles: &[u8; 2048]) {
+        self.light_map.apply_block_nibble_section(sp, nibbles);
+    }
+
+    /// Clear sky light to `0` across section `sp` (for server `empty_sky_y_mask`).
+    pub fn clear_sky_light_section(&mut self, sp: SectionPos) {
+        self.light_map.clear_sky_section(sp);
+    }
+
+    /// Clear block light to `0` across section `sp` (for server `empty_block_y_mask`).
+    pub fn clear_block_light_section(&mut self, sp: SectionPos) {
+        self.light_map.clear_block_section(sp);
+    }
+
+    /// Apply decoded server chunk sky & block light section updates for `(chunk_x, chunk_z)`.
+    pub fn apply_server_chunk_light(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sky_sections: &[(i32, Option<&[u8; 2048]>)],
+        block_sections: &[(i32, Option<&[u8; 2048]>)],
+    ) {
+        self.light_map
+            .apply_server_chunk_light(chunk_x, chunk_z, sky_sections, block_sections);
     }
 
     pub fn recompute_light(&mut self, registry: &BlockRegistry) {
@@ -766,7 +890,8 @@ impl World {
     }
 
     pub fn approx_memory_bytes(&self) -> usize {
-        self.sections.values().map(|s| s.approx_bytes()).sum()
+        let block_bytes: usize = self.sections.values().map(|s| s.approx_bytes()).sum();
+        block_bytes + self.light_map.approx_memory_bytes()
     }
 
     #[inline]
@@ -1004,5 +1129,61 @@ mod v69_mem_tests {
         assert!(s.compact());
         assert_eq!(s.approx_bytes(), base_bytes);
         assert!(s.is_all_air());
+    }
+}
+
+#[cfg(test)]
+mod v79_chunk_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn unload_chunk_column_and_outside_radius_reclaim_blocks_and_light() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let mut world = World::new();
+        // Populate a 5x5 grid of chunk columns (-2..=2, -2..=2) with 2 vertical sections each
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world.set_block(cx * 16 + 4, 4, cz * 16 + 4, blocks::STONE);
+                world.set_block(cx * 16 + 4, 20, cz * 16 + 4, blocks::TORCH);
+            }
+        }
+        world.recompute_light(&reg);
+        assert_eq!(world.section_count(), 50);
+        assert_eq!(world.light_section_count(), 50);
+        let mem_full = world.approx_memory_bytes();
+
+        // Single-column unload removes both block and light sections
+        assert_eq!(world.unload_chunk_column(2, 2), 2);
+        assert_eq!(world.section_count(), 48);
+        assert_eq!(world.light_section_count(), 48);
+
+        // Radius 1 around (0, 0) keeps only 3x3 = 9 columns (18 sections), evicting remaining 15 columns
+        let evicted = world.unload_chunks_outside(0, 0, 1);
+        assert_eq!(evicted.len(), 15);
+        assert!(!evicted.contains(&(2, 2))); // already unloaded
+        assert_eq!(world.section_count(), 18);
+        assert_eq!(world.light_section_count(), 18);
+        assert!(world.approx_memory_bytes() < mem_full / 2);
+    }
+
+    #[test]
+    fn incremental_batch_light_update_propagates_torch_locally() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let mut world = World::new();
+        // Solid roof over a dark room at y=10
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block(x, 12, z, blocks::STONE);
+            }
+        }
+        world.recompute_light_with_sky(&reg, false);
+        assert_eq!(world.get_light(8, 10, 8).1, 0);
+
+        // Place torch via simulated BlockUpdate / SectionBlocksUpdate batch
+        world.set_block(8, 10, 8, blocks::TORCH);
+        world.update_light_for_blocks(&reg, &[[8, 10, 8], [9, 10, 8]], false);
+        assert_eq!(world.get_light(8, 10, 8).1, 14);
+        assert_eq!(world.get_light(9, 10, 8).1, 13);
+        assert_eq!(world.get_light(10, 10, 8).1, 12);
     }
 }

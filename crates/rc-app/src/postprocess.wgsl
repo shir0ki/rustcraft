@@ -43,8 +43,15 @@ fn luma_of(c: vec3<f32>) -> f32 {
 }
 
 fn extract_bright(c: vec3<f32>) -> vec3<f32> {
-    let knee = smoothstep(0.72, 1.45, luma_of(c));
-    return c * knee;
+    let l = luma_of(c);
+    let knee = smoothstep(0.68, 1.40, l);
+    // Karis weight suppresses single-pixel specular fireflies on torches & water
+    return (c * knee) / (1.0 + l * 0.35);
+}
+
+fn tri_dither(px: vec2<f32>) -> f32 {
+    let n = fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+    return (n * 2.0 - 1.0) * (0.5 / 255.0);
 }
 
 /// AMD FSR 1.0 inspired Edge-Adaptive Spatial Upsampling (EASU) +
@@ -103,17 +110,22 @@ fn post_fs(input: PostOut) -> @location(0) vec4<f32> {
 
     if (post_on) {
         if (bloom_strength > 0.005) {
-            let r1 = t * 2.5;
-            let r2 = t * 6.0;
-            var bloom = extract_bright(base) * 0.20;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r1.x,  r1.y)).rgb) * 0.12;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r1.x,  r1.y)).rgb) * 0.12;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r1.x, -r1.y)).rgb) * 0.12;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r1.x, -r1.y)).rgb) * 0.12;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r2.x,  0.0)).rgb) * 0.08;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r2.x,  0.0)).rgb) * 0.08;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( 0.0,  r2.y)).rgb) * 0.08;
-            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( 0.0, -r2.y)).rgb) * 0.08;
+            let r1 = t * 2.2;
+            let r2 = t * 5.2;
+            let r3 = t * 9.5;
+            var bloom = extract_bright(base) * 0.16;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r1.x,  r1.y)).rgb) * 0.11;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r1.x,  r1.y)).rgb) * 0.11;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r1.x, -r1.y)).rgb) * 0.11;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r1.x, -r1.y)).rgb) * 0.11;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r2.x,  0.0)).rgb) * 0.07;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r2.x,  0.0)).rgb) * 0.07;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( 0.0,  r2.y)).rgb) * 0.07;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( 0.0, -r2.y)).rgb) * 0.07;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r3.x,  r3.y)).rgb) * 0.03;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r3.x,  r3.y)).rgb) * 0.03;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>( r3.x, -r3.y)).rgb) * 0.03;
+            bloom += extract_bright(textureSample(hdr_tex, hdr_sampler, uv + vec2<f32>(-r3.x, -r3.y)).rgb) * 0.03;
             base += bloom * vec3<f32>(1.05, 0.98, 0.90) * bloom_strength;
         }
 
@@ -125,6 +137,9 @@ fn post_fs(input: PostOut) -> @location(0) vec4<f32> {
             let vig = 1.0 - dot(centered, centered) * vignette_strength;
             base *= clamp(vig, 0.70, 1.0);
         }
+
+        // Subtle 1/255 triangular dither eliminates 8-bit sky & fog banding
+        base += vec3<f32>(tri_dither(input.pos.xy));
     }
 
     return vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

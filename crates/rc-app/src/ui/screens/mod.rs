@@ -163,5 +163,5 @@ pub(super) fn push_official_steve_doll(
 pub use vanilla_submenus::{
     append_accessibility_settings_screen, append_chat_settings_screen, append_credits_screen,
     append_extra_station_screen, append_online_telemetry_screen, append_open_to_lan_screen,
-    append_resource_packs_screen, append_skin_customization_screen,
+    append_realms_screen, append_resource_packs_screen, append_skin_customization_screen,
 };

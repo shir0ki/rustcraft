@@ -69,6 +69,21 @@ pub enum BlockEntityRenderInfo {
     },
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BeaconState {
+    pub level: u8,
+    pub primary_effect: rc_data::items::StatusEffectKind,
+}
+
+impl Default for BeaconState {
+    fn default() -> Self {
+        Self {
+            level: 0,
+            primary_effect: rc_data::items::StatusEffectKind::Speed,
+        }
+    }
+}
+
 pub struct BlockEntityStore {
     pub chests: HashMap<[i32; 3], ChestAnimState>,
     pub enchanting_tables: HashMap<[i32; 3], EnchantingTableState>,
@@ -76,7 +91,10 @@ pub struct BlockEntityStore {
     pub banners: HashMap<[i32; 3], BannerState>,
     pub campfires: HashMap<[i32; 3], CampfireState>,
     pub hoppers: HashMap<[i32; 3], HopperState>,
-    pub beacons: HashMap<[i32; 3], u8>,
+    pub beacons: HashMap<[i32; 3], BeaconState>,
+    pub active_beacon_pos: Option<[i32; 3]>,
+    pub furnaces: HashMap<[i32; 3], crate::inventory::FurnaceState>,
+    pub active_furnace_pos: Option<[i32; 3]>,
     pub respawn_anchors: HashMap<[i32; 3], rc_world::dimension::RespawnAnchorState>,
     pub lightning_rods: Vec<[i32; 3]>,
     pub torches: Vec<[i32; 3]>,
@@ -97,6 +115,9 @@ impl BlockEntityStore {
             campfires: HashMap::new(),
             hoppers: HashMap::new(),
             beacons: HashMap::new(),
+            active_beacon_pos: None,
+            furnaces: HashMap::new(),
+            active_furnace_pos: None,
             respawn_anchors: HashMap::new(),
             lightning_rods: Vec::new(),
             torches: Vec::new(),
@@ -186,8 +207,34 @@ impl BlockEntityStore {
 
     pub fn register_beacon(&mut self, pos: [i32; 3], mineral_blocks: u32) -> u8 {
         let level = beacon_pyramid_level(mineral_blocks);
-        self.beacons.insert(pos, level);
+        let entry = self.beacons.entry(pos).or_default();
+        entry.level = level;
         level
+    }
+
+    pub fn set_beacon_primary_effect(
+        &mut self,
+        pos: [i32; 3],
+        effect: rc_data::items::StatusEffectKind,
+    ) -> bool {
+        if let Some(b) = self.beacons.get_mut(&pos) {
+            b.primary_effect = effect;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn register_furnace_state(&mut self, pos: [i32; 3], variant: FurnaceVariant) {
+        let entry = self.furnaces.entry(pos).or_default();
+        entry.variant = variant;
+    }
+
+    pub fn remove_furnace_at(&mut self, pos: [i32; 3]) -> Option<crate::inventory::FurnaceState> {
+        if self.active_furnace_pos == Some(pos) {
+            self.active_furnace_pos = None;
+        }
+        self.furnaces.remove(&pos)
     }
 
     pub fn register_lightning_rod(&mut self, pos: [i32; 3]) {
@@ -202,21 +249,36 @@ impl BlockEntityStore {
             .or_insert_with(|| rc_world::dimension::RespawnAnchorState::new(0));
     }
 
-    /// Returns the highest active beacon pyramid level whose effect radius covers `player_pos`.
+    /// Returns the highest active beacon pyramid level whose Vanilla effect volume covers `player_pos`
+    /// (horizontal `±radius`, downward `radius`, upward to world height limit `320 + radius`).
+    #[cfg(test)]
     pub fn player_in_beacon_range(&self, player_pos: Vec3) -> Option<u8> {
-        let mut best: Option<u8> = None;
-        for (&pos, &level) in &self.beacons {
-            let radius = beacon_effect_radius(level);
+        self.player_beacon_effects(player_pos)
+            .into_iter()
+            .map(|(lvl, _)| lvl)
+            .max()
+    }
+
+    /// Returns `(pyramid_level, primary_effect)` for every active beacon covering `player_pos`.
+    pub fn player_beacon_effects(
+        &self,
+        player_pos: Vec3,
+    ) -> Vec<(u8, rc_data::items::StatusEffectKind)> {
+        let mut out = Vec::new();
+        for (&pos, state) in &self.beacons {
+            let radius = beacon_effect_radius(state.level);
             if radius <= 0.0 {
                 continue;
             }
             let dx = (player_pos.x - (pos[0] as f32 + 0.5)).abs();
             let dz = (player_pos.z - (pos[2] as f32 + 0.5)).abs();
-            if dx <= radius && dz <= radius {
-                best = Some(best.map_or(level, |b| b.max(level)));
+            let min_y = (pos[1] as f32) - radius;
+            let max_y = 320.0 + radius;
+            if dx <= radius && dz <= radius && player_pos.y >= min_y && player_pos.y <= max_y {
+                out.push((state.level, state.primary_effect));
             }
         }
-        best
+        out
     }
 
     pub fn remove_at(&mut self, pos: [i32; 3]) -> Vec<&'static str> {
@@ -232,6 +294,13 @@ impl BlockEntityStore {
         }
         self.hoppers.remove(&pos);
         self.beacons.remove(&pos);
+        if self.active_beacon_pos == Some(pos) {
+            self.active_beacon_pos = None;
+        }
+        self.furnaces.remove(&pos);
+        if self.active_furnace_pos == Some(pos) {
+            self.active_furnace_pos = None;
+        }
         self.respawn_anchors.remove(&pos);
         self.lightning_rods.retain(|p| *p != pos);
         self.torches.retain(|p| *p != pos);
@@ -389,6 +458,15 @@ impl FurnaceVariant {
         match self {
             Self::Furnace => 10.0,
             Self::BlastFurnace | Self::Smoker => 5.0,
+        }
+    }
+
+    /// Vanilla recipe filtering: Blast Furnace accepts only ores/metals; Smoker accepts only foods.
+    pub fn accepts_input(self, input_id: &str) -> bool {
+        match self {
+            Self::Furnace => rc_data::recipes::find_smelt_recipe(input_id).is_some(),
+            Self::BlastFurnace => rc_data::recipes::is_blast_furnace_input(input_id),
+            Self::Smoker => rc_data::recipes::is_smoker_input(input_id),
         }
     }
 }
@@ -588,5 +666,23 @@ mod tests {
         store.remove_at(pos);
         store.step(0.5, Vec3::ZERO, Some(pos), &mut particles);
         assert!(!store.chests.contains_key(&pos));
+    }
+
+    #[test]
+    fn beacon_vertical_range_and_primary_effect_switching_match_vanilla() {
+        let mut store = BlockEntityStore::new();
+        let pos = [0, 64, 0];
+        assert_eq!(store.register_beacon(pos, 164), 4);
+        assert!(store.set_beacon_primary_effect(pos, rc_data::items::StatusEffectKind::Haste));
+        // Extends upward to world height limit (y=319)
+        let high = store.player_beacon_effects(Vec3::new(10.0, 319.0, 0.0));
+        assert_eq!(high, vec![(4, rc_data::items::StatusEffectKind::Haste)]);
+        // Too far below beacon (y < 64 - 50 = 14) is out of range
+        assert!(store.player_beacon_effects(Vec3::new(0.0, 5.0, 0.0)).is_empty());
+        // Blast Furnace vs Smoker recipe filtering
+        assert!(FurnaceVariant::BlastFurnace.accepts_input("raw_iron"));
+        assert!(!FurnaceVariant::BlastFurnace.accepts_input("raw_beef"));
+        assert!(FurnaceVariant::Smoker.accepts_input("raw_beef"));
+        assert!(!FurnaceVariant::Smoker.accepts_input("raw_iron"));
     }
 }

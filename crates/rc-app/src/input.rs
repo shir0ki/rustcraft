@@ -412,7 +412,8 @@ impl App {
                                     | ScreenState::ResourcePacks
                                     | ScreenState::OnlineOptions
                                     | ScreenState::CreditsAttribution
-                                    | ScreenState::OpenToLan => {
+                                    | ScreenState::OpenToLan
+                                    | ScreenState::Realms => {
                                         self.pop_screen();
                                         self.audio.play(SoundEvent::UiClick);
                                     }
@@ -558,11 +559,12 @@ impl App {
                                         self.push_chat("[Debug]: Reloaded all chunks".to_owned());
                                     }
                                     KeyCode::KeyT if self.keys.contains(&KeyCode::F3) && self.edition_state.edition == rc_proto::ServerEdition::Java => {
-                                        let atlas = assets::load_vanilla_atlas(self.net_cache.active_server_pack.as_deref());
-                                        if let Some(renderer) = self.renderer.as_mut() {
-                                            renderer.hot_reload_atlas(&atlas);
-                                        }
-                                        self.push_chat("[Debug]: Reloaded resource packs".to_owned());
+                                        self.spawn_async_atlas_reload(
+                                            self.net_cache.active_server_pack.clone(),
+                                            None,
+                                            "资源包已重载".to_owned(),
+                                        );
+                                        self.push_chat("[Debug]: Reloading resource packs in background...".to_owned());
                                     }
                                     KeyCode::KeyS if self.keys.contains(&KeyCode::F3) && self.edition_state.edition == rc_proto::ServerEdition::Java => {
                                         self.subtitles.enabled = !self.subtitles.enabled;
@@ -721,7 +723,15 @@ impl App {
                                         let host = self.vanilla_modals.direct_host.clone();
                                         let port = self.vanilla_modals.direct_port;
                                         let ed = self.edition_state.edition;
-                                        self.net = Some(NetBridge::spawn(host, port, self.active_username.clone(), None, ed));
+                                        self.net = Some(NetBridge::spawn_with_session(
+                                            host,
+                                            port,
+                                            self.active_username.clone(),
+                                            None,
+                                            ed,
+                                            std::collections::HashMap::new(),
+                                            self.active_mojang_session(),
+                                        ));
                                         self.screen = ScreenState::InGame;
                                     }
                                     KeyCode::F8 => {

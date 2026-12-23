@@ -52,6 +52,7 @@ pub(crate) fn read_nbt_color_field(buf: &[u8], cursor: &mut usize, tag: u8) -> R
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_biome_nbt_compound(
     buf: &[u8],
     cursor: &mut usize,

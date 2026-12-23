@@ -1,6 +1,7 @@
 pub mod armor;
 pub mod assets;
 mod audio;
+mod auth_worker;
 pub mod game_assets;
 pub mod local_server;
 mod camera;
@@ -208,6 +209,8 @@ struct App {
     spawn_point: [f64; 3],
     dimension: Dimension,
     dim_worlds: HashMap<Dimension, (World, BlockEntityStore, ChestStore)>,
+    reconciliation: rc_sim::reconciliation::ReconciliationState,
+    auth_worker: auth_worker::AuthWorker,
     portal_timer: f32,
     mobs: MobStore,
     fov_deg: f32,
@@ -310,7 +313,8 @@ struct App {
     skin_cache: vanilla_polish::SkinAtlasCache,
     combat: rc_sim::vanilla_mechanics::CombatState,
     registry_store: rc_proto::java_registry::VanillaRegistryStore,
-    async_mesher: rc_mesh::block_model::AsyncMeshPool,
+    async_mesher: rc_mesh::async_pool::PriorityMeshPool,
+    atlas_reload_rx: Option<mpsc::Receiver<(assets::VanillaAtlas, Option<[u8; 16]>, String)>>,
     blindness_timer: f32,
     sleeping: bool,
     sleeping_fade: f32,
@@ -370,15 +374,12 @@ impl App {
             shaders.packs().len()
         );
         let assets_root = game_assets::unified_assets_root();
-        let jar_lang_path = assets_root.join("minecraft.jar");
-        if jar_lang_path.is_file() {
-            let _ = i18n::overlay_from_zip(&jar_lang_path);
-        }
-        let integrity_report = game_assets::verify_game_assets_integrity(&assets_root);
-        println!("[integrity] {}", integrity_report.summary_line());
-        for issue in &integrity_report.issues {
-            eprintln!("[integrity] {:?} {}: {}", issue.severity, issue.relative_path, issue.detail);
-        }
+        // Defer JAR lang overlay & SHA-256 asset integrity verification to `spawn_loader()`
+        // so the native splash window opens instantaneously (<0.3s) with a live progress bar.
+        let integrity_report = game_assets::IntegrityReport {
+            root: assets_root.clone(),
+            ..Default::default()
+        };
         let mut audio = SoundEngine::init();
         audio.apply_settings(&settings.audio);
         if !settings.music_enabled && audio.music_enabled {
@@ -428,6 +429,8 @@ impl App {
             spawn_point: [8.5, 16.0, 8.5],
             dimension: Dimension::Overworld,
             dim_worlds: HashMap::new(),
+            reconciliation: rc_sim::reconciliation::ReconciliationState::new(),
+            auth_worker: auth_worker::AuthWorker::new(),
             portal_timer: 0.0,
             mobs: MobStore::new(),
             fov_deg: settings.fov_deg,
@@ -529,7 +532,8 @@ impl App {
             skin_cache: vanilla_polish::SkinAtlasCache::default(),
             combat: rc_sim::vanilla_mechanics::CombatState::default(),
             registry_store: rc_proto::java_registry::VanillaRegistryStore::default(),
-            async_mesher: rc_mesh::block_model::AsyncMeshPool::spawn(),
+            async_mesher: rc_mesh::async_pool::PriorityMeshPool::new(),
+            atlas_reload_rx: None,
             blindness_timer: 0.0,
             sleeping: false,
             sleeping_fade: 0.0,
@@ -631,7 +635,12 @@ impl App {
     fn apply_active_shader(&mut self) {
         let label = self.shaders.active().display_name().to_owned();
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.apply_shader_pack(self.shaders.active());
+            if let Err(err) = renderer.apply_shader_pack(self.shaders.active()) {
+                eprintln!("[shaders] failed to load '{label}': {err}");
+                self.set_toast(format!("光影加载失败，已保留当前渲染管线: {label}"));
+                self.push_chat(format!("SHADER ERROR ({label}): {err}"));
+                return;
+            }
         }
         self.persist_settings();
         self.set_toast(format!("Shader -> {label}"));
@@ -744,6 +753,10 @@ impl App {
                 }
 
                 send(0.74, "LOADING TEXTURES", "正在从官方 assets/minecraft.jar 载入材质与全景...".to_owned());
+                let jar_lang_path = assets_root.join("minecraft.jar");
+                if jar_lang_path.is_file() {
+                    let _ = i18n::overlay_from_zip(&jar_lang_path);
+                }
                 let atlas = load_vanilla_atlas_with_progress(
                     launch.jar_override.as_deref(),
                     |done, total| {
@@ -1249,6 +1262,14 @@ impl App {
         self.registry_store.registry_entries.clear();
         self.registry_store.block_tags.clear();
         self.registry_store.biomes.clear();
+        self.registry_store.biome_entries.clear();
+        self.registry_store.biome_by_id.clear();
+        self.registry_store.dimension_types.clear();
+        self.registry_store.dimension_type_by_id.clear();
+        self.registry_store.enchantments.clear();
+        self.registry_store.enchantment_id_by_name.clear();
+        self.registry_store.damage_types.clear();
+        self.registry_store.damage_type_id_by_name.clear();
         self.registry_store.server_links.clear();
         if !keep_cookies {
             self.registry_store.cookies.clear();
@@ -1259,11 +1280,28 @@ impl App {
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.upload_meshes(Vec::new());
-            if had_pack {
-                let atlas = assets::load_vanilla_atlas(None);
-                let _ = renderer.hot_reload_atlas(&atlas);
-            }
         }
+        if had_pack {
+            self.spawn_async_atlas_reload(None, None, "已恢复默认原版材质包".to_owned());
+        }
+    }
+
+    /// Load a Vanilla/custom resource pack atlas on a background thread so `F3+T`,
+    /// server pack pushes, and disconnects never stall the render thread.
+    pub(crate) fn spawn_async_atlas_reload(
+        &mut self,
+        pack_path: Option<PathBuf>,
+        server_pack_uuid: Option<[u8; 16]>,
+        toast: String,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.atlas_reload_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("rc-atlas-reload".to_owned())
+            .spawn(move || {
+                let atlas = assets::load_vanilla_atlas(pack_path.as_deref());
+                let _ = tx.send((atlas, server_pack_uuid, toast));
+            });
     }
 
     /// Gracefully stop the local Java singleplayer server (`stop\n`) and disconnect NetBridge.
@@ -1357,27 +1395,73 @@ impl App {
         }
     }
 
+    pub(crate) fn active_mojang_session(&self) -> Option<rc_proto::mojang_auth::MojangSessionConfig> {
+        let sess = &self.vanilla_modals.realms_session;
+        let token = sess.access_token.as_ref()?.trim();
+        let uuid = sess.uuid.trim().replace('-', "");
+        if token.is_empty() || uuid.len() != 32 {
+            return None;
+        }
+        Some(rc_proto::mojang_auth::MojangSessionConfig {
+            username: sess.username.clone(),
+            profile_uuid: uuid,
+            access_token: token.to_owned(),
+        })
+    }
+
     fn resolve_section_biome_tints(&self, pos: SectionPos) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        use std::sync::OnceLock;
+        use rc_data::colormap::{BiomeColormap, ColormapKind};
+
+        static GRASS_CM: OnceLock<BiomeColormap> = OnceLock::new();
+        static FOLIAGE_CM: OnceLock<BiomeColormap> = OnceLock::new();
+        let grass_cm = GRASS_CM.get_or_init(|| BiomeColormap::analytic_fallback(ColormapKind::Grass));
+        let foliage_cm = FOLIAGE_CM.get_or_init(|| BiomeColormap::analytic_fallback(ColormapKind::Foliage));
+
         let &bid = self.section_biomes.get(&pos)?;
+        let wx = pos.x * 16 + 8;
+        let wz = pos.z * 16 + 8;
+        let default_water = [0.050, 0.181, 0.776];
+        if let Some(entry) = self.registry_store.biome_by_network_id(bid as i32) {
+            let downfall = if entry.has_precipitation { 0.4 } else { 0.0 };
+            let grass = entry.grass_color.unwrap_or_else(|| {
+                grass_cm.sample_biome_linear(&entry.id, entry.temperature, downfall, wx, wz)
+            });
+            let foliage = entry.foliage_color.unwrap_or_else(|| {
+                foliage_cm.sample_biome_linear(&entry.id, entry.temperature, downfall, wx, wz)
+            });
+            return Some((grass, foliage, entry.water_color));
+        }
         let biome_id = self
             .registry_store
             .registry_entries
             .get("minecraft:worldgen/biome")
             .and_then(|list| list.get(bid as usize))?;
-        let atmo = self.registry_store.biomes.get(biome_id);
-        let default_grass = [0.283, 0.511, 0.100]; // Plains linear RGB
-        let default_foliage = [0.138, 0.435, 0.032];
-        let default_water = [0.050, 0.181, 0.776];
-        let (grass, foliage, water) = if let Some(a) = atmo {
-            (
-                a.grass_color.unwrap_or(default_grass),
-                a.foliage_color.unwrap_or(default_foliage),
-                a.water_color,
-            )
-        } else {
-            (default_grass, default_foliage, default_water)
-        };
-        Some((grass, foliage, water))
+        if let Some(a) = self.registry_store.biomes.get(biome_id) {
+            let grass = a.grass_color.unwrap_or_else(|| {
+                grass_cm.sample_biome_linear(biome_id, a.temperature, 0.4, wx, wz)
+            });
+            let foliage = a.foliage_color.unwrap_or_else(|| {
+                foliage_cm.sample_biome_linear(biome_id, a.temperature, 0.4, wx, wz)
+            });
+            return Some((grass, foliage, a.water_color));
+        }
+        if let Some(spec) = rc_data::registries::lookup_default_biome(biome_id) {
+            use rc_proto::java_registry::srgb_u32_to_linear;
+            let downfall = if spec.has_precipitation { 0.4 } else { 0.0 };
+            let grass = spec.grass_color.map(srgb_u32_to_linear).unwrap_or_else(|| {
+                grass_cm.sample_biome_linear(biome_id, spec.temperature, downfall, wx, wz)
+            });
+            let foliage = spec.foliage_color.map(srgb_u32_to_linear).unwrap_or_else(|| {
+                foliage_cm.sample_biome_linear(biome_id, spec.temperature, downfall, wx, wz)
+            });
+            return Some((grass, foliage, srgb_u32_to_linear(spec.water_color)));
+        }
+        Some((
+            grass_cm.sample_biome_linear(biome_id, 0.8, 0.4, wx, wz),
+            foliage_cm.sample_biome_linear(biome_id, 0.8, 0.4, wx, wz),
+            default_water,
+        ))
     }
 
     fn current_biome_atmosphere(&self) -> ([f32; 4], [f32; 4]) {
@@ -1386,6 +1470,12 @@ impl App {
         let bz = self.player.pos.z.floor() as i32;
         let spos = SectionPos::new(bx.div_euclid(16), by.div_euclid(16), bz.div_euclid(16));
         if let Some(&bid) = self.section_biomes.get(&spos) {
+            if let Some(entry) = self.registry_store.biome_by_network_id(bid as i32) {
+                return (
+                    [entry.sky_color[0], entry.sky_color[1], entry.sky_color[2], 1.0],
+                    [entry.fog_color[0], entry.fog_color[1], entry.fog_color[2], 1.0],
+                );
+            }
             if let Some(biome_id) = self
                 .registry_store
                 .registry_entries
@@ -1397,6 +1487,12 @@ impl App {
                         [a.sky_color[0], a.sky_color[1], a.sky_color[2], 1.0],
                         [a.fog_color[0], a.fog_color[1], a.fog_color[2], 1.0],
                     );
+                }
+                if let Some(spec) = rc_data::registries::lookup_default_biome(biome_id) {
+                    use rc_proto::java_registry::srgb_u32_to_linear;
+                    let sky = srgb_u32_to_linear(spec.sky_color);
+                    let fog = srgb_u32_to_linear(spec.fog_color);
+                    return ([sky[0], sky[1], sky[2], 1.0], [fog[0], fog[1], fog[2], 1.0]);
                 }
             }
         }

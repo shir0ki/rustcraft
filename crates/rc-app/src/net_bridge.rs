@@ -89,7 +89,9 @@ pub enum NetCmd {
     PickItemFromBlock { x: i32, y: i32, z: i32, include_data: bool },
     PlaceRecipe { window_id: i32, recipe_id: i32, make_all: bool },
     EnchantItem { window_id: i32, button_id: u8 },
+    ContainerButtonClick { window_id: i32, button_id: u8 },
     SelectTrade { slot: i32 },
+    SetBeacon { primary_effect: Option<i32>, secondary_effect: Option<i32> },
     BedrockFormResponse { form_id: u32, json_data: String },
     BedrockItemStackRequest { req_id: i32, src_slot: u8, dst_slot: u8, count: u8 },
     BedrockEmote(String),
@@ -124,6 +126,26 @@ impl NetBridge {
         edition: ServerEdition,
         initial_cookies: HashMap<String, Vec<u8>>,
     ) -> Self {
+        Self::spawn_with_session(
+            host,
+            port,
+            username,
+            protocol_version,
+            edition,
+            initial_cookies,
+            None,
+        )
+    }
+
+    pub fn spawn_with_session(
+        host: String,
+        port: u16,
+        username: String,
+        protocol_version: Option<i32>,
+        edition: ServerEdition,
+        initial_cookies: HashMap<String, Vec<u8>>,
+        mojang_session: Option<rc_proto::mojang_auth::MojangSessionConfig>,
+    ) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel::<NetEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<NetCmd>();
         let target_label = format!("[{}] {host}:{port}", edition.badge());
@@ -145,6 +167,7 @@ impl NetBridge {
                         username,
                         protocol_version,
                         initial_cookies,
+                        mojang_session,
                         ev_tx.clone(),
                         cmd_rx,
                     )),
@@ -309,8 +332,16 @@ impl NetBridge {
         let _ = self.tx.send(NetCmd::EnchantItem { window_id, button_id });
     }
 
+    pub fn send_container_button_click(&self, window_id: i32, button_id: u8) {
+        let _ = self.tx.send(NetCmd::ContainerButtonClick { window_id, button_id });
+    }
+
     pub fn send_select_trade(&self, slot: i32) {
         let _ = self.tx.send(NetCmd::SelectTrade { slot });
+    }
+
+    pub fn send_set_beacon(&self, primary_effect: Option<i32>, secondary_effect: Option<i32>) {
+        let _ = self.tx.send(NetCmd::SetBeacon { primary_effect, secondary_effect });
     }
 
     pub fn send_bedrock_form_response(&self, form_id: u32, json_data: String) {
@@ -332,6 +363,7 @@ async fn run_session(
     username: String,
     protocol_version: Option<i32>,
     initial_cookies: HashMap<String, Vec<u8>>,
+    mojang_session: Option<rc_proto::mojang_auth::MojangSessionConfig>,
     ev_tx: Sender<NetEvent>,
     cmd_rx: Receiver<NetCmd>,
 ) -> Result<(), ProtoError> {
@@ -340,11 +372,12 @@ async fn run_session(
         None => detect_server_protocol(&host, port, JAVA_LATEST_PROTOCOL, Duration::from_secs(3)).await,
     };
 
-    let mut conn = VanillaClientConn::connect_offline(
+    let mut conn = VanillaClientConn::connect_with_session(
         &host,
         port,
         negotiated_proto,
         &username,
+        mojang_session,
         Duration::from_secs(5),
     )
     .await?;
@@ -449,7 +482,9 @@ async fn run_session(
                     NetCmd::PickItemFromBlock { x, y, z, include_data } => { conn.send_pick_item_from_block(x, y, z, include_data).await?; }
                     NetCmd::PlaceRecipe { window_id, recipe_id, make_all } => { conn.send_place_recipe(window_id, recipe_id, make_all).await?; }
                     NetCmd::EnchantItem { window_id, button_id } => { conn.send_enchant_item(window_id, button_id).await?; }
+                    NetCmd::ContainerButtonClick { window_id, button_id } => { conn.send_container_button_click(window_id, button_id).await?; }
                     NetCmd::SelectTrade { slot } => { conn.send_select_trade(slot).await?; }
+                    NetCmd::SetBeacon { primary_effect, secondary_effect } => { conn.send_set_beacon(primary_effect, secondary_effect).await?; }
                     NetCmd::BedrockFormResponse { .. } | NetCmd::BedrockItemStackRequest { .. } | NetCmd::BedrockEmote(_) => {}
                 },
                 Err(TryRecvError::Empty) => break,

@@ -105,6 +105,49 @@ impl LightMap {
         Some((v >> 4, v & 0x0F))
     }
 
+    /// Number of loaded 16×16×16 light sections currently resident in memory.
+    #[inline]
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// Approximate heap memory used by loaded light sections in bytes.
+    #[inline]
+    pub fn approx_memory_bytes(&self) -> usize {
+        self.sections.len() * SECTION_VOLUME
+    }
+
+    /// Unload every light section in chunk column `(cx, cz)` and shrink excess capacity.
+    pub fn remove_chunk_column(&mut self, cx: i32, cz: i32) -> usize {
+        let before = self.sections.len();
+        self.sections.retain(|sp, _| sp.x != cx || sp.z != cz);
+        let removed = before - self.sections.len();
+        if self.sections.is_empty() {
+            self.computed = false;
+        }
+        if removed > 0 && self.sections.capacity() > self.sections.len().saturating_mul(4).max(64) {
+            self.sections.shrink_to_fit();
+        }
+        removed
+    }
+
+    /// Unload all light sections outside Chebyshev radius `radius` from `(center_cx, center_cz)`.
+    pub fn remove_chunks_outside(&mut self, center_cx: i32, center_cz: i32, radius: i32) -> usize {
+        let r_u32 = radius.max(0) as u32;
+        let before = self.sections.len();
+        self.sections.retain(|sp, _| {
+            sp.x.abs_diff(center_cx).max(sp.z.abs_diff(center_cz)) <= r_u32
+        });
+        let removed = before - self.sections.len();
+        if self.sections.is_empty() {
+            self.computed = false;
+        }
+        if removed > 0 && self.sections.capacity() > self.sections.len().saturating_mul(4).max(64) {
+            self.sections.shrink_to_fit();
+        }
+        removed
+    }
+
     /// Returns `(sky_light, block_light)` in `0..=15`.
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
@@ -113,6 +156,113 @@ impl LightMap {
             return (default_sky, 0);
         }
         self.get_loaded(x, y, z).unwrap_or((default_sky, 0))
+    }
+
+    /// Returns sky light (`0..=15`) at world coordinates `(x, y, z)`.
+    #[inline]
+    pub fn get_sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.get(x, y, z).0
+    }
+
+    /// Returns block light (`0..=15`) at world coordinates `(x, y, z)`.
+    #[inline]
+    pub fn get_block_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.get(x, y, z).1
+    }
+
+    #[inline]
+    pub fn has_sky_light(&self) -> bool {
+        self.has_sky_light
+    }
+
+    #[inline]
+    pub fn set_has_sky_light(&mut self, has_sky_light: bool) {
+        self.has_sky_light = has_sky_light;
+    }
+
+    #[inline]
+    pub fn is_computed(&self) -> bool {
+        self.computed
+    }
+
+    /// Apply a Vanilla 2048-byte sky light nibble array (YZX layout) directly to section `sp`.
+    pub fn apply_sky_nibble_section(&mut self, sp: SectionPos, nibbles: &[u8; 2048]) {
+        let entry = self
+            .sections
+            .entry(sp)
+            .or_insert_with(|| Box::new([0u8; SECTION_VOLUME]));
+        for i in 0..SECTION_VOLUME {
+            let byte = nibbles[i >> 1];
+            let sky = if (i & 1) == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+            entry[i] = (entry[i] & 0x0F) | (sky << 4);
+        }
+        self.computed = true;
+    }
+
+    /// Apply a Vanilla 2048-byte block light nibble array (YZX layout) directly to section `sp`.
+    pub fn apply_block_nibble_section(&mut self, sp: SectionPos, nibbles: &[u8; 2048]) {
+        let default_cell = if self.has_sky_light { 0xF0u8 } else { 0x00u8 };
+        let entry = self
+            .sections
+            .entry(sp)
+            .or_insert_with(|| Box::new([default_cell; SECTION_VOLUME]));
+        for i in 0..SECTION_VOLUME {
+            let byte = nibbles[i >> 1];
+            let blk = if (i & 1) == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+            entry[i] = (entry[i] & 0xF0) | blk;
+        }
+        self.computed = true;
+    }
+
+    /// Clear sky light to `0` across section `sp` (handles Vanilla `empty_sky_y_mask`).
+    pub fn clear_sky_section(&mut self, sp: SectionPos) {
+        let entry = self
+            .sections
+            .entry(sp)
+            .or_insert_with(|| Box::new([0u8; SECTION_VOLUME]));
+        for cell in entry.iter_mut() {
+            *cell &= 0x0F;
+        }
+        self.computed = true;
+    }
+
+    /// Clear block light to `0` across section `sp` (handles Vanilla `empty_block_y_mask`).
+    pub fn clear_block_section(&mut self, sp: SectionPos) {
+        let default_cell = if self.has_sky_light { 0xF0u8 } else { 0x00u8 };
+        let entry = self
+            .sections
+            .entry(sp)
+            .or_insert_with(|| Box::new([default_cell; SECTION_VOLUME]));
+        for cell in entry.iter_mut() {
+            *cell &= 0xF0;
+        }
+        self.computed = true;
+    }
+
+    /// Apply decoded server sky & block light section updates for chunk column `(chunk_x, chunk_z)`.
+    /// Each slice item is `(section_y, Some(&[u8; 2048]))` for nibble data or `(section_y, None)`
+    /// for an explicit empty (all-zero) section from `empty_*_y_mask`.
+    pub fn apply_server_chunk_light(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sky_sections: &[(i32, Option<&[u8; 2048]>)],
+        block_sections: &[(i32, Option<&[u8; 2048]>)],
+    ) {
+        for &(sy, data) in sky_sections {
+            let sp = SectionPos::new(chunk_x, sy, chunk_z);
+            match data {
+                Some(nibbles) => self.apply_sky_nibble_section(sp, nibbles),
+                None => self.clear_sky_section(sp),
+            }
+        }
+        for &(sy, data) in block_sections {
+            let sp = SectionPos::new(chunk_x, sy, chunk_z);
+            match data {
+                Some(nibbles) => self.apply_block_nibble_section(sp, nibbles),
+                None => self.clear_block_section(sp),
+            }
+        }
     }
 
     #[inline]
@@ -352,15 +502,17 @@ impl LightMap {
 
         let mut min_cy = i32::MAX;
         let mut max_cy = i32::MIN;
-        let mut local_secs = Vec::new();
-        for pos in world.section_positions() {
-            if pos.x >= cx0 && pos.x <= cx1 && pos.z >= cz0 && pos.z <= cz1 {
-                min_cy = min_cy.min(pos.y);
-                max_cy = max_cy.max(pos.y);
-                local_secs.push(pos);
+        let mut local_secs = Vec::with_capacity(64);
+        world.for_each_section_in_columns(cx0, cx1, cz0, cz1, |pos| {
+            min_cy = min_cy.min(pos.y);
+            max_cy = max_cy.max(pos.y);
+            local_secs.push(pos);
+            if let Some(existing) = self.sections.get_mut(&pos) {
+                existing.fill(0);
+            } else {
                 self.sections.insert(pos, Box::new([0u8; SECTION_VOLUME]));
             }
-        }
+        });
         if local_secs.is_empty() {
             return;
         }
@@ -526,6 +678,32 @@ impl LightMap {
             }
         }
     }
+
+    /// Batch incremental light update for `SectionBlocksUpdate` / multi-block changes:
+    /// deduplicates affected chunk columns so 50 edits in one chunk only propagate once.
+    pub fn update_blocks_with_sky(
+        &mut self,
+        world: &World,
+        registry: &BlockRegistry,
+        positions: &[[i32; 3]],
+        has_sky_light: bool,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        if !self.computed || self.has_sky_light != has_sky_light {
+            self.recompute_with_sky(world, registry, has_sky_light);
+            return;
+        }
+        let mut seen_cols: Vec<(i32, i32)> = Vec::new();
+        for &[wx, wy, wz] in positions {
+            let col = (wx.div_euclid(16), wz.div_euclid(16));
+            if !seen_cols.contains(&col) {
+                seen_cols.push(col);
+                self.update_around_with_sky(world, registry, [wx, wy, wz], has_sky_light);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -544,5 +722,47 @@ mod v71_light_tests {
         // Overworld has 15 sky light above open stone
         w.recompute_light_with_sky(&reg, true);
         assert_eq!(w.get_light(0, 12, 0).0, 15);
+    }
+}
+
+#[cfg(test)]
+mod v81_server_light_tests {
+    use super::*;
+
+    fn set_nibble(buf: &mut [u8; 2048], lx: usize, ly: usize, lz: usize, val: u8) {
+        let idx = (ly << 8) | (lz << 4) | lx;
+        let b = &mut buf[idx >> 1];
+        if (idx & 1) == 0 {
+            *b = (*b & 0xF0) | (val & 0x0F);
+        } else {
+            *b = (*b & 0x0F) | ((val & 0x0F) << 4);
+        }
+    }
+
+    #[test]
+    fn server_nibble_sections_store_and_clear_independently() {
+        let mut lm = LightMap::default();
+        let mut sky = [0u8; 2048];
+        let mut blk = [0u8; 2048];
+        set_nibble(&mut sky, 2, 4, 6, 15);
+        set_nibble(&mut sky, 3, 4, 6, 9);
+        set_nibble(&mut blk, 2, 4, 6, 12);
+
+        lm.apply_server_chunk_light(
+            -1,
+            2,
+            &[(0, Some(&sky)), (-1, None)],
+            &[(0, Some(&blk))],
+        );
+        assert!(lm.is_computed());
+        // World coords for chunk (-1, 0, 2): x = -16 + lx, y = ly, z = 32 + lz
+        assert_eq!(lm.get(-14, 4, 38), (15, 12));
+        assert_eq!(lm.get(-13, 4, 38), (9, 0));
+        // Empty sky section (-1, -1, 2) must return sky=0, not default 15
+        assert_eq!(lm.get(-14, -4, 38), (0, 0));
+
+        // Clearing block light preserves sky light
+        lm.clear_block_section(SectionPos::new(-1, 0, 2));
+        assert_eq!(lm.get(-14, 4, 38), (15, 0));
     }
 }

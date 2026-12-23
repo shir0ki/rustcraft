@@ -63,18 +63,25 @@ impl App {
         ];
         dirty.retain(|p| p.y >= 0 && p.y <= MAX_SECTION_Y);
 
-        for dsp in dirty {
-            let mesh = mesh_section(&self.world, &self.registry, dsp);
+        let built: Vec<(SectionPos, SectionMesh)> = {
+            use rayon::prelude::*;
+            let world = &self.world;
+            let registry = &self.registry;
+            dirty
+                .par_iter()
+                .map(|&dsp| (dsp, mesh_section(world, registry, dsp)))
+                .collect()
+        };
+        for (dsp, mesh) in built {
+            let tints = self.resolve_section_biome_tints(dsp);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.upsert_section_mesh(dsp, &mesh, tints);
+            }
             if mesh.is_empty() {
                 self.mesh_cache.remove(&dsp);
             } else {
                 self.mesh_cache.insert(dsp, mesh);
             }
-        }
-
-        let snapshot = self.snapshot_meshes();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.upload_meshes_with_biomes(snapshot);
         }
     }
 
@@ -87,6 +94,11 @@ impl App {
             self.screen = ScreenState::InGame;
         }
         self.chests.active_pos = None;
+        if let Some(fpos) = self.block_entities.active_furnace_pos.take() {
+            let cur = std::mem::take(&mut self.inventory.furnace);
+            self.block_entities.furnaces.insert(fpos, cur);
+        }
+        self.block_entities.active_beacon_pos = None;
         let (next_world, next_block_entities, next_chests) = if let Some(saved) = self.dim_worlds.remove(&target) {
             saved
         } else {
@@ -176,6 +188,28 @@ impl App {
                     stack.count,
                     def.hand_color,
                 );
+            }
+        }
+        let broken_furnace = if self.block_entities.active_furnace_pos == Some([bx, by, bz]) {
+            self.block_entities.active_furnace_pos = None;
+            self.block_entities.furnaces.remove(&[bx, by, bz]);
+            if self.screen == ScreenState::Furnace {
+                self.screen = ScreenState::InGame;
+            }
+            Some(std::mem::take(&mut self.inventory.furnace))
+        } else {
+            self.block_entities.remove_furnace_at([bx, by, bz])
+        };
+        if let Some(fs) = broken_furnace {
+            for stack in [fs.input, fs.fuel, fs.output].into_iter().flatten() {
+                if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
+                    self.drops.spawn(
+                        Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
+                        def.id,
+                        stack.count,
+                        def.hand_color,
+                    );
+                }
             }
         }
         let spilled = self.block_entities.remove_at([bx, by, bz]);
@@ -516,13 +550,40 @@ impl App {
                         self.audio.play_at(SoundEvent::ChestOpen, [hit.block[0] as f32 + 0.5, hit.block[1] as f32 + 0.5, hit.block[2] as f32 + 0.5]);
                     } else {
                         if ws_screen == ScreenState::Furnace {
-                            self.inventory.furnace.variant = if target_name_low.contains("blast_furnace") {
+                            let variant = if target_name_low.contains("blast_furnace") {
                                 crate::block_entities::FurnaceVariant::BlastFurnace
                             } else if target_name_low.contains("smoker") {
                                 crate::block_entities::FurnaceVariant::Smoker
                             } else {
                                 crate::block_entities::FurnaceVariant::Furnace
                             };
+                            if let Some(prev_pos) = self.block_entities.active_furnace_pos {
+                                if prev_pos != hit.block {
+                                    self.block_entities
+                                        .furnaces
+                                        .insert(prev_pos, std::mem::take(&mut self.inventory.furnace));
+                                    let mut next_state = self
+                                        .block_entities
+                                        .furnaces
+                                        .remove(&hit.block)
+                                        .unwrap_or_default();
+                                    next_state.variant = variant;
+                                    self.inventory.furnace = next_state;
+                                } else {
+                                    self.inventory.furnace.variant = variant;
+                                }
+                            } else {
+                                let mut next_state = self
+                                    .block_entities
+                                    .furnaces
+                                    .remove(&hit.block)
+                                    .unwrap_or_default();
+                                next_state.variant = variant;
+                                self.inventory.furnace = next_state;
+                            }
+                            self.block_entities.active_furnace_pos = Some(hit.block);
+                        } else if ws_screen == ScreenState::Beacon {
+                            self.block_entities.active_beacon_pos = Some(hit.block);
                         } else if ws_screen == ScreenState::EnchantingTable {
                             let mut shelves = 0u8;
                             for dy in 0i32..=1 {
@@ -789,14 +850,28 @@ impl App {
                             self.block_entities.register_torch([px, py, pz]);
                         } else if block == FURNACE {
                             self.block_entities.register_lit_furnace([px, py, pz]);
+                            self.block_entities.register_furnace_state(
+                                [px, py, pz],
+                                crate::block_entities::FurnaceVariant::Furnace,
+                            );
                         } else if block == ENCHANTING_TABLE {
                             self.block_entities.register_enchanting_table([px, py, pz]);
                         } else {
                             let placed_name = self.registry.get(block).name.to_ascii_lowercase();
                             if placed_name.contains("copper_chest") {
                                 self.block_entities.register_chest_ex([px, py, pz], 0.0, true);
-                            } else if placed_name.contains("blast_furnace") || placed_name.contains("smoker") {
+                            } else if placed_name.contains("blast_furnace") {
                                 self.block_entities.register_lit_furnace([px, py, pz]);
+                                self.block_entities.register_furnace_state(
+                                    [px, py, pz],
+                                    crate::block_entities::FurnaceVariant::BlastFurnace,
+                                );
+                            } else if placed_name.contains("smoker") {
+                                self.block_entities.register_lit_furnace([px, py, pz]);
+                                self.block_entities.register_furnace_state(
+                                    [px, py, pz],
+                                    crate::block_entities::FurnaceVariant::Smoker,
+                                );
                             } else if placed_name.contains("campfire") {
                                 self.block_entities.register_campfire([px, py, pz]);
                             } else if placed_name.contains("hopper") {

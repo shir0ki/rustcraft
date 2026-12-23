@@ -242,8 +242,82 @@ impl App {
         }
         self.world_border.step(dt);
         self.subtitles.step(dt);
-        while let Some((sp, sm)) = self.async_mesher.try_recv() {
-            self.mesh_cache.insert(sp, sm);
+        while let Some(ev) = self.auth_worker.try_recv() {
+            match ev {
+                crate::auth_worker::AuthEvent::Status(msg) => {
+                    self.vanilla_modals.realms_status = msg;
+                }
+                crate::auth_worker::AuthEvent::DeviceCode {
+                    verification_uri,
+                    user_code,
+                } => {
+                    self.set_toast(format!("设备码: {user_code}"));
+                    self.vanilla_modals.realms_device_code = Some((verification_uri, user_code));
+                }
+                crate::auth_worker::AuthEvent::LoggedIn(session) => {
+                    self.active_username = session.username.clone();
+                    self.vanilla_modals
+                        .set_microsoft_profile(session.username.clone(), session.uuid.clone());
+                    self.vanilla_modals.realms_session = session;
+                    self.vanilla_modals.realms_device_code = None;
+                    self.vanilla_modals.realms_auth_step = None;
+                    self.set_toast(format!("Microsoft 正版登录成功: {}", self.active_username));
+                }
+                crate::auth_worker::AuthEvent::RealmsListed(list) => {
+                    self.vanilla_modals.realms_list = list;
+                    self.vanilla_modals.realms_auth_step = None;
+                }
+                crate::auth_worker::AuthEvent::RealmJoinReady(endpoint) => {
+                    self.vanilla_modals.realms_auth_step = None;
+                    self.clear_session_data(true);
+                    self.net = Some(NetBridge::spawn_with_session(
+                        endpoint.host.clone(),
+                        endpoint.port,
+                        self.vanilla_modals.realms_session.username.clone(),
+                        None,
+                        rc_proto::ServerEdition::Java,
+                        std::collections::HashMap::new(),
+                        self.active_mojang_session(),
+                    ));
+                    self.set_screen(ScreenState::InGame);
+                    self.set_toast(format!("正在连接官方 Realm: {}", endpoint.name));
+                }
+                crate::auth_worker::AuthEvent::Error(err) => {
+                    self.vanilla_modals.realms_auth_step = None;
+                    self.vanilla_modals.realms_status = err.clone();
+                    self.set_toast(err);
+                }
+            }
+        }
+        let batch = self.async_mesher.try_recv_batch(16);
+        for (sp, sm) in batch {
+            let tints = self.resolve_section_biome_tints(sp);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.upsert_section_mesh(sp, &sm, tints);
+            }
+            if sm.is_empty() {
+                self.mesh_cache.remove(&sp);
+            } else {
+                self.mesh_cache.insert(sp, sm);
+            }
+        }
+        if let Some(rx) = &self.atlas_reload_rx {
+            if let Ok((atlas, server_uuid, toast)) = rx.try_recv() {
+                self.atlas_reload_rx = None;
+                let ok = if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.hot_reload_atlas(&atlas)
+                } else {
+                    true
+                };
+                if ok {
+                    self.set_toast(toast);
+                }
+                if let Some(uuid) = server_uuid {
+                    if let Some(net) = self.net.as_ref() {
+                        net.send_resource_pack_response(uuid, if ok { 0 } else { 6 });
+                    }
+                }
+            }
         }
         self.atlas_animator.tick();
         self.totem_anim.step(dt);
@@ -300,23 +374,14 @@ impl App {
                     let _ = self.i18n.load_from_zip(&path, &lang);
                     let st = if sha1_ok { "SHA-1 OK" } else { "SHA-1 MISMATCH" };
                     self.push_chat(format!("[ResourcePack] Cached {} ({st})", path.display()));
-                    let server_status = if sha1_ok {
-                        let atlas = assets::load_vanilla_atlas(Some(&path));
-                        if let Some(renderer) = self.renderer.as_mut() {
-                            if renderer.hot_reload_atlas(&atlas) {
-                                self.set_toast("Applied Server Resource Pack");
-                                0 // SUCCESSFULLY_LOADED
-                            } else {
-                                6 // FAILED_RELOAD
-                            }
-                        } else {
-                            0 // SUCCESSFULLY_LOADED (headless)
-                        }
-                    } else {
-                        2 // FAILED_DOWNLOAD (hash mismatch)
-                    };
-                    if let Some(net) = self.net.as_ref() {
-                        net.send_resource_pack_response(uuid, server_status);
+                    if sha1_ok {
+                        self.spawn_async_atlas_reload(
+                            Some(path),
+                            Some(uuid),
+                            "已应用服务端资源包".to_owned(),
+                        );
+                    } else if let Some(net) = self.net.as_ref() {
+                        net.send_resource_pack_response(uuid, 2); // FAILED_DOWNLOAD (hash mismatch)
                     }
                 }
                 net_cache::CacheEvent::ResourcePackFailed { uuid, url, reason } => {
@@ -423,6 +488,32 @@ impl App {
                 self.player.pos.z.floor() as i32,
             ],
             dimension_id: self.dimension.shader_id() as u32,
+            hand_light_level: {
+                let held_id = self.inventory.hotbar[self.inventory.selected_slot]
+                    .as_ref()
+                    .and_then(|s| self.inventory.catalog.get(s.catalog_idx))
+                    .map(|d| d.id)
+                    .unwrap_or("");
+                match held_id {
+                    "torch" | "wall_torch" | "campfire" => 14,
+                    "lantern" | "glowstone" | "sea_lantern" | "shroomlight" | "jack_o_lantern"
+                    | "lava_bucket" | "beacon" | "end_rod" | "ochre_froglight"
+                    | "verdant_froglight" | "pearlescent_froglight" | "copper_bulb" => 15,
+                    "soul_torch" | "soul_lantern" | "soul_campfire" | "crying_obsidian" => 10,
+                    "blaze_rod" | "glow_berries" | "glow_ink_sac" => 11,
+                    "redstone_torch" | "magma_block" => 7,
+                    _ => 0,
+                }
+            },
+            hand_light_soul: self.inventory.hotbar[self.inventory.selected_slot]
+                .as_ref()
+                .and_then(|s| self.inventory.catalog.get(s.catalog_idx))
+                .is_some_and(|d| {
+                    matches!(
+                        d.id,
+                        "soul_torch" | "soul_lantern" | "soul_campfire" | "sea_lantern"
+                    )
+                }),
             mp_hud: &self.mp_hud,
             tab_held: self.settings.controls.is_action_pressed(13, &self.keys) || self.touch_tab_toggle,
             local_username: &self.active_username,

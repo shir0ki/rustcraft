@@ -323,11 +323,18 @@ impl LocalJavaServer {
             .and_then(|s| s.to_str())
             .unwrap_or("server.jar");
 
-        let mut child = Command::new(&java_bin)
-            .current_dir(&server_dir)
+        let mut cmd = Command::new(&java_bin);
+        cmd.current_dir(&server_dir)
             .args(["-Xms512M", "-Xmx2G", "-jar", jar_name, "nogui"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 Java 进程失败 ({java_bin}): {e}"))?;

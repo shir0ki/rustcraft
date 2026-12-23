@@ -439,3 +439,185 @@ pub fn append_extra_station_screen(
     );
     hitboxes
 }
+
+/// Official Minecraft Realms & Microsoft OAuth2 Login Screen (wired to `rc-auth` contracts).
+#[allow(clippy::too_many_arguments)]
+pub fn append_realms_screen(
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    aspect: f32,
+    modals: &crate::ui::vanilla_modals::VanillaModalState,
+    theme: UiTheme,
+    hud_sprites: &HudSpriteTiles,
+    cursor_ndc: (f32, f32),
+) -> Vec<UiHitbox> {
+    let safe_aspect = aspect.max(0.5);
+    let mut hitboxes = Vec::with_capacity(16);
+    let gp = VANILLA_GUI_PX;
+    push_mc_26_3_menu_backdrop(bg_out, 0.76, -0.70, gp);
+    let px = gp / safe_aspect;
+    let py = gp;
+    let is_hov = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        cursor_ndc.0 >= x0 && cursor_ndc.0 <= x1 && cursor_ndc.1 >= y0 && cursor_ndc.1 <= y1
+    };
+
+    draw_text_fitted_centered(
+        top_out,
+        "Minecraft Realms (26.4.1)",
+        0.0,
+        0.84,
+        1.4,
+        0.0060,
+        safe_aspect,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+
+    let acct_label = if modals.realms_session.is_online() {
+        format!("已登录正版账号: {}", modals.realms_session.username)
+    } else {
+        format!("当前离线会话: {} (未认证 Realms)", modals.realms_session.username)
+    };
+    draw_text_fitted_centered(
+        top_out,
+        &acct_label,
+        0.0,
+        0.70,
+        1.6,
+        0.0046,
+        safe_aspect,
+        [0.85, 0.94, 1.0, 1.0],
+    );
+    draw_text_fitted_centered(
+        top_out,
+        &modals.realms_status,
+        0.0,
+        0.58,
+        1.7,
+        0.0042,
+        safe_aspect,
+        [0.95, 0.88, 0.56, 1.0],
+    );
+
+    if let Some((ref uri, ref code)) = modals.realms_device_code {
+        let prompt = format!("浏览器打开 {uri} 并输入设备码: {code}");
+        draw_text_fitted_centered(
+            top_out,
+            &prompt,
+            0.0,
+            0.46,
+            1.7,
+            0.0046,
+            safe_aspect,
+            [0.45, 0.98, 0.55, 1.0],
+        );
+    }
+
+    // Realms list rows (up to 4 visible)
+    let row_w = 240.0 * px;
+    let row_h = 22.0 * py;
+    if modals.realms_list.is_empty() {
+        draw_text_fitted_centered(
+            top_out,
+            "暂无可用 Realm，请先登录 Microsoft 账号并刷新列表",
+            0.0,
+            0.12,
+            1.6,
+            0.0042,
+            safe_aspect,
+            [0.72, 0.72, 0.72, 1.0],
+        );
+    } else {
+        for (i, realm) in modals.realms_list.iter().take(4).enumerate() {
+            let y1 = 0.34 - (i as f32) * (row_h + 6.0 * py);
+            let y0 = y1 - row_h;
+            let lbl = format!("{}  ({}:{})", realm.name, realm.host, realm.port);
+            super::push_vanilla_button_9slice(
+                theme,
+                bg_out,
+                tex_out,
+                top_out,
+                &mut hitboxes,
+                -row_w * 0.5,
+                y0,
+                row_w * 0.5,
+                y1,
+                &lbl,
+                ButtonStyle::Normal,
+                safe_aspect,
+                is_hov(-row_w * 0.5, y0, row_w * 0.5, y1),
+                hud_sprites,
+                UiAction::ConnectRealm(i),
+            );
+        }
+    }
+
+    // Action row: Microsoft Login + Refresh Realms
+    let bw = 150.0 * px;
+    let bh = 20.0 * py;
+    let gap = 8.0 * px;
+    let act_y0 = -0.58;
+    let lx0 = -bw - gap * 0.5;
+    let rx0 = gap * 0.5;
+    super::push_vanilla_button_9slice(
+        theme,
+        bg_out,
+        tex_out,
+        top_out,
+        &mut hitboxes,
+        lx0,
+        act_y0,
+        lx0 + bw,
+        act_y0 + bh,
+        "登录 Microsoft 正版账号",
+        ButtonStyle::Normal,
+        safe_aspect,
+        is_hov(lx0, act_y0, lx0 + bw, act_y0 + bh),
+        hud_sprites,
+        UiAction::StartMicrosoftLogin,
+    );
+    super::push_vanilla_button_9slice(
+        theme,
+        bg_out,
+        tex_out,
+        top_out,
+        &mut hitboxes,
+        rx0,
+        act_y0,
+        rx0 + bw,
+        act_y0 + bh,
+        "刷新 Realms 列表",
+        if modals.realms_session.is_online() {
+            ButtonStyle::Normal
+        } else {
+            ButtonStyle::Disabled
+        },
+        safe_aspect,
+        is_hov(rx0, act_y0, rx0 + bw, act_y0 + bh),
+        hud_sprites,
+        UiAction::RefreshRealms,
+    );
+
+    // Done / Back button
+    let done_w = 200.0 * px;
+    let done_y0 = -0.80;
+    super::push_vanilla_button_9slice(
+        theme,
+        bg_out,
+        tex_out,
+        top_out,
+        &mut hitboxes,
+        -done_w * 0.5,
+        done_y0,
+        done_w * 0.5,
+        done_y0 + bh,
+        &i18n::t("gui.done"),
+        ButtonStyle::Normal,
+        safe_aspect,
+        is_hov(-done_w * 0.5, done_y0, done_w * 0.5, done_y0 + bh),
+        hud_sprites,
+        UiAction::BackScreen,
+    );
+
+    hitboxes
+}

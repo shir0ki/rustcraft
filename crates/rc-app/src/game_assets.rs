@@ -45,7 +45,7 @@ pub struct IntegrityIssue {
 }
 
 /// Complete integrity verification report for the unified `assets/` directory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct IntegrityReport {
     pub root: PathBuf,
     pub textures_ok: bool,

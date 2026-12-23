@@ -8,6 +8,17 @@ pub mod conn;
 mod nbt;
 mod play_decode;
 mod play_send;
+pub use play_decode::{
+    EntityAttributeEntry, EntityAttributesPacket, EntityDataPacket, EntityMetadataEntry,
+    EntityMetadataValue, PlayerPositionSync,
+};
+pub use play_send::{
+    MoveFlags, PlayerCommandAction, SequenceCounter, SlotItem, encode_confirm_teleport,
+    encode_container_button_click, encode_container_click, encode_move_player_pos,
+    encode_move_player_pos_rot, encode_move_player_rot, encode_move_player_status_only,
+    encode_player_command, encode_rename_item, encode_select_trade, encode_set_beacon,
+    encode_use_item, encode_use_item_on,
+};
 pub mod crypto;
 pub mod lan_discovery;
 pub mod mojang_auth;
@@ -16,8 +27,11 @@ pub mod bedrock;
 pub mod nethernet;
 pub mod bedrock_chunk;
 pub mod java_registry;
+pub mod light_packet;
 pub mod raknet_split;
 pub mod text;
+pub mod text_component;
+pub mod item_components;
 
 /// Latest Minecraft: Java Edition release & protocol (Deep Freeze, Dec 2026).
 pub const JAVA_LATEST_VERSION: &str = "26.4.1";
@@ -480,7 +494,7 @@ pub enum WorldEvent {
     SetPassengers { vehicle_id: i32, passenger_ids: Vec<i32> },
     WorldBorderInit { x: f64, z: f64, old_diameter: f64, new_diameter: f64, speed_ms: i64, warning_blocks: i32 },
     WorldBorderSize { diameter: f64 },
-    ChunkLightUpdate { chunk_x: i32, chunk_z: i32, sky_mask: u64, block_mask: u64 },
+    ChunkLightUpdate { chunk_x: i32, chunk_z: i32, sky_mask: u64, block_mask: u64, light: Option<crate::light_packet::LightData> },
     TabListHeaderFooter { header: String, footer: String },
     AdvancementUnlocked { id: String, title: String },
     BlockEvent { x: i32, y: i32, z: i32, action_id: u8, action_param: u8, block_type: i32 },

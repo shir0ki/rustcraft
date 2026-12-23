@@ -76,15 +76,205 @@ impl App {
                 );
             }
         }
-        self.block_entities.hopper_transfer_ready.clear();
+        let hopper_ready: Vec<[i32; 3]> =
+            self.block_entities.hopper_transfer_ready.drain(..).collect();
         if self.net.is_none() {
+            // Tick all background per-coordinate furnaces (non-active coordinates)
+            for (&fpos, fstate) in &mut self.block_entities.furnaces {
+                if self.block_entities.active_furnace_pos != Some(fpos) {
+                    crate::inventory::PlayerInventory::step_furnace_state(
+                        fstate,
+                        &self.inventory.catalog,
+                        dt,
+                    );
+                }
+            }
+
+            // Real Vanilla hopper item transfers (0.4s cooldown): pull from chest/furnace/drops above -> push below
+            for [hx, hy, hz] in hopper_ready {
+                let above = [hx, hy + 1, hz];
+                let below = [hx, hy - 1, hz];
+                let below_blk = self.world.get_block(below[0], below[1], below[2]);
+                let below_name = self.registry.get(below_blk).name.to_ascii_lowercase();
+                let below_is_chest = below_blk == rc_data::blocks::CHEST || below_name.contains("chest");
+                let below_is_furnace = below_blk == rc_data::blocks::FURNACE
+                    || below_name.contains("furnace")
+                    || below_name.contains("smoker");
+                if !below_is_chest && !below_is_furnace {
+                    continue;
+                }
+                if below_is_furnace
+                    && self.block_entities.active_furnace_pos != Some(below)
+                    && !self.block_entities.furnaces.contains_key(&below)
+                {
+                    let variant = if below_name.contains("blast_furnace") {
+                        crate::block_entities::FurnaceVariant::BlastFurnace
+                    } else if below_name.contains("smoker") {
+                        crate::block_entities::FurnaceVariant::Smoker
+                    } else {
+                        crate::block_entities::FurnaceVariant::Furnace
+                    };
+                    self.block_entities.register_furnace_state(below, variant);
+                }
+
+                // Helper to probe whether `below` can accept `cat_idx`
+                let can_push_below = |cat_idx: usize,
+                                      chests: &crate::chest::ChestStore,
+                                      be: &crate::block_entities::BlockEntityStore,
+                                      active_f: &crate::inventory::FurnaceState,
+                                      cat: &[crate::inventory::ItemDef]|
+                 -> bool {
+                    let Some(def) = cat.get(cat_idx) else {
+                        return false;
+                    };
+                    if below_is_chest {
+                        return chests.can_insert_one_at(below, cat_idx, def.max_stack);
+                    }
+                    let f = if be.active_furnace_pos == Some(below) {
+                        Some(active_f)
+                    } else {
+                        be.furnaces.get(&below)
+                    };
+                    let Some(f) = f else {
+                        return false;
+                    };
+                    if f.variant.accepts_input(def.id) {
+                        match &f.input {
+                            None => true,
+                            Some(st) => st.catalog_idx == cat_idx && st.count < 64,
+                        }
+                    } else if rc_data::recipes::fuel_burn_secs(def.id) > 0.0 {
+                        match &f.fuel {
+                            None => true,
+                            Some(st) => st.catalog_idx == cat_idx && st.count < 64,
+                        }
+                    } else {
+                        false
+                    }
+                };
+
+                // 1) Try pulling from chest above, 2) furnace output above, 3) dropped item above
+                let above_blk = self.world.get_block(above[0], above[1], above[2]);
+                let above_name = self.registry.get(above_blk).name.to_ascii_lowercase();
+                let above_is_chest = above_blk == rc_data::blocks::CHEST || above_name.contains("chest");
+                let above_is_furnace = above_blk == rc_data::blocks::FURNACE
+                    || above_name.contains("furnace")
+                    || above_name.contains("smoker");
+
+                let pulled_cat: Option<usize> = if above_is_chest {
+                    self.chests
+                        .peek_first_item(above)
+                        .filter(|&cid| {
+                            can_push_below(
+                                cid,
+                                &self.chests,
+                                &self.block_entities,
+                                &self.inventory.furnace,
+                                &self.inventory.catalog,
+                            )
+                        })
+                        .and_then(|_| self.chests.take_one_from(above))
+                } else if above_is_furnace {
+                    let peek_out = if self.block_entities.active_furnace_pos == Some(above) {
+                        self.inventory.furnace.output.as_ref().map(|s| s.catalog_idx)
+                    } else {
+                        self.block_entities
+                            .furnaces
+                            .get(&above)
+                            .and_then(|f| f.output.as_ref().map(|s| s.catalog_idx))
+                    };
+                    if let Some(cid) = peek_out.filter(|&cid| {
+                        can_push_below(
+                            cid,
+                            &self.chests,
+                            &self.block_entities,
+                            &self.inventory.furnace,
+                            &self.inventory.catalog,
+                        )
+                    }) {
+                        let f_mut = if self.block_entities.active_furnace_pos == Some(above) {
+                            Some(&mut self.inventory.furnace)
+                        } else {
+                            self.block_entities.furnaces.get_mut(&above)
+                        };
+                        if let Some(f) = f_mut {
+                            if let Some(out) = f.output.as_mut() {
+                                if out.count > 1 {
+                                    out.count -= 1;
+                                } else {
+                                    f.output = None;
+                                }
+                            }
+                        }
+                        Some(cid)
+                    } else {
+                        None
+                    }
+                } else if let Some(drop_id) = self.drops.take_one_above([hx, hy, hz]) {
+                    if let Some(cid) = self.inventory.find_catalog_idx(&drop_id) {
+                        if can_push_below(
+                            cid,
+                            &self.chests,
+                            &self.block_entities,
+                            &self.inventory.furnace,
+                            &self.inventory.catalog,
+                        ) {
+                            Some(cid)
+                        } else {
+                            let col = self.inventory.catalog[cid].hand_color;
+                            self.drops.spawn(
+                                Vec3::new(hx as f32 + 0.5, hy as f32 + 1.1, hz as f32 + 0.5),
+                                &drop_id,
+                                1,
+                                col,
+                            );
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(cid) = pulled_cat {
+                    let def = &self.inventory.catalog[cid];
+                    if below_is_chest {
+                        self.chests.insert_one_at(below, cid, def.max_stack);
+                    } else if below_is_furnace {
+                        let f_mut = if self.block_entities.active_furnace_pos == Some(below) {
+                            Some(&mut self.inventory.furnace)
+                        } else {
+                            self.block_entities.furnaces.get_mut(&below)
+                        };
+                        if let Some(f) = f_mut {
+                            if f.variant.accepts_input(def.id) {
+                                match f.input.as_mut() {
+                                    Some(st) if st.catalog_idx == cid && st.count < 64 => st.count += 1,
+                                    None => f.input = Some(crate::inventory::ItemStack { catalog_idx: cid, count: 1 }),
+                                    _ => {}
+                                }
+                            } else if rc_data::recipes::fuel_burn_secs(def.id) > 0.0 {
+                                match f.fuel.as_mut() {
+                                    Some(st) if st.catalog_idx == cid && st.count < 64 => st.count += 1,
+                                    None => f.fuel = Some(crate::inventory::ItemStack { catalog_idx: cid, count: 1 }),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let player_pos_v3 = Vec3::new(
                 self.player.pos.x as f32,
                 self.player.pos.y as f32,
                 self.player.pos.z as f32,
             );
-            if let Some(beacon_lvl) = self.block_entities.player_in_beacon_range(player_pos_v3) {
-                self.inventory.add_effect(StatusEffectKind::Speed, 9.0);
+            for (beacon_lvl, primary_effect) in
+                self.block_entities.player_beacon_effects(player_pos_v3)
+            {
+                self.inventory.add_effect(primary_effect, 9.0);
                 if beacon_lvl >= 4 {
                     self.inventory.add_effect(StatusEffectKind::Regeneration, 9.0);
                 }
@@ -664,6 +854,36 @@ impl App {
             self.respawn();
         }
 
+        if self.net.is_some() {
+            let delta = SimVec3::new(
+                self.player.pos.x - self.player.prev_pos.x,
+                self.player.pos.y - self.player.prev_pos.y,
+                self.player.pos.z - self.player.prev_pos.z,
+            );
+            let posture = if self.elytra_gliding {
+                rc_sim::reconciliation::MovementPosture::Elytra
+            } else if self.is_eye_underwater() {
+                rc_sim::reconciliation::MovementPosture::Swim
+            } else if self.player.sneaking {
+                rc_sim::reconciliation::MovementPosture::Sneak
+            } else if sprinting {
+                rc_sim::reconciliation::MovementPosture::Sprint
+            } else {
+                rc_sim::reconciliation::MovementPosture::Walk
+            };
+            let clamped = rc_sim::reconciliation::clamp_step_for_server(
+                delta,
+                posture,
+                self.player.on_ground,
+            );
+            self.player.pos = SimVec3::new(
+                self.player.prev_pos.x + clamped.x,
+                self.player.prev_pos.y + clamped.y,
+                self.player.prev_pos.z + clamped.z,
+            );
+        }
+
+        self.reconciliation.decay_visual_offset(dt as f64);
         let alpha = self.tick_accum / TICK_DT_SECS;
         let eye = self.player.render_eye_pos(alpha);
         let is_swimming = self.is_eye_underwater() && sprinting && forward > 0.0;
@@ -680,6 +900,9 @@ impl App {
         } else {
             eye.y
         };
-        self.camera.pos = Vec3::new(eye.x as f32, eye_y as f32, eye.z as f32);
+        let smooth_eye = self
+            .reconciliation
+            .smoothed_render_pos(SimVec3::new(eye.x, eye_y, eye.z));
+        self.camera.pos = Vec3::new(smooth_eye.x as f32, smooth_eye.y as f32, smooth_eye.z as f32);
     }
 }

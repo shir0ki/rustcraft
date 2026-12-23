@@ -86,9 +86,14 @@ pub struct VanillaModalState {
     pub social_open: bool,
     pub muted_players: HashSet<String>,
 
-    // Multi-Profile Account Switcher
+    // Multi-Profile Account Switcher & Official Realms Session State (rc-auth v78 ready)
     pub profiles: Vec<AccountProfile>,
     pub active_profile: usize,
+    pub realms_session: rc_auth::GameSession,
+    pub realms_auth_step: Option<rc_auth::AuthStep>,
+    pub realms_device_code: Option<(String, String)>,
+    pub realms_list: Vec<rc_auth::RealmEndpoint>,
+    pub realms_status: String,
 }
 
 impl Default for VanillaModalState {
@@ -133,6 +138,11 @@ impl Default for VanillaModalState {
                 },
             ],
             active_profile: 0,
+            realms_session: rc_auth::GameSession::offline_dev("RustCrafter"),
+            realms_auth_step: None,
+            realms_device_code: None,
+            realms_list: Vec::new(),
+            realms_status: "未登录 Microsoft 正版账号（点击下方登录以连接官方 Realms）".to_owned(),
         }
     }
 }
