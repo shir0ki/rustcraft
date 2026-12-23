@@ -78,6 +78,7 @@ impl EntityStore {
     }
 
     /// Spawn a friendly wandering voxel NPC in the local offline preview world.
+    #[allow(dead_code)]
     pub fn spawn_demo_npc(
         &mut self,
         id: i32,
@@ -226,7 +227,9 @@ impl EntityStore {
                     ent.walk_phase += step_dist * 3.8;
                 }
 
-                // Shortest-angle yaw smoothing
+            }
+            if ent.interp_t >= 0.0 {
+                // Shortest-angle yaw smoothing runs until aligned even after position interpolation finishes.
                 let mut dyaw = ent.target_yaw - ent.yaw;
                 while dyaw > std::f32::consts::PI {
                     dyaw -= std::f32::consts::TAU;
@@ -234,7 +237,9 @@ impl EntityStore {
                 while dyaw < -std::f32::consts::PI {
                     dyaw += std::f32::consts::TAU;
                 }
-                ent.yaw += dyaw * (dt * 14.0).clamp(0.0, 1.0);
+                if dyaw.abs() > 0.001 {
+                    ent.yaw += dyaw * (dt * 14.0).clamp(0.0, 1.0);
+                }
             }
         }
     }
@@ -327,23 +332,27 @@ pub struct EntityVisualStyle {
 
 pub fn entity_visual_style(kind: i32) -> EntityVisualStyle {
     match kind {
-        // Creeper
-        19 => EntityVisualStyle { width: 0.6, height: 1.7, body_rgb: [0.24, 0.72, 0.24] },
-        // Zombie / Husk / Drowned
-        118 | 49 | 26 => EntityVisualStyle { width: 0.6, height: 1.95, body_rgb: [0.34, 0.56, 0.36] },
-        // Skeleton / Stray
-        97 | 105 => EntityVisualStyle { width: 0.6, height: 1.99, body_rgb: [0.84, 0.84, 0.82] },
-        // Pig
-        77 => EntityVisualStyle { width: 0.9, height: 0.9, body_rgb: [0.94, 0.66, 0.68] },
-        // Cow
-        18 => EntityVisualStyle { width: 0.9, height: 1.4, body_rgb: [0.42, 0.32, 0.24] },
-        // Sheep
-        91 => EntityVisualStyle { width: 0.9, height: 1.3, body_rgb: [0.93, 0.93, 0.90] },
-        // Item drop
-        52 => EntityVisualStyle { width: 0.28, height: 0.28, body_rgb: [0.95, 0.84, 0.32] },
-        // Arrow
-        4 => EntityVisualStyle { width: 0.25, height: 0.25, body_rgb: [0.76, 0.64, 0.44] },
-        // Player / Humanoid default
+        // Creeper (local 15 / Java 26.4.1 = 32)
+        15 | 19 | 32 => EntityVisualStyle { width: 0.6, height: 1.7, body_rgb: [0.24, 0.72, 0.24] },
+        // Zombie (local 13 / Java 26.4.1 = 156)
+        13 | 118 | 156 => EntityVisualStyle { width: 0.6, height: 1.95, body_rgb: [0.34, 0.56, 0.36] },
+        // Skeleton (local 14 / Java 26.4.1 = 120)
+        14 | 97 | 120 => EntityVisualStyle { width: 0.6, height: 1.99, body_rgb: [0.84, 0.84, 0.82] },
+        // Villager (145) / Witch (150)
+        145 => EntityVisualStyle { width: 0.6, height: 1.95, body_rgb: [0.44, 0.28, 0.18] },
+        150 => EntityVisualStyle { width: 0.6, height: 1.95, body_rgb: [0.24, 0.12, 0.36] },
+        // Iron Golem (73)
+        73 => EntityVisualStyle { width: 1.4, height: 2.7, body_rgb: [0.82, 0.80, 0.78] },
+        // Sulfur Cube (135) & Slime (122)
+        135 => EntityVisualStyle { width: 0.8, height: 0.8, body_rgb: [0.94, 0.84, 0.24] },
+        122 => EntityVisualStyle { width: 0.8, height: 0.8, body_rgb: [0.46, 0.78, 0.36] },
+        // Chicken (16 / 26), Cow (11 / 30), Pig (10 / 103), Sheep (12 / 116), Spider (17 / 129)
+        16 | 26 => EntityVisualStyle { width: 0.4, height: 0.7, body_rgb: [0.95, 0.95, 0.93] },
+        11 | 18 | 30 => EntityVisualStyle { width: 0.9, height: 1.4, body_rgb: [0.42, 0.32, 0.24] },
+        10 | 77 | 103 => EntityVisualStyle { width: 0.9, height: 0.9, body_rgb: [0.94, 0.66, 0.68] },
+        12 | 91 | 116 => EntityVisualStyle { width: 0.9, height: 1.3, body_rgb: [0.93, 0.93, 0.90] },
+        17 | 129 => EntityVisualStyle { width: 1.4, height: 0.9, body_rgb: [0.22, 0.18, 0.20] },
+        // Player (161) / Humanoid default
         _ => EntityVisualStyle { width: 0.6, height: 1.8, body_rgb: [0.30, 0.62, 0.86] },
     }
 }
@@ -368,7 +377,7 @@ mod tests {
     #[test]
     fn entity_raycast_hits_remote_player() {
         let mut store = EntityStore::new();
-        store.spawn(99, 122, 0.0, 64.0, 3.0);
+        store.spawn(99, 161, 0.0, 64.0, 3.0);
         let hit = store.raycast_entity([0.0, 65.0, 0.0], [0.0, 0.0, 1.0], 5.0, None);
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().0, 99);

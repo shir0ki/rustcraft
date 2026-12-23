@@ -37,6 +37,10 @@ pub struct Camera {
     pub dynamic_fov_offset: f32,
     pub bow_charge: f32,
     pub shield_blocking: bool,
+    /// 1.17 Spyglass smooth zoom factor (`0.0..=1.0`, narrows FOV toward ~10 deg).
+    pub spyglass_zoom: f32,
+    /// 1.16 Accessibility: FOV Effects scale (`0.0..=1.0`).
+    pub fov_effects_scale: f32,
 }
 
 impl Camera {
@@ -52,6 +56,8 @@ impl Camera {
             dynamic_fov_offset: 0.0,
             bow_charge: 0.0,
             shield_blocking: false,
+            spyglass_zoom: 0.0,
+            fov_effects_scale: 1.0,
         }
     }
 
@@ -107,13 +113,20 @@ impl Camera {
             dynamic_fov_offset: self.dynamic_fov_offset,
             bow_charge: self.bow_charge,
             shield_blocking: self.shield_blocking,
+            spyglass_zoom: self.spyglass_zoom,
+            fov_effects_scale: self.fov_effects_scale,
         }
     }
 
     /// Trigger Vanilla first-person camera tilt when taking damage (`dir`: -1.0 or +1.0).
     pub fn trigger_damage_tilt(&mut self, dir: f32) {
+        self.trigger_damage_tilt_scaled(dir, 1.0);
+    }
+
+    /// 1.19.4 Accessibility: Damage Tilt scaled by user setting (`0.0..=1.0`).
+    pub fn trigger_damage_tilt_scaled(&mut self, dir: f32, scale: f32) {
         let sign = if dir >= 0.0 { 1.0 } else { -1.0 };
-        self.damage_tilt_roll = sign * 0.14;
+        self.damage_tilt_roll = sign * 0.14 * scale.clamp(0.0, 1.0);
     }
 
     /// Smoothly decay damage tilt roll and interpolate dynamic sprint/speed FOV.
@@ -140,8 +153,16 @@ impl Camera {
     }
 
     fn effective_fov(&self) -> f32 {
+        let scale = self.fov_effects_scale.clamp(0.0, 1.0);
         let bow_zoom = -(self.bow_charge.clamp(0.0, 1.0) * 14.0_f32.to_radians());
-        (self.fov_radians + self.dynamic_fov_offset + bow_zoom).clamp(0.35, 2.25)
+        let base = (self.fov_radians + (self.dynamic_fov_offset + bow_zoom) * scale).clamp(0.35, 2.25);
+        let spy = self.spyglass_zoom.clamp(0.0, 1.0);
+        if spy > 0.001 {
+            let target_spy_fov = 10.0_f32.to_radians();
+            base + (target_spy_fov - base) * spy
+        } else {
+            base
+        }
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {

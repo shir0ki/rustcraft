@@ -4,6 +4,7 @@
 //! stores compact numeric `BlockStateId` indices in a flat paletted container.
 
 pub mod anvil;
+pub mod vanilla_blocks;
 pub mod dimension;
 pub mod lighting;
 pub mod light;
@@ -21,6 +22,57 @@ pub const SECTION_VOLUME: usize = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
 pub struct BlockStateId(pub u32);
 
+/// Single Source of Truth for all bootstrap vanilla block IDs (0..=43).
+/// Re-exported by `rc-data::blocks` so world, meshing, data, and UI can never drift.
+pub mod blocks {
+    use super::BlockStateId;
+
+    pub const AIR: BlockStateId = BlockStateId(0);
+    pub const STONE: BlockStateId = BlockStateId(1);
+    pub const DIRT: BlockStateId = BlockStateId(2);
+    pub const GRASS: BlockStateId = BlockStateId(3);
+    pub const SAND: BlockStateId = BlockStateId(4);
+    pub const OAK_LOG: BlockStateId = BlockStateId(5);
+    pub const OAK_LEAVES: BlockStateId = BlockStateId(6);
+    pub const WATER: BlockStateId = BlockStateId(7);
+    pub const OAK_PLANKS: BlockStateId = BlockStateId(8);
+    pub const COBBLESTONE: BlockStateId = BlockStateId(9);
+    pub const GLASS: BlockStateId = BlockStateId(10);
+    pub const BEDROCK: BlockStateId = BlockStateId(11);
+    pub const COAL_ORE: BlockStateId = BlockStateId(12);
+    pub const IRON_ORE: BlockStateId = BlockStateId(13);
+    pub const GOLD_ORE: BlockStateId = BlockStateId(14);
+    pub const DIAMOND_ORE: BlockStateId = BlockStateId(15);
+    pub const BRICKS: BlockStateId = BlockStateId(16);
+    pub const CRAFTING_TABLE: BlockStateId = BlockStateId(17);
+    pub const TORCH: BlockStateId = BlockStateId(18);
+    pub const FURNACE: BlockStateId = BlockStateId(19);
+    pub const CHEST: BlockStateId = BlockStateId(20);
+    pub const GLOWSTONE: BlockStateId = BlockStateId(21);
+    pub const OAK_SLAB: BlockStateId = BlockStateId(22);
+    pub const TALL_GRASS: BlockStateId = BlockStateId(23);
+    pub const POPPY: BlockStateId = BlockStateId(24);
+    pub const REDSTONE_TORCH: BlockStateId = BlockStateId(25);
+    pub const REDSTONE_WIRE: BlockStateId = BlockStateId(26);
+    pub const REDSTONE_LAMP_OFF: BlockStateId = BlockStateId(27);
+    pub const REDSTONE_LAMP_ON: BlockStateId = BlockStateId(28);
+    pub const LEVER_OFF: BlockStateId = BlockStateId(29);
+    pub const LEVER_ON: BlockStateId = BlockStateId(30);
+    pub const RED_BED: BlockStateId = BlockStateId(31);
+    pub const OAK_DOOR_CLOSED: BlockStateId = BlockStateId(32);
+    pub const OAK_DOOR_OPEN: BlockStateId = BlockStateId(33);
+    pub const OBSIDIAN: BlockStateId = BlockStateId(34);
+    pub const NETHER_PORTAL: BlockStateId = BlockStateId(35);
+    pub const NETHERRACK: BlockStateId = BlockStateId(36);
+    pub const SOUL_SAND: BlockStateId = BlockStateId(37);
+    pub const ENCHANTING_TABLE: BlockStateId = BlockStateId(38);
+    pub const REDSTONE_REPEATER_OFF: BlockStateId = BlockStateId(39);
+    pub const REDSTONE_REPEATER_ON: BlockStateId = BlockStateId(40);
+    pub const PISTON_OFF: BlockStateId = BlockStateId(41);
+    pub const PISTON_EXTENDED: BlockStateId = BlockStateId(42);
+    pub const END_STONE: BlockStateId = BlockStateId(43);
+}
+
 impl BlockStateId {
     pub const AIR: Self = Self(0);
 }
@@ -30,6 +82,7 @@ impl BlockStateId {
 pub enum BlockShape {
     #[default]
     FullCube,
+    Empty,
     CrossPlant,
     SlabBottom,
     SlabTop,
@@ -39,6 +92,12 @@ pub enum BlockShape {
     Bed,
     RedstoneWire,
     Fence,
+    WallShelf,
+    Portal,
+    /// Compact centered 6/16 x 9/16 x 6/16 3D prism (lantern, flower_pot, candle, skull, heavy_core).
+    Lantern,
+    /// Thin centered 2/16 vertical pane (glass_pane, iron_bars, copper_bars, chain, ladder).
+    Pane,
 }
 
 /// Biome/material tint flag packed into `PackedVertex::word1`.
@@ -59,29 +118,84 @@ pub struct BlockProps {
     pub opaque: bool,
     pub solid: bool,
     pub is_water: bool,
+    pub is_translucent: bool,
+    pub is_portal: bool,
     pub shape: BlockShape,
     pub tint: BlockTint,
-    /// Legacy core texture id (`0..=17`) used when `face_tiles` is `None`.
+    /// Orientation bitfield: bits 0..2 = facing (0=N, 1=S, 2=E, 3=W), bit 2 = top/upper half.
+    pub facing: u8,
+    /// Canonical block ID (e.g. `REDSTONE_LAMP_ON -> REDSTONE_LAMP_OFF`) used by Pick Block & drops.
+    pub canonical_state: BlockStateId,
+    /// Block ID index for diagnostics and legacy fallback (`0..=43`).
     pub texture_id: u16,
-    /// Optional direct atlas tile indices per face: `[+X, -X, +Y, -Y, +Z, -Z]`.
+    /// Declarative Mojang atlas texture keys per face: `[+X, -X, +Y, -Y, +Z, -Z]`.
+    pub face_texture_keys: Option<[&'static str; 6]>,
+    /// Resolved direct atlas tile indices per face: `[+X, -X, +Y, -Y, +Z, -Z]`.
     pub face_tiles: Option<[u16; 6]>,
     /// Vanilla point-light emission level (`0..=15`, e.g. Torch=14, Glowstone=15).
     pub light_emission: u8,
 }
 
 impl BlockProps {
-    pub const fn bootstrap(name: &'static str, opaque: bool, solid: bool, texture_id: u16) -> Self {
+    fn bootstrap(id: BlockStateId, name: &'static str, opaque: bool, solid: bool) -> Self {
         Self {
             name: Cow::Borrowed(name),
             opaque,
             solid,
             is_water: false,
+            is_translucent: matches!(id, blocks::WATER | blocks::NETHER_PORTAL),
+            is_portal: false,
             shape: BlockShape::FullCube,
             tint: BlockTint::None,
-            texture_id,
+            facing: 0,
+            canonical_state: id,
+            texture_id: id.0 as u16,
+            face_texture_keys: None,
             face_tiles: None,
             light_emission: 0,
         }
+    }
+
+    fn tex_all(mut self, key: &'static str) -> Self {
+        self.face_texture_keys = Some([key; 6]);
+        self
+    }
+
+    fn tex_top_side_bottom(mut self, top: &'static str, side: &'static str, bottom: &'static str) -> Self {
+        self.face_texture_keys = Some([side, side, top, bottom, side, side]);
+        self
+    }
+
+    fn tex_front_top_side_bottom(
+        mut self,
+        front: &'static str,
+        top: &'static str,
+        side: &'static str,
+        bottom: &'static str,
+    ) -> Self {
+        // Face order: [+X, -X, +Y, -Y, +Z, -Z]; front on -Z (index 5) and +Z (index 4) match vanilla furnace/table
+        self.face_texture_keys = Some([side, side, top, bottom, front, side]);
+        self
+    }
+
+    fn with_shape(mut self, shape: BlockShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    fn with_tint(mut self, tint: BlockTint) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    fn with_light(mut self, emission: u8) -> Self {
+        self.light_emission = emission;
+        self
+    }
+
+    fn with_canonical(mut self, canonical: BlockStateId) -> Self {
+        self.canonical_state = canonical;
+        self
     }
 
     /// Resolve `(texture_id, is_direct_atlas_tile)` for face index `0..=5`.
@@ -95,9 +209,6 @@ impl BlockProps {
     }
 }
 
-/// Data-driven block state registry supporting both bootstrap demo blocks
-/// and full vanilla `reports/blocks.json` protocol state ID tables.
-#[derive(Clone, Debug)]
 pub struct BlockRegistry {
     props: Vec<BlockProps>,
     /// True when `props` is indexed directly by official Mojang protocol `state_id`.
@@ -106,127 +217,122 @@ pub struct BlockRegistry {
 
 impl BlockRegistry {
     pub fn bootstrap_vanilla_subset() -> Self {
-        let mut water = BlockProps::bootstrap("minecraft:water", false, false, 7);
+        use blocks::*;
+        let mut water = BlockProps::bootstrap(WATER, "minecraft:water", false, false)
+            .with_tint(BlockTint::Water)
+            .tex_all("block/water_still");
         water.is_water = true;
-        water.tint = BlockTint::Water;
 
-        let mut grass = BlockProps::bootstrap("minecraft:grass_block", true, true, 3);
-        grass.tint = BlockTint::Grass;
+        let mut portal = BlockProps::bootstrap(NETHER_PORTAL, "minecraft:nether_portal", false, false)
+            .with_shape(BlockShape::Portal)
+            .with_light(11)
+            .tex_all("block/nether_portal");
+        portal.is_portal = true;
 
-        let mut leaves = BlockProps::bootstrap("minecraft:oak_leaves", false, true, 6);
-        leaves.tint = BlockTint::Foliage;
+        let props = vec![
+            BlockProps::bootstrap(AIR, "minecraft:air", false, false),
+            BlockProps::bootstrap(STONE, "minecraft:stone", true, true).tex_all("block/stone"),
+            BlockProps::bootstrap(DIRT, "minecraft:dirt", true, true).tex_all("block/dirt"),
+            BlockProps::bootstrap(GRASS, "minecraft:grass_block", true, true)
+                .with_tint(BlockTint::Grass)
+                .tex_top_side_bottom("block/grass_block_top", "block/grass_block_side", "block/dirt"),
+            BlockProps::bootstrap(SAND, "minecraft:sand", true, true).tex_all("block/sand"),
+            BlockProps::bootstrap(OAK_LOG, "minecraft:oak_log", true, true)
+                .tex_top_side_bottom("block/oak_log_top", "block/oak_log", "block/oak_log_top"),
+            BlockProps::bootstrap(OAK_LEAVES, "minecraft:oak_leaves", false, true)
+                .with_tint(BlockTint::Foliage)
+                .tex_all("block/oak_leaves"),
+            water,
+            BlockProps::bootstrap(OAK_PLANKS, "minecraft:oak_planks", true, true).tex_all("block/oak_planks"),
+            BlockProps::bootstrap(COBBLESTONE, "minecraft:cobblestone", true, true).tex_all("block/cobblestone"),
+            BlockProps::bootstrap(GLASS, "minecraft:glass", false, true).tex_all("block/glass"),
+            BlockProps::bootstrap(BEDROCK, "minecraft:bedrock", true, true).tex_all("block/bedrock"),
+            BlockProps::bootstrap(COAL_ORE, "minecraft:coal_ore", true, true).tex_all("block/coal_ore"),
+            BlockProps::bootstrap(IRON_ORE, "minecraft:iron_ore", true, true).tex_all("block/iron_ore"),
+            BlockProps::bootstrap(GOLD_ORE, "minecraft:gold_ore", true, true).tex_all("block/gold_ore"),
+            BlockProps::bootstrap(DIAMOND_ORE, "minecraft:diamond_ore", true, true).tex_all("block/diamond_ore"),
+            BlockProps::bootstrap(BRICKS, "minecraft:bricks", true, true).tex_all("block/bricks"),
+            BlockProps::bootstrap(CRAFTING_TABLE, "minecraft:crafting_table", true, true)
+                .tex_front_top_side_bottom("block/crafting_table_front", "block/crafting_table_top", "block/crafting_table_side", "block/oak_planks"),
+            BlockProps::bootstrap(TORCH, "minecraft:torch", false, false)
+                .with_shape(BlockShape::Torch)
+                .with_light(14)
+                .tex_all("block/torch"),
+            BlockProps::bootstrap(FURNACE, "minecraft:furnace", true, true)
+                .with_light(10)
+                .tex_front_top_side_bottom("block/furnace_front", "block/furnace_top", "block/furnace_side", "block/furnace_top"),
+            BlockProps::bootstrap(CHEST, "minecraft:chest", false, true)
+                .tex_front_top_side_bottom("entity/chest_front", "entity/chest_top", "entity/chest_side", "entity/chest_top"),
+            BlockProps::bootstrap(GLOWSTONE, "minecraft:glowstone", true, true)
+                .with_light(15)
+                .tex_all("block/glowstone"),
+            BlockProps::bootstrap(OAK_SLAB, "minecraft:oak_slab", false, true)
+                .with_shape(BlockShape::SlabBottom)
+                .tex_all("block/oak_planks"),
+            BlockProps::bootstrap(TALL_GRASS, "minecraft:short_grass", false, false)
+                .with_shape(BlockShape::CrossPlant)
+                .with_tint(BlockTint::Foliage)
+                .tex_all("block/short_grass"),
+            BlockProps::bootstrap(POPPY, "minecraft:poppy", false, false)
+                .with_shape(BlockShape::CrossPlant)
+                .tex_all("block/poppy"),
+            BlockProps::bootstrap(REDSTONE_TORCH, "minecraft:redstone_torch", false, false)
+                .with_shape(BlockShape::Torch)
+                .with_light(7)
+                .tex_all("block/redstone_torch"),
+            BlockProps::bootstrap(REDSTONE_WIRE, "minecraft:redstone_wire", false, false)
+                .with_shape(BlockShape::RedstoneWire)
+                .tex_all("block/red_wool"),
+            BlockProps::bootstrap(REDSTONE_LAMP_OFF, "minecraft:redstone_lamp", true, true)
+                .tex_all("block/redstone_lamp"),
+            BlockProps::bootstrap(REDSTONE_LAMP_ON, "minecraft:redstone_lamp_lit", true, true)
+                .with_light(15)
+                .with_canonical(REDSTONE_LAMP_OFF)
+                .tex_all("block/redstone_lamp_on"),
+            BlockProps::bootstrap(LEVER_OFF, "minecraft:lever", false, false)
+                .with_shape(BlockShape::Torch)
+                .tex_all("block/lever"),
+            BlockProps::bootstrap(LEVER_ON, "minecraft:lever_on", false, false)
+                .with_shape(BlockShape::Torch)
+                .with_light(4)
+                .with_canonical(LEVER_OFF)
+                .tex_all("block/lever"),
+            BlockProps::bootstrap(RED_BED, "minecraft:red_bed", false, true)
+                .with_shape(BlockShape::Bed)
+                .tex_all("block/red_wool"),
+            BlockProps::bootstrap(OAK_DOOR_CLOSED, "minecraft:oak_door", false, true)
+                .with_shape(BlockShape::Door)
+                .tex_all("block/oak_door_top"),
+            BlockProps::bootstrap(OAK_DOOR_OPEN, "minecraft:oak_door_open", false, false)
+                .with_shape(BlockShape::Door)
+                .with_canonical(OAK_DOOR_CLOSED)
+                .tex_all("block/oak_door_top"),
+            BlockProps::bootstrap(OBSIDIAN, "minecraft:obsidian", true, true).tex_all("block/obsidian"),
+            portal,
+            BlockProps::bootstrap(NETHERRACK, "minecraft:netherrack", true, true).tex_all("block/netherrack"),
+            BlockProps::bootstrap(SOUL_SAND, "minecraft:soul_sand", true, true).tex_all("block/soul_sand"),
+            BlockProps::bootstrap(ENCHANTING_TABLE, "minecraft:enchanting_table", false, true)
+                .with_shape(BlockShape::SlabBottom)
+                .with_light(7)
+                .tex_top_side_bottom("block/enchanting_table_top", "block/enchanting_table_side", "block/enchanting_table_bottom"),
+            BlockProps::bootstrap(REDSTONE_REPEATER_OFF, "minecraft:repeater", false, true)
+                .with_shape(BlockShape::RedstoneWire)
+                .tex_all("block/repeater"),
+            BlockProps::bootstrap(REDSTONE_REPEATER_ON, "minecraft:repeater_on", false, true)
+                .with_shape(BlockShape::RedstoneWire)
+                .with_light(7)
+                .with_canonical(REDSTONE_REPEATER_OFF)
+                .tex_all("block/repeater_on"),
+            BlockProps::bootstrap(PISTON_OFF, "minecraft:piston", true, true)
+                .tex_top_side_bottom("block/piston_top", "block/piston_side", "block/piston_bottom"),
+            BlockProps::bootstrap(PISTON_EXTENDED, "minecraft:piston_extended", true, true)
+                .with_canonical(PISTON_OFF)
+                .tex_top_side_bottom("block/piston_top_sticky", "block/piston_side", "block/piston_bottom"),
+            BlockProps::bootstrap(END_STONE, "minecraft:end_stone", true, true).tex_all("block/end_stone"),
+        ];
 
         Self {
-            props: vec![
-                BlockProps::bootstrap("minecraft:air", false, false, 0),
-                BlockProps::bootstrap("minecraft:stone", true, true, 1),
-                BlockProps::bootstrap("minecraft:dirt", true, true, 2),
-                grass,
-                BlockProps::bootstrap("minecraft:sand", true, true, 4),
-                BlockProps::bootstrap("minecraft:oak_log", true, true, 5),
-                leaves,
-                water,
-                BlockProps::bootstrap("minecraft:oak_planks", true, true, 8),
-                BlockProps::bootstrap("minecraft:cobblestone", true, true, 9),
-                BlockProps::bootstrap("minecraft:glass", false, true, 10),
-                BlockProps::bootstrap("minecraft:bedrock", true, true, 11),
-                BlockProps::bootstrap("minecraft:coal_ore", true, true, 12),
-                BlockProps::bootstrap("minecraft:iron_ore", true, true, 13),
-                BlockProps::bootstrap("minecraft:gold_ore", true, true, 14),
-                BlockProps::bootstrap("minecraft:diamond_ore", true, true, 15),
-                BlockProps::bootstrap("minecraft:bricks", true, true, 16),
-                BlockProps::bootstrap("minecraft:crafting_table", true, true, 17),
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:torch", false, false, 14);
-                    p.shape = BlockShape::Torch;
-                    p.light_emission = 14;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:furnace", true, true, 9);
-                    p.light_emission = 10;
-                    p
-                },
-                BlockProps::bootstrap("minecraft:chest", true, true, 8),
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:glowstone", true, true, 14);
-                    p.light_emission = 15;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:oak_slab", false, true, 8);
-                    p.shape = BlockShape::SlabBottom;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:short_grass", false, false, 6);
-                    p.shape = BlockShape::CrossPlant;
-                    p.tint = BlockTint::Foliage;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:poppy", false, false, 16);
-                    p.shape = BlockShape::CrossPlant;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:redstone_torch", false, false, 16);
-                    p.shape = BlockShape::Torch;
-                    p.light_emission = 7;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:redstone_wire", false, false, 16);
-                    p.shape = BlockShape::RedstoneWire;
-                    p
-                },
-                BlockProps::bootstrap("minecraft:redstone_lamp", true, true, 9),
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:redstone_lamp_lit", true, true, 14);
-                    p.light_emission = 15;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:lever", false, false, 9);
-                    p.shape = BlockShape::Torch;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:lever_on", false, false, 16);
-                    p.shape = BlockShape::Torch;
-                    p.light_emission = 4;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:red_bed", false, true, 16);
-                    p.shape = BlockShape::Bed;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:oak_door", false, true, 8);
-                    p.shape = BlockShape::Door;
-                    p
-                },
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:oak_door_open", false, false, 8);
-                    p.shape = BlockShape::CrossPlant;
-                    p
-                },
-                BlockProps::bootstrap("minecraft:obsidian", true, true, 11),
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:nether_portal", false, false, 15);
-                    p.light_emission = 11;
-                    p
-                },
-                BlockProps::bootstrap("minecraft:netherrack", true, true, 16),
-                BlockProps::bootstrap("minecraft:soul_sand", true, true, 2),
-                {
-                    let mut p = BlockProps::bootstrap("minecraft:enchanting_table", false, true, 11);
-                    p.shape = BlockShape::SlabBottom;
-                    p.light_emission = 7;
-                    p
-                },
-            ],
+            props,
             protocol_indexed: false,
         }
     }
@@ -236,123 +342,6 @@ impl BlockRegistry {
     ///
     /// Zero external JSON dependency: parses `"minecraft:<name>"` top-level blocks
     /// and every `"id": <num>` entry inside `"states": [...]`.
-    pub fn from_vanilla_blocks_json<F>(json: &str, mut lookup_tile: F) -> Result<Self, String>
-    where
-        F: FnMut(&str) -> Option<u32>,
-    {
-        let mut entries: Vec<(u32, String, Option<String>)> = Vec::with_capacity(28_000);
-        let bytes = json.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        let mut depth = 0i32;
-        let mut current_block = String::new();
-        let mut pending_state_id: Option<u32> = None;
-        let mut current_slab_type: Option<String> = None;
-
-        while i < len {
-            let b = bytes[i];
-            match b {
-                b'{' => {
-                    depth += 1;
-                    if depth == 3 {
-                        pending_state_id = None;
-                        current_slab_type = None;
-                    }
-                    i += 1;
-                }
-                b'}' => {
-                    if depth == 3 {
-                        if let Some(num) = pending_state_id.take() {
-                            entries.push((num, current_block.clone(), current_slab_type.take()));
-                        }
-                    }
-                    depth -= 1;
-                    i += 1;
-                }
-                b'"' => {
-                    let Some((s, next_i)) = parse_json_string(json, i) else {
-                        return Err("malformed JSON string in blocks.json".to_owned());
-                    };
-                    i = next_i;
-                    let after_ws = skip_ws(bytes, i);
-                    if after_ws < len && bytes[after_ws] == b':' {
-                        i = skip_ws(bytes, after_ws + 1);
-                        if depth == 1 {
-                            current_block = s;
-                        } else if depth == 3 && s == "id" {
-                            if let Some((num, num_end)) = parse_json_u32(bytes, i) {
-                                pending_state_id = Some(num);
-                                i = num_end;
-                            }
-                        } else if depth >= 4 && s == "type" && i < len && bytes[i] == b'"' {
-                            if let Some((val, val_end)) = parse_json_string(json, i) {
-                                current_slab_type = Some(val);
-                                i = val_end;
-                            }
-                        }
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-
-        if entries.is_empty() {
-            return Err("no block states found in blocks.json".to_owned());
-        }
-
-        let max_id = entries.iter().map(|(id, _, _)| *id).max().unwrap_or(0) as usize;
-        let air = BlockProps::bootstrap("minecraft:air", false, false, 0);
-        let mut props = vec![air; max_id + 1];
-
-        for (id, name, slab_type) in entries {
-            let short = name.strip_prefix("minecraft:").unwrap_or(&name);
-            let is_air = matches!(short, "air" | "cave_air" | "void_air");
-            if is_air {
-                props[id as usize] = BlockProps {
-                    name: Cow::Owned(name),
-                    opaque: false,
-                    solid: false,
-                    is_water: false,
-                    shape: BlockShape::FullCube,
-                    tint: BlockTint::None,
-                    texture_id: 0,
-                    face_tiles: None,
-                    light_emission: 0,
-                };
-                continue;
-            }
-
-            let is_water = short == "water" || short == "bubble_column";
-            let shape = infer_block_shape(short, slab_type.as_deref());
-            let tint = infer_block_tint(short);
-            let (opaque, solid) = infer_block_physics(short, shape, is_water);
-            let face_tiles = resolve_face_tiles(short, &mut lookup_tile);
-            let light_emission = match short {
-                "glowstone" | "sea_lantern" | "lava" | "jack_o_lantern" | "beacon" | "shroomlight" => 15,
-                "torch" | "wall_torch" | "lantern" | "soul_lantern" | "end_rod" => 14,
-                "furnace" | "blast_furnace" | "smoker" => 13,
-                _ => 0,
-            };
-
-            props[id as usize] = BlockProps {
-                name: Cow::Owned(name),
-                opaque,
-                solid,
-                is_water,
-                shape,
-                tint,
-                texture_id: 1, // fallback stone if tile missing
-                face_tiles,
-                light_emission,
-            };
-        }
-
-        Ok(Self {
-            props,
-            protocol_indexed: true,
-        })
-    }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.props.len()
@@ -384,9 +373,102 @@ impl BlockRegistry {
         }
     }
 
+    /// Refine block geometry shapes using data-driven Mojang JSON `elements` (`from`/`to`) bounds.
+    /// Upgrades `FullCube` blocks whose official JSON models define non-cubic geometry.
+    pub fn apply_model_shape_overrides<F>(&mut self, resolve_shape: F) -> usize
+    where
+        F: Fn(&str) -> Option<BlockShape>,
+    {
+        let mut refined = 0usize;
+        for prop in &mut self.props {
+            if prop.shape != BlockShape::FullCube {
+                continue;
+            }
+            let short = prop.name.strip_prefix("minecraft:").unwrap_or(&prop.name);
+            if let Some(new_shape) = resolve_shape(short) {
+                if new_shape != BlockShape::FullCube && new_shape != BlockShape::Empty {
+                    prop.shape = new_shape;
+                    prop.opaque = false;
+                    refined += 1;
+                }
+            }
+        }
+        refined
+    }
+
+    /// Data-driven atlas binding: resolves every block's declarative `face_texture_keys`
+    /// directly against the loaded atlas, populating `face_tiles` for 100% of non-air blocks.
+    pub fn bind_vanilla_tiles<F>(&mut self, lookup: F)
+    where
+        F: Fn(&str) -> Option<u32>,
+    {
+        let resolve_key = |key: &str| -> Option<u16> {
+            let fallbacks: &[&str] = match key {
+                "block/short_grass" => &["block/short_grass", "block/grass"],
+                "block/redstone_lamp_on" => &["block/redstone_lamp_on", "block/glowstone"],
+                "block/oak_door_top" => &["block/oak_door_top", "block/oak_planks"],
+                "block/crafting_table_front" => &["block/crafting_table_front", "block/crafting_table_side"],
+                "block/furnace_front" => &["block/furnace_front", "block/furnace_front_on", "block/furnace_side"],
+                "entity/chest_top" => &["entity/chest_top", "block/barrel_top", "block/oak_planks"],
+                "entity/chest_front" => &["entity/chest_front", "block/barrel_side", "block/oak_planks"],
+                "entity/chest_side" => &["entity/chest_side", "block/barrel_side", "block/oak_planks"],
+                "block/enchanting_table_bottom" => &["block/enchanting_table_bottom", "block/obsidian"],
+                "block/repeater_on" => &["block/repeater_on", "block/repeater", "block/redstone_torch"],
+                "block/piston_top" => &["block/piston_top", "block/piston_side", "block/oak_planks"],
+                "block/piston_top_sticky" => &["block/piston_top_sticky", "block/piston_top", "block/piston_side"],
+                "block/piston_bottom" => &["block/piston_bottom", "block/cobblestone"],
+                _ => &[],
+            };
+            if let Some(t) = lookup(key) {
+                if t <= u16::MAX as u32 {
+                    return Some(t as u16);
+                }
+            }
+            for &fb in fallbacks {
+                if let Some(t) = lookup(fb) {
+                    if t <= u16::MAX as u32 {
+                        return Some(t as u16);
+                    }
+                }
+            }
+            lookup("block/stone").filter(|&t| t <= u16::MAX as u32).map(|t| t as u16)
+        };
+
+        for prop in &mut self.props {
+            if prop.face_tiles.is_some() {
+                continue;
+            }
+            if let Some(keys) = prop.face_texture_keys {
+                let mut tiles = [0u16; 6];
+                let mut any_resolved = false;
+                for (i, &k) in keys.iter().enumerate() {
+                    if let Some(t) = resolve_key(k) {
+                        tiles[i] = t;
+                        any_resolved = true;
+                    }
+                }
+                if any_resolved {
+                    prop.face_tiles = Some(tiles);
+                }
+            }
+        }
+    }
+
+    /// Return the canonical placeable/item block state (e.g. `REDSTONE_LAMP_ON -> REDSTONE_LAMP_OFF`).
     #[inline]
+    pub fn canonical_state(&self, id: BlockStateId) -> BlockStateId {
+        self.get(id).canonical_state
+    }
+
     pub fn get(&self, id: BlockStateId) -> &BlockProps {
-        self.props.get(id.0 as usize).unwrap_or(&self.props[0])
+        if let Some(p) = self.props.get(id.0 as usize) {
+            p
+        } else if id.0 == 0 {
+            &self.props[0]
+        } else {
+            // Never silently turn unknown non-air server block states into invisible AIR (void).
+            self.props.get(1).unwrap_or(&self.props[0])
+        }
     }
 
     #[inline]
@@ -398,233 +480,42 @@ impl BlockRegistry {
     pub fn is_solid(&self, id: BlockStateId) -> bool {
         self.get(id).solid
     }
+
+    /// Look up the first matching `BlockStateId` by short (`"stone"`) or full (`"minecraft:stone"`) name.
+    pub fn find_by_name(&self, name: &str) -> Option<BlockStateId> {
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        let full = format!("minecraft:{short}");
+        for (id, prop) in self.props.iter().enumerate() {
+            let bname: &str = prop.name.as_ref();
+            if bname == full || bname == short {
+                return Some(BlockStateId(id as u32));
+            }
+        }
+        None
+    }
 }
 
 /// Curated fallback mapping for modern Minecraft Java (1.20–26.x) when `blocks.json`
 /// has not been provided yet. Maps the most common overworld state IDs cleanly.
 #[inline]
 fn map_fallback_protocol_state(raw_id: u32) -> BlockStateId {
+    use blocks::*;
     match raw_id {
-        0 => BlockStateId::AIR,
-        1..=7 => BlockStateId(1),      // stone / granite / diorite / andesite
-        8 | 9 => BlockStateId(3),      // grass_block
-        10..=12 => BlockStateId(2),    // dirt / coarse_dirt / podzol
-        14 => BlockStateId(9),         // cobblestone
-        15..=22 => BlockStateId(8),    // planks
-        79 => BlockStateId(11),        // bedrock
-        80..=95 => BlockStateId(7),    // water
-        112..=114 => BlockStateId(4),  // sand / red_sand / gravel
-        115..=125 => BlockStateId(12), // ores
-        126..=155 => BlockStateId(5),  // logs
-        250..=450 => BlockStateId(6),  // leaves
-        451..=470 => BlockStateId(10), // glass
-        _ => BlockStateId(1 + (raw_id % 16)),
+        0 => AIR,
+        1..=7 => STONE,        // stone / granite / diorite / andesite
+        8 | 9 => GRASS,        // grass_block
+        10..=12 => DIRT,       // dirt / coarse_dirt / podzol
+        14 => COBBLESTONE,     // cobblestone
+        15..=22 => OAK_PLANKS, // planks
+        79 => BEDROCK,         // bedrock
+        80..=95 => WATER,      // water
+        112..=114 => SAND,     // sand / red_sand / gravel
+        115..=125 => COAL_ORE, // ores
+        126..=155 => OAK_LOG,  // logs
+        250..=450 => OAK_LEAVES,
+        451..=470 => GLASS,
+        _ => STONE,            // Neutral stone fallback for unknown multiplayer states
     }
-}
-
-fn infer_block_shape(short: &str, slab_type: Option<&str>) -> BlockShape {
-    if short.ends_with("_slab") {
-        return match slab_type {
-            Some("top") => BlockShape::SlabTop,
-            Some("double") => BlockShape::FullCube,
-            _ => BlockShape::SlabBottom,
-        };
-    }
-    if short.ends_with("torch") {
-        return BlockShape::Torch;
-    }
-    if short.ends_with("_stairs") {
-        return BlockShape::Stair;
-    }
-    if short.ends_with("_door") || short.ends_with("_trapdoor") {
-        return BlockShape::Door;
-    }
-    if short.ends_with("_bed") {
-        return BlockShape::Bed;
-    }
-    if short == "redstone_wire" || short.ends_with("_carpet") || short.ends_with("_pressure_plate") || short.ends_with("rail") {
-        return BlockShape::RedstoneWire;
-    }
-    if short.ends_with("_fence") || short.ends_with("_wall") || short == "iron_bars" {
-        return BlockShape::Fence;
-    }
-    if matches!(
-        short,
-        "short_grass"
-            | "tall_grass"
-            | "fern"
-            | "large_fern"
-            | "dead_bush"
-            | "dandelion"
-            | "poppy"
-            | "blue_orchid"
-            | "allium"
-            | "azure_bluet"
-            | "red_tulip"
-            | "orange_tulip"
-            | "white_tulip"
-            | "pink_tulip"
-            | "oxeye_daisy"
-            | "cornflower"
-            | "lily_of_the_valley"
-            | "sugar_cane"
-            | "brown_mushroom"
-            | "red_mushroom"
-            | "wheat"
-            | "carrots"
-            | "potatoes"
-            | "beetroots"
-            | "seagrass"
-            | "tall_seagrass"
-            | "kelp"
-            | "kelp_plant"
-            | "cobweb"
-    ) || short.ends_with("_sapling")
-    {
-        return BlockShape::CrossPlant;
-    }
-    BlockShape::FullCube
-}
-
-fn infer_block_tint(short: &str) -> BlockTint {
-    if short == "water" || short == "bubble_column" {
-        BlockTint::Water
-    } else if matches!(short, "grass_block" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "sugar_cane") {
-        BlockTint::Grass
-    } else if short.ends_with("_leaves") || short == "vine" {
-        BlockTint::Foliage
-    } else {
-        BlockTint::None
-    }
-}
-
-fn infer_block_physics(short: &str, shape: BlockShape, is_water: bool) -> (bool, bool) {
-    if is_water || short == "lava" || short == "fire" || short == "soul_fire" {
-        return (false, false);
-    }
-    match shape {
-        BlockShape::CrossPlant | BlockShape::Torch | BlockShape::RedstoneWire => (false, false),
-        BlockShape::SlabBottom | BlockShape::SlabTop | BlockShape::Stair | BlockShape::Door | BlockShape::Bed | BlockShape::Fence => (false, true),
-        BlockShape::FullCube => {
-            let transparent = short.contains("glass")
-                || short.ends_with("_leaves")
-                || short == "ice"
-                || short == "slime_block"
-                || short == "honey_block"
-                || short == "spawner"
-                || short == "barrier"
-                || short == "snow";
-            (!transparent, true)
-        }
-    }
-}
-
-fn resolve_face_tiles<F>(short: &str, lookup: &mut F) -> Option<[u16; 6]>
-where
-    F: FnMut(&str) -> Option<u32>,
-{
-    let find = |k: &str, lookup: &mut F| -> Option<u16> {
-        lookup(&format!("block/{k}")).and_then(|v| u16::try_from(v).ok())
-    };
-
-    // Special multi-face vanilla blocks
-    if short == "grass_block" {
-        let top = find("grass_block_top", lookup)?;
-        let side = find("grass_block_side", lookup).unwrap_or(top);
-        let bot = find("dirt", lookup).unwrap_or(side);
-        return Some([side, side, top, bot, side, side]);
-    }
-    if short == "podzol" || short == "mycelium" {
-        let top = find(&format!("{short}_top"), lookup);
-        let side = find(&format!("{short}_side"), lookup);
-        let bot = find("dirt", lookup);
-        if let (Some(t), Some(s)) = (top, side) {
-            return Some([s, s, t, bot.unwrap_or(s), s, s]);
-        }
-    }
-    if short == "water" || short == "bubble_column" {
-        let t = find("water_still", lookup)?;
-        return Some([t; 6]);
-    }
-    if short == "lava" {
-        let t = find("lava_still", lookup)?;
-        return Some([t; 6]);
-    }
-
-    // Generic multi-face conventions: `<name>_top`, `<name>_bottom`, `<name>_side`, `<name>_front`
-    let base = find(short, lookup);
-    let top = find(&format!("{short}_top"), lookup).or(base);
-    let bottom = find(&format!("{short}_bottom"), lookup).or(top).or(base);
-    let side = find(&format!("{short}_side"), lookup).or(base).or(top);
-    let front = find(&format!("{short}_front"), lookup).or(side);
-
-    if let (Some(t), Some(b), Some(s)) = (top, bottom, side) {
-        let f = front.unwrap_or(s);
-        return Some([s, s, t, b, f, s]);
-    }
-
-    // Slabs/stairs/walls often share texture with base material (`oak_slab` -> `oak_planks`, `stone_brick_slab` -> `stone_bricks`)
-    for suffix in ["_slab", "_stairs", "_wall", "_fence", "_fence_gate", "_pressure_plate", "_button"] {
-        if let Some(stem) = short.strip_suffix(suffix) {
-            for candidate in [
-                stem.to_owned(),
-                format!("{stem}s"),
-                format!("{stem}_planks"),
-                format!("{stem}_block"),
-            ] {
-                if let Some(t) = find(&candidate, lookup) {
-                    return Some([t; 6]);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn parse_json_string(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                return None;
-            }
-            out.push(bytes[i] as char);
-            i += 1;
-        } else if b == b'"' {
-            return Some((out, i + 1));
-        } else {
-            out.push(b as char);
-            i += 1;
-        }
-    }
-    None
-}
-
-fn parse_json_u32(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
-    let mut i = start;
-    let mut val = 0u32;
-    let mut any = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        any = true;
-        val = val.saturating_mul(10).saturating_add((bytes[i] - b'0') as u32);
-        i += 1;
-    }
-    if any { Some((val, i)) } else { None }
 }
 
 /// Chunk section coordinate `(cx, sy, cz)` where each unit is 16 blocks.
@@ -691,6 +582,9 @@ impl PalettedStorage {
                 let p_idx = match palette.iter().position(|&b| b == state) {
                     Some(i) => i,
                     None => {
+                        if palette.len() >= u16::MAX as usize {
+                            return; // prevent silent u16 palette index truncation
+                        }
                         palette.push(state);
                         palette.len() - 1
                     }
@@ -710,6 +604,21 @@ impl PalettedStorage {
                     + SECTION_VOLUME * std::mem::size_of::<u16>()
             }
         }
+    }
+
+    /// Collapse an `Indexed` section back to `Uniform` if all 4,096 blocks share one state,
+    /// freeing the 8 KiB index array and palette Vec.
+    pub fn compact(&mut self) -> bool {
+        if let Self::Indexed { palette, indices } = self {
+            let first = indices[0];
+            if indices.iter().all(|&i| i == first) {
+                let state = palette.get(first as usize).copied().unwrap_or(BlockStateId::AIR);
+                *self = Self::Uniform(state);
+                return true;
+            }
+            palette.shrink_to_fit();
+        }
+        false
     }
 
     pub fn is_all_air(&self) -> bool {
@@ -743,6 +652,10 @@ impl ChunkSection {
         self.storage.approx_bytes()
     }
 
+    pub fn compact(&mut self) -> bool {
+        self.storage.compact()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.storage.is_all_air()
     }
@@ -770,6 +683,26 @@ impl World {
 
     pub fn section_snapshot(&self, pos: SectionPos) -> Option<Arc<ChunkSection>> {
         self.sections.get(&pos).cloned()
+    }
+
+    /// Build a lightweight `World` slice containing `Arc` clones of `center` + its 26 neighbors
+    /// and a cloned 3×3×3 `LightMap` neighborhood for off-thread meshing without cloning the full world.
+    pub fn section_window(&self, center: SectionPos) -> World {
+        let mut sections = HashMap::with_capacity(27);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let sp = SectionPos::new(center.x + dx, center.y + dy, center.z + dz);
+                    if let Some(sec) = self.sections.get(&sp) {
+                        sections.insert(sp, Arc::clone(sec));
+                    }
+                }
+            }
+        }
+        World {
+            sections,
+            light_map: self.light_map.snapshot_around(center),
+        }
     }
 
     pub fn section_count(&self) -> usize {
@@ -806,14 +739,29 @@ impl World {
     }
 
     pub fn recompute_light(&mut self, registry: &BlockRegistry) {
+        self.recompute_light_with_sky(registry, true);
+    }
+
+    pub fn recompute_light_with_sky(&mut self, registry: &BlockRegistry, has_sky_light: bool) {
         let mut lm = std::mem::take(&mut self.light_map);
-        lm.recompute(self, registry);
+        lm.recompute_with_sky(self, registry, has_sky_light);
         self.light_map = lm;
     }
 
     pub fn update_light_around(&mut self, registry: &BlockRegistry, wx: i32, wy: i32, wz: i32) {
+        self.update_light_around_with_sky(registry, wx, wy, wz, true);
+    }
+
+    pub fn update_light_around_with_sky(
+        &mut self,
+        registry: &BlockRegistry,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        has_sky_light: bool,
+    ) {
         let mut lm = std::mem::take(&mut self.light_map);
-        lm.update_around(self, registry, wx, wy, wz);
+        lm.update_around_with_sky(self, registry, [wx, wy, wz], has_sky_light);
         self.light_map = lm;
     }
 
@@ -836,6 +784,9 @@ impl World {
 
     pub fn set_block(&mut self, wx: i32, wy: i32, wz: i32, state: BlockStateId) {
         let sp = SectionPos::new(wx.div_euclid(16), wy.div_euclid(16), wz.div_euclid(16));
+        if state == BlockStateId::AIR && !self.sections.contains_key(&sp) {
+            return;
+        }
         let entry = self
             .sections
             .entry(sp)
@@ -872,6 +823,39 @@ mod tests {
     }
 
     #[test]
+    fn blocks_json_parses_horizontal_log_axis_and_stair_orientation() {
+        let sample = r#"{
+            "minecraft:oak_log": {
+                "states": [
+                    { "id": 10, "properties": { "axis": "y" } },
+                    { "id": 11, "properties": { "axis": "x" } },
+                    { "id": 12, "properties": { "axis": "z" } }
+                ]
+            },
+            "minecraft:oak_stairs": {
+                "states": [
+                    { "id": 13, "properties": { "facing": "east", "half": "top" } }
+                ]
+            }
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json(sample, |key| match key {
+            "block/oak_log_top" => Some(100),
+            "block/oak_log" => Some(101),
+            "block/oak_planks" => Some(102),
+            _ => None,
+        })
+        .unwrap();
+        // axis=y -> top/bottom (faces 2,3) get 100
+        assert_eq!(reg.get(BlockStateId(10)).face_tiles, Some([101, 101, 100, 100, 101, 101]));
+        // axis=x -> +X/-X (faces 0,1) get 100
+        assert_eq!(reg.get(BlockStateId(11)).face_tiles, Some([100, 100, 101, 101, 101, 101]));
+        // axis=z -> +Z/-Z (faces 4,5) get 100
+        assert_eq!(reg.get(BlockStateId(12)).face_tiles, Some([101, 101, 101, 101, 100, 100]));
+        // east (2) | top (4) = 6
+        assert_eq!(reg.get(BlockStateId(13)).facing, 6);
+    }
+
+    #[test]
     fn blocks_json_loader_maps_states_and_shapes() {
         let sample = r#"{
             "minecraft:air": { "states": [ { "id": 0, "default": true } ] },
@@ -899,17 +883,126 @@ mod tests {
         assert_eq!(reg.get(BlockStateId(9)).shape, BlockShape::CrossPlant);
         assert!(!reg.is_solid(BlockStateId(9)));
     }
+
+    #[test]
+    fn bootstrap_registry_block_ids_match_tex_ids_one_to_one() {
+        let mut reg = BlockRegistry::bootstrap_vanilla_subset();
+        assert_eq!(reg.len(), 44);
+        for id in 0u32..44u32 {
+            let props = reg.get(BlockStateId(id));
+            assert_eq!(
+                props.texture_id as u32, id,
+                "BlockStateId({id}) ({}) had mismatched texture_id {}",
+                props.name, props.texture_id
+            );
+            if id > 0 {
+                assert!(
+                    props.face_texture_keys.is_some(),
+                    "BlockStateId({id}) ({}) missing declarative face_texture_keys",
+                    props.name
+                );
+            }
+        }
+        // Verify data-driven atlas binding populates 100% of non-air blocks
+        reg.bind_vanilla_tiles(|k| Some((k.len() as u32) + 10));
+        for id in 1u32..44u32 {
+            assert!(
+                reg.get(BlockStateId(id)).face_tiles.is_some(),
+                "BlockStateId({id}) ({}) failed to bind face_tiles",
+                reg.get(BlockStateId(id)).name
+            );
+        }
+        assert_eq!(reg.canonical_state(blocks::REDSTONE_LAMP_ON), blocks::REDSTONE_LAMP_OFF);
+        assert_eq!(reg.canonical_state(blocks::PISTON_EXTENDED), blocks::PISTON_OFF);
+    }
+
+    #[test]
+    fn blocks_json_resolves_shelf_mushroom_derived_blocks_and_invisible_empty() {
+        let sample = r#"{
+            "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+            "minecraft:barrier": { "states": [{ "id": 1, "default": true }] },
+            "minecraft:shelf_mushroom": {
+                "states": [
+                    { "id": 2, "properties": { "age": "1", "facing": "east" } }
+                ]
+            },
+            "minecraft:waxed_copper_block": { "states": [{ "id": 3, "default": true }] },
+            "minecraft:oak_wood": { "states": [{ "id": 4, "default": true }] },
+            "minecraft:custom_model_block": { "states": [{ "id": 5, "default": true }] }
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json_with_models(
+            sample,
+            |key| match key {
+                "block/shelf_mushroom_particle" => Some(200),
+                "block/copper_block" => Some(201),
+                "block/oak_log" => Some(202),
+                _ => None,
+            },
+            |short, _axis, _facing| {
+                if short == "custom_model_block" {
+                    Some([300; 6])
+                } else {
+                    None
+                }
+            },
+        )
+        .expect("parse sample");
+        assert_eq!(reg.get(BlockStateId(1)).shape, BlockShape::Empty);
+        assert!(reg.get(BlockStateId(1)).solid);
+        assert_eq!(reg.get(BlockStateId(2)).shape, BlockShape::WallShelf);
+        assert_eq!(reg.get(BlockStateId(2)).facing, 2); // east
+        assert_eq!(reg.get(BlockStateId(2)).face_tiles, Some([200; 6]));
+        assert_eq!(reg.get(BlockStateId(3)).face_tiles, Some([201; 6]));
+        assert_eq!(reg.get(BlockStateId(4)).face_tiles, Some([202; 6]));
+        assert_eq!(reg.get(BlockStateId(5)).face_tiles, Some([300; 6]));
+
+        let poplar_sample = r#"{
+            "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+            "minecraft:yellow_poplar_leaves": { "states": [{ "id": 1, "default": true }] },
+            "minecraft:orange_poplar_leaves": { "states": [{ "id": 2, "default": true }] },
+            "minecraft:red_poplar_leaves": { "states": [{ "id": 3, "default": true }] },
+            "minecraft:red_shrub": { "states": [{ "id": 4, "default": true }] }
+        }"#;
+        let preg = BlockRegistry::from_vanilla_blocks_json(poplar_sample, |_| Some(10)).expect("poplar");
+        assert_eq!(preg.get(BlockStateId(1)).tint, BlockTint::None);
+        assert_eq!(preg.get(BlockStateId(2)).tint, BlockTint::None);
+        assert_eq!(preg.get(BlockStateId(3)).tint, BlockTint::None);
+        assert_eq!(preg.get(BlockStateId(4)).shape, BlockShape::CrossPlant);
+
+        let full_video_sample = r#"{
+            "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+            "minecraft:icicle": { "states": [{ "id": 1, "default": true }] },
+            "minecraft:cave_vines": { "states": [{ "id": 2, "default": true }] },
+            "minecraft:campfire": { "states": [{ "id": 3, "default": true }] },
+            "minecraft:copper_lantern": { "states": [{ "id": 4, "default": true }] },
+            "minecraft:brittle_ice": { "states": [{ "id": 5, "default": true }] }
+        }"#;
+        let vreg = BlockRegistry::from_vanilla_blocks_json(full_video_sample, |_| Some(10)).expect("video blocks");
+        assert_eq!(vreg.get(BlockStateId(1)).shape, BlockShape::CrossPlant);
+        assert_eq!(vreg.get(BlockStateId(2)).shape, BlockShape::CrossPlant);
+        assert_eq!(vreg.get(BlockStateId(2)).light_emission, 14);
+        assert_eq!(vreg.get(BlockStateId(3)).shape, BlockShape::SlabBottom);
+        assert_eq!(vreg.get(BlockStateId(3)).light_emission, 15);
+        assert_eq!(vreg.get(BlockStateId(4)).shape, BlockShape::Lantern);
+        assert_eq!(vreg.get(BlockStateId(4)).light_emission, 14);
+        assert!(!vreg.get(BlockStateId(5)).opaque);
+    }
 }
 
-#[allow(dead_code)]
-fn infer_light_emission(short: &str) -> u8 {
-    if short.contains("glowstone") || short.contains("sea_lantern") || short.contains("shroomlight") || short.contains("lava") || short.contains("beacon") || short.contains("lantern") {
-        15
-    } else if short.contains("torch") || short.contains("campfire") {
-        14
-    } else if short.contains("furnace") || short.contains("magma") {
-        12
-    } else {
-        0
+#[cfg(test)]
+mod v69_mem_tests {
+    use super::*;
+
+    #[test]
+    fn paletted_storage_compact_reclaims_8kib_when_uniform() {
+        let mut s = PalettedStorage::uniform(BlockStateId::AIR);
+        let base_bytes = s.approx_bytes();
+        s.set(3, 4, 5, BlockStateId(1));
+        assert!(s.approx_bytes() > 8000);
+        // Reset the single modified block back to AIR and compact
+        s.set(3, 4, 5, BlockStateId::AIR);
+        assert!(s.compact());
+        assert_eq!(s.approx_bytes(), base_bytes);
+        assert!(s.is_all_air());
     }
 }

@@ -88,6 +88,7 @@ pub struct GamepadManager {
     prev_lt: bool,
     prev_rt: bool,
     prev_x: bool,
+    prev_y: bool,
     prev_b: bool,
     prev_start: bool,
     prev_back: bool,
@@ -114,6 +115,7 @@ impl GamepadManager {
             prev_lt: false,
             prev_rt: false,
             prev_x: false,
+            prev_y: false,
             prev_b: false,
             prev_start: false,
             prev_back: false,
@@ -137,8 +139,22 @@ impl GamepadManager {
         &self.device_name
     }
 
+    /// Feed normalized analog trigger input in `[0.0, 1.0]` (2=LT, 5=RT).
+    pub fn feed_trigger(&mut self, axis: u8, value: f32) {
+        self.connected = true;
+        if self.device_name.is_empty() {
+            self.device_name = "GAMEPAD".to_owned();
+        }
+        let v = value.clamp(0.0, 1.0);
+        match axis {
+            2 => self.raw.lt = v,
+            5 => self.raw.rt = v,
+            _ => {}
+        }
+    }
+
     /// Feed normalized analog axis input (used by Android `MotionEvent` & unit tests).
-    /// Axis mapping: 0=LX, 1=LY (down=+1), 2=LT, 3=RX, 4=RY (down=+1), 5=RT.
+    /// Axis mapping: 0=LX, 1=LY (down=+1), 2=LT ([0,1]), 3=RX, 4=RY (down=+1), 5=RT ([0,1]).
     pub fn feed_axis(&mut self, axis: u8, value: f32) {
         self.connected = true;
         if self.device_name.is_empty() {
@@ -148,10 +164,9 @@ impl GamepadManager {
         match axis {
             0 => self.raw.lx = v,
             1 => self.raw.ly = -v, // Invert Y so pushing stick forward = +1
-            2 => self.raw.lt = (v + 1.0) * 0.5,
+            2 | 5 => self.feed_trigger(axis, v),
             3 => self.raw.rx = v,
             4 => self.raw.ry = -v,
-            5 => self.raw.rt = (v + 1.0) * 0.5,
             7 => self.raw.dpad_up = v < -0.5,
             _ => {}
         }
@@ -183,9 +198,12 @@ impl GamepadManager {
     pub fn poll(&mut self, dt: f32) -> GamepadSnapshot {
         #[cfg(target_os = "linux")]
         self.poll_linux(dt);
-        #[cfg(target_os = "windows")]
-        self.poll_windows();
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(all(target_os = "windows", not(test)))]
+        {
+            let _ = dt;
+            self.poll_windows();
+        }
+        #[cfg(any(all(target_os = "windows", test), not(any(target_os = "linux", target_os = "windows"))))]
         let _ = dt;
 
         let mut actions = Vec::new();
@@ -207,6 +225,9 @@ impl GamepadManager {
             if self.raw.btn_x && !self.prev_x {
                 actions.push(GamepadAction::ToggleInventory);
             }
+            if self.raw.btn_y && !self.prev_y {
+                actions.push(GamepadAction::ToggleCameraF5);
+            }
             if self.raw.btn_b && !self.prev_b {
                 actions.push(GamepadAction::ToggleSneak);
             }
@@ -225,6 +246,7 @@ impl GamepadManager {
             self.prev_lt = lt_down;
             self.prev_rt = rt_down;
             self.prev_x = self.raw.btn_x;
+            self.prev_y = self.raw.btn_y;
             self.prev_b = self.raw.btn_b;
             self.prev_start = self.raw.btn_start;
             self.prev_back = self.raw.btn_back;
@@ -301,14 +323,20 @@ impl GamepadManager {
             self.linux_fd = None;
             self.connected = false;
             self.device_name.clear();
-            self.raw = RawPadState::default();
+            self.reset_state();
             return;
         }
 
         for (kind, number, value) in events {
             match kind {
                 1 => self.feed_button(number, value != 0),
-                2 => self.feed_axis(number, (value as f32) / 32767.0),
+                2 => {
+                    let norm = (value as f32) / 32767.0;
+                    match number {
+                        2 | 5 => self.feed_trigger(number, (norm + 1.0) * 0.5),
+                        _ => self.feed_axis(number, norm),
+                    }
+                }
                 _ => {}
             }
         }
@@ -349,8 +377,21 @@ impl GamepadManager {
         if self.connected {
             self.connected = false;
             self.device_name.clear();
-            self.raw = RawPadState::default();
+            self.reset_state();
         }
+    }
+
+    pub fn reset_state(&mut self) {
+        self.raw = RawPadState::default();
+        self.prev_lb = false;
+        self.prev_rb = false;
+        self.prev_lt = false;
+        self.prev_rt = false;
+        self.prev_x = false;
+        self.prev_b = false;
+        self.prev_start = false;
+        self.prev_back = false;
+        self.prev_dpad_up = false;
     }
 }
 

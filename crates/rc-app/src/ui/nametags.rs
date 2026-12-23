@@ -25,9 +25,23 @@ pub fn append_floating_nametags(
     tags: &[NametagEntry],
     theme: UiTheme,
 ) {
-    if tags.is_empty() {
+    append_floating_nametags_with_distance(out, aspect, view_proj, cam_pos, tags, theme, 64.0);
+}
+
+/// 26.2 `minecraft:name_tag_distance`: configurable entity nametag visibility limit (`0..=512` blocks).
+pub fn append_floating_nametags_with_distance(
+    out: &mut Vec<HudVertex>,
+    aspect: f32,
+    view_proj: Mat4,
+    cam_pos: [f32; 3],
+    tags: &[NametagEntry],
+    theme: UiTheme,
+    max_distance: f32,
+) {
+    if tags.is_empty() || max_distance <= 0.5 {
         return;
     }
+    let max_dist_sq = max_distance.clamp(0.5, 512.0).powi(2);
     let safe_aspect = aspect.max(0.5);
 
     for tag in tags {
@@ -38,7 +52,7 @@ pub fn append_floating_nametags(
         let dy = tag.world_pos[1] - cam_pos[1];
         let dz = tag.world_pos[2] - cam_pos[2];
         let dist_sq = dx * dx + dy * dy + dz * dz;
-        if dist_sq > 32.0 * 32.0 || dist_sq < 0.25 {
+        if dist_sq > max_dist_sq || dist_sq < 0.25 {
             continue;
         }
         let dist = dist_sq.sqrt();

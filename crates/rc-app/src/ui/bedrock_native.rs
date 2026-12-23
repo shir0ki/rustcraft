@@ -111,14 +111,14 @@ impl BedrockNativeUiState {
 /// Lightweight zero-dep Bedrock Form JSON parser.
 pub fn parse_bedrock_form_json(json: &str) -> BedrockFormKind {
     let ftype = extract_field(json, "type").unwrap_or_else(|| "form".to_owned());
-    let title = extract_field(json, "title").unwrap_or_else(|| "Server Menu".to_owned());
+    let title = extract_field(json, "title").unwrap_or_else(|| "服务器菜单".to_owned());
     let content = extract_field(json, "content").unwrap_or_default();
     match ftype.as_str() {
         "modal" => BedrockFormKind::Modal {
             title,
             content,
-            button1: extract_field(json, "button1").unwrap_or_else(|| "Confirm".to_owned()),
-            button2: extract_field(json, "button2").unwrap_or_else(|| "Cancel".to_owned()),
+            button1: extract_field(json, "button1").unwrap_or_else(|| "确认".to_owned()),
+            button2: extract_field(json, "button2").unwrap_or_else(|| "取消".to_owned()),
         },
         "custom_form" => {
             let fields = extract_all_fields(json, "text");
@@ -130,7 +130,7 @@ pub fn parse_bedrock_form_json(json: &str) -> BedrockFormKind {
                 title,
                 content,
                 buttons: if buttons.is_empty() {
-                    vec!["OK".to_owned()]
+                    vec!["确定".to_owned()]
                 } else {
                     buttons
                 },
@@ -259,19 +259,19 @@ pub fn draw_bedrock_modal_form(
             }
         }
     }
-    draw_text_left(verts, "[UP/DOWN] SELECT  |  [ENTER] SUBMIT  |  [ESC] CLOSE", -0.48, -0.56, 0.0034, aspect, [0.75, 0.80, 0.84, 1.0]);
+    draw_text_left(verts, "[↑/↓] 选择  |  [回车] 提交  |  [ESC] 关闭", -0.48, -0.56, 0.0034, aspect, [0.75, 0.80, 0.84, 1.0]);
 }
 
 /// Draw the 4-way Bedrock Emote Wheel (`B` key).
 pub fn draw_bedrock_emote_wheel(verts: &mut Vec<HudVertex>, aspect: f32) {
     let emotes = [
-        (-0.36, 0.24, "[1] WAVE"),
-        (0.06, 0.24, "[2] FOLLOW ME"),
-        (-0.36, -0.18, "[3] OVER HERE"),
-        (0.06, -0.18, "[4] CLAP"),
+        (-0.36, 0.24, "[1] 挥手"),
+        (0.06, 0.24, "[2] 跟我来"),
+        (-0.36, -0.18, "[3] 在这里"),
+        (0.06, -0.18, "[4] 鼓掌"),
     ];
     push_rect(verts, -0.44, -0.28, 0.44, 0.36, [0.10, 0.12, 0.15, 0.86]);
-    draw_text_left(verts, "BEDROCK EMOTES [B]", -0.22, 0.30, 0.0042, aspect, [0.22, 0.86, 0.48, 1.0]);
+    draw_text_left(verts, "基岩版表情 [B]", -0.22, 0.30, 0.0042, aspect, [0.22, 0.86, 0.48, 1.0]);
     for (x, y, label) in emotes {
         push_rect(verts, x, y - 0.04, x + 0.32, y + 0.06, [0.18, 0.22, 0.26, 0.94]);
         draw_text_left(verts, label, x + 0.02, y, 0.0036, aspect, [0.96, 0.98, 1.0, 1.0]);

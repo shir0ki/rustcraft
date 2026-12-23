@@ -121,11 +121,15 @@ impl TouchController {
         let use_x = sneak_x;
         let use_y = mine_y + unit * 0.10;
 
-        // Top-right utility strip: PAUSE, CHAT, INV
+        // Top-right utility strip (right-to-left, non-overlapping): PAUSE, CHAT, INV, F5, TAB, DROP
+        let gap = (pad * 0.55).max(6.0);
         let pause_x = w - pad - small;
         let pause_y = pad;
-        let chat_x = pause_x - pad * 0.7 - small;
-        let inv_x = chat_x - pad * 0.7 - small;
+        let chat_x = pause_x - gap - small;
+        let inv_x = chat_x - gap - small;
+        let f5_x = inv_x - gap - small;
+        let tab_x = f5_x - gap - small;
+        let drop_x = tab_x - gap - small;
 
         vec![
             TouchButtonRect {
@@ -165,17 +169,17 @@ impl TouchController {
             },
             TouchButtonRect {
                 kind: TouchButtonKind::CameraF5,
-                rect: [inv_x + small + 8.0, pause_y, inv_x + small * 2.0 + 8.0, pause_y + small * 0.75],
+                rect: [f5_x, pause_y, f5_x + small, pause_y + small * 0.75],
                 pressed: is_pressed(TouchButtonKind::CameraF5),
             },
             TouchButtonRect {
                 kind: TouchButtonKind::TabList,
-                rect: [inv_x + (small + 8.0) * 2.0, pause_y, inv_x + (small + 8.0) * 2.0 + small, pause_y + small * 0.75],
+                rect: [tab_x, pause_y, tab_x + small, pause_y + small * 0.75],
                 pressed: is_pressed(TouchButtonKind::TabList),
             },
             TouchButtonRect {
                 kind: TouchButtonKind::DropOrOffhand,
-                rect: [pause_x - small - 8.0, pause_y, pause_x - 8.0, pause_y + small * 0.75],
+                rect: [drop_x, pause_y, drop_x + small, pause_y + small * 0.75],
                 pressed: is_pressed(TouchButtonKind::DropOrOffhand),
             },
         ]
@@ -280,6 +284,12 @@ impl TouchController {
             }
         }
         None
+    }
+
+    /// Clear all active touch pointers and pending look deltas (e.g. on focus loss or screen change).
+    pub fn cancel_all(&mut self) {
+        self.pointers.clear();
+        self.look_delta = [0.0, 0.0];
     }
 
     /// Consume accumulated camera look delta in physical pixels.

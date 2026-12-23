@@ -28,6 +28,11 @@ impl RakNetSplitAssembler {
         if split_count == 0 || split_count > 512 || split_index >= split_count {
             return None;
         }
+        if !self.buckets.contains_key(&split_id) && self.buckets.len() >= 64 {
+            if let Some(&oldest_id) = self.buckets.iter().min_by_key(|(_, b)| b.created).map(|(k, _)| k) {
+                self.buckets.remove(&oldest_id);
+            }
+        }
         let bucket = self.buckets.entry(split_id).or_insert_with(|| SplitBucket {
             total: split_count,
             received: 0,
@@ -44,7 +49,7 @@ impl RakNetSplitAssembler {
         }
         if bucket.received == bucket.total {
             let done = self.buckets.remove(&split_id)?;
-            let total_len: usize = done.parts.iter().flatten().map(|v| v.len()).sum();
+            let total_len: usize = done.parts.iter().flatten().try_fold(0usize, |acc, v| acc.checked_add(v.len()))?;
             let mut out = Vec::with_capacity(total_len);
             for part in done.parts.into_iter().flatten() {
                 out.extend_from_slice(&part);

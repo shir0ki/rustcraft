@@ -8,10 +8,21 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::{BlockRegistry, SECTION_SIZE, SECTION_VOLUME, SectionPos, World};
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct LightMap {
     sections: HashMap<SectionPos, Box<[u8; SECTION_VOLUME]>>,
     computed: bool,
+    has_sky_light: bool,
+}
+
+impl Default for LightMap {
+    fn default() -> Self {
+        Self {
+            sections: HashMap::new(),
+            computed: false,
+            has_sky_light: true,
+        }
+    }
 }
 
 impl LightMap {
@@ -20,27 +31,92 @@ impl LightMap {
         (ly << 8) | (lz << 4) | lx
     }
 
-    /// Returns `(sky_light, block_light)` in `0..=15`.
-    /// Before light is computed, defaults to full sky light `(15, 0)`.
     #[inline]
-    pub fn get(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
-        if !self.computed {
-            return (15, 0);
+    fn column_sky_attenuation(props: &crate::BlockProps) -> u8 {
+        if props.opaque {
+            return 15;
         }
+        if props.is_water {
+            return 2;
+        }
+        let name = props.name.as_ref();
+        if name.contains("tinted_glass") {
+            15
+        } else if name.contains("leaves")
+            || name.contains("ice")
+            || name.contains("cobweb")
+            || name.contains("honey_block")
+            || name.contains("slime_block")
+            || (props.is_translucent && !props.is_portal)
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn bfs_attenuation(props: &crate::BlockProps) -> u8 {
+        if props.opaque || props.name.as_ref().contains("tinted_glass") {
+            15
+        } else if props.is_water {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Clone only the light sections for `center` and its 26 neighbors (max 27 × 4 KiB).
+    pub fn snapshot_around(&self, center: SectionPos) -> Self {
+        if !self.computed {
+            return Self {
+                sections: HashMap::new(),
+                computed: false,
+                has_sky_light: self.has_sky_light,
+            };
+        }
+        let mut sections = HashMap::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let sp = SectionPos::new(center.x + dx, center.y + dy, center.z + dz);
+                    if let Some(arr) = self.sections.get(&sp) {
+                        sections.insert(sp, arr.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            sections,
+            computed: true,
+            has_sky_light: self.has_sky_light,
+        }
+    }
+
+    #[inline]
+    fn get_loaded(&self, x: i32, y: i32, z: i32) -> Option<(u8, u8)> {
         let sp = SectionPos::new(x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
-        let Some(arr) = self.sections.get(&sp) else {
-            return (15, 0);
-        };
+        let arr = self.sections.get(&sp)?;
         let v = arr[Self::idx(
             x.rem_euclid(16) as usize,
             y.rem_euclid(16) as usize,
             z.rem_euclid(16) as usize,
         )];
-        (v >> 4, v & 0x0F)
+        Some((v >> 4, v & 0x0F))
+    }
+
+    /// Returns `(sky_light, block_light)` in `0..=15`.
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let default_sky = if self.has_sky_light { 15 } else { 0 };
+        if !self.computed {
+            return (default_sky, 0);
+        }
+        self.get_loaded(x, y, z).unwrap_or((default_sky, 0))
     }
 
     #[inline]
-    fn set_sky(&mut self, x: i32, y: i32, z: i32, sky: u8) {
+    fn set_sky(&mut self, x: i32, y: i32, z: i32, sky: u8) -> bool {
         let sp = SectionPos::new(x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
         if let Some(arr) = self.sections.get_mut(&sp) {
             let i = Self::idx(
@@ -49,11 +125,14 @@ impl LightMap {
                 z.rem_euclid(16) as usize,
             );
             arr[i] = (arr[i] & 0x0F) | ((sky & 0x0F) << 4);
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
-    fn set_block(&mut self, x: i32, y: i32, z: i32, blk: u8) {
+    fn set_block(&mut self, x: i32, y: i32, z: i32, blk: u8) -> bool {
         let sp = SectionPos::new(x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
         if let Some(arr) = self.sections.get_mut(&sp) {
             let i = Self::idx(
@@ -62,12 +141,26 @@ impl LightMap {
                 z.rem_euclid(16) as usize,
             );
             arr[i] = (arr[i] & 0xF0) | (blk & 0x0F);
+            true
+        } else {
+            false
         }
     }
 
     /// Recompute 16-level sky sunlight & block point-light across all loaded sections.
     pub fn recompute(&mut self, world: &World, registry: &BlockRegistry) {
+        self.recompute_with_sky(world, registry, true);
+    }
+
+    /// Dimension-aware full light recompute (`has_sky_light = false` in Nether/End).
+    pub fn recompute_with_sky(
+        &mut self,
+        world: &World,
+        registry: &BlockRegistry,
+        has_sky_light: bool,
+    ) {
         self.sections.clear();
+        self.has_sky_light = has_sky_light;
         if world.section_count() == 0 {
             self.computed = false;
             return;
@@ -87,7 +180,11 @@ impl LightMap {
             max_cy = max_cy.max(pos.y);
             min_cz = min_cz.min(pos.z);
             max_cz = max_cz.max(pos.z);
+        }
+        let mut loaded_cols: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        for pos in world.section_positions() {
             self.sections.insert(pos, Box::new([0u8; SECTION_VOLUME]));
+            loaded_cols.insert((pos.x, pos.z));
         }
         self.computed = true;
 
@@ -101,55 +198,71 @@ impl LightMap {
         let mut sky_queue: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(8192);
         let mut blk_queue: VecDeque<(i32, i32, i32, u8)> = VecDeque::with_capacity(2048);
 
-        // 1. Direct top-down sky light columns + seed emissive blocks (Torches, Glowstone, Furnaces)
-        for z in min_z..=max_z {
-            for x in min_x..=max_x {
-                let mut sky: u8 = 15;
-                for y in (min_y..=max_y).rev() {
-                    let state = world.get_block(x, y, z);
-                    let props = registry.get(state);
-                    if props.light_emission > 0 {
-                        self.set_block(x, y, z, props.light_emission);
-                        blk_queue.push_back((x, y, z, props.light_emission));
-                    }
-                    if props.opaque {
-                        sky = 0;
-                    } else if props.is_water {
-                        sky = sky.saturating_sub(2);
-                    }
-                    if sky > 0 {
-                        self.set_sky(x, y, z, sky);
-                        if sky == 15 {
-                            // Only enqueue boundary cells next to lower light to keep BFS ultra fast
-                            if y == min_y || registry.is_opaque(world.get_block(x, y - 1, z)) {
-                                sky_queue.push_back((x, y, z, sky));
+        for &(cx, cz) in &loaded_cols {
+            for lz in 0..SECTION_SIZE as i32 {
+                let z = cz * 16 + lz;
+                for lx in 0..SECTION_SIZE as i32 {
+                    let x = cx * 16 + lx;
+                    let mut sky: u8 = if has_sky_light { 15 } else { 0 };
+                    for y in (min_y..=max_y).rev() {
+                        let state = world.get_block(x, y, z);
+                        let props = registry.get(state);
+                        if props.light_emission > 0 {
+                            self.set_block(x, y, z, props.light_emission);
+                            blk_queue.push_back((x, y, z, props.light_emission));
+                        }
+                        if has_sky_light {
+                            let atten = Self::column_sky_attenuation(props);
+                            if atten >= 15 {
+                                sky = 0;
+                            } else if atten > 0 {
+                                sky = sky.saturating_sub(atten);
                             }
-                        } else {
-                            sky_queue.push_back((x, y, z, sky));
+                            if sky > 0 {
+                                self.set_sky(x, y, z, sky);
+                                if sky == 15 {
+                                    if y == min_y
+                                        || Self::column_sky_attenuation(
+                                            registry.get(world.get_block(x, y - 1, z)),
+                                        ) > 0
+                                    {
+                                        sky_queue.push_back((x, y, z, sky));
+                                    }
+                                } else {
+                                    sky_queue.push_back((x, y, z, sky));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Also seed sky light laterally from open-sky cells adjacent to shaded overhangs/caves
-        for pos in world.section_positions() {
-            let bx0 = pos.x * 16;
-            let by0 = pos.y * 16;
-            let bz0 = pos.z * 16;
-            for ly in 0..SECTION_SIZE {
-                for lz in 0..SECTION_SIZE {
-                    for lx in 0..SECTION_SIZE {
-                        let wx = bx0 + lx as i32;
-                        let wy = by0 + ly as i32;
-                        let wz = bz0 + lz as i32;
-                        let (s, _) = self.get(wx, wy, wz);
-                        if s == 15 {
-                            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                                let nx = wx + dx;
-                                let nz = wz + dz;
-                                if nx >= min_x && nx <= max_x && nz >= min_z && nz <= max_z {
-                                    if !registry.is_opaque(world.get_block(nx, wy, nz)) && self.get(nx, wy, nz).0 < 14 {
+        if has_sky_light {
+            for pos in world.section_positions() {
+                let bx0 = pos.x * 16;
+                let by0 = pos.y * 16;
+                let bz0 = pos.z * 16;
+                for ly in 0..SECTION_SIZE {
+                    for lz in 0..SECTION_SIZE {
+                        for lx in 0..SECTION_SIZE {
+                            let wx = bx0 + lx as i32;
+                            let wy = by0 + ly as i32;
+                            let wz = bz0 + lz as i32;
+                            let (s, _) = self.get(wx, wy, wz);
+                            if s == 15 {
+                                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                    let nx = wx + dx;
+                                    let nz = wz + dz;
+                                    if nx >= min_x
+                                        && nx <= max_x
+                                        && nz >= min_z
+                                        && nz <= max_z
+                                        && Self::bfs_attenuation(
+                                            registry.get(world.get_block(nx, wy, nz)),
+                                        ) < 15
+                                        && self.get(nx, wy, nz).0 < 14
+                                    {
                                         sky_queue.push_back((wx, wy, wz, 15));
                                         break;
                                     }
@@ -165,31 +278,30 @@ impl LightMap {
             (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
         ];
 
-        // 2. Sky light BFS
-        while let Some((x, y, z, level)) = sky_queue.pop_front() {
-            if level <= 1 {
-                continue;
-            }
-            for (dx, dy, dz) in DIRS {
-                let nx = x + dx;
-                let ny = y + dy;
-                let nz = z + dz;
-                if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+        if has_sky_light {
+            while let Some((x, y, z, level)) = sky_queue.pop_front() {
+                if level <= 1 {
                     continue;
                 }
-                let props = registry.get(world.get_block(nx, ny, nz));
-                if props.opaque {
-                    continue;
-                }
-                let next_lvl = level.saturating_sub(if props.is_water { 2 } else { 1 });
-                if next_lvl > self.get(nx, ny, nz).0 {
-                    self.set_sky(nx, ny, nz, next_lvl);
-                    sky_queue.push_back((nx, ny, nz, next_lvl));
+                for (dx, dy, dz) in DIRS {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    let nz = z + dz;
+                    if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                        continue;
+                    }
+                    let atten = Self::bfs_attenuation(registry.get(world.get_block(nx, ny, nz)));
+                    if atten >= 15 {
+                        continue;
+                    }
+                    let next_lvl = level.saturating_sub(atten);
+                    if next_lvl > self.get(nx, ny, nz).0 && self.set_sky(nx, ny, nz, next_lvl) {
+                        sky_queue.push_back((nx, ny, nz, next_lvl));
+                    }
                 }
             }
         }
 
-        // 3. Block point-light BFS (Torches, Glowstone, Furnaces)
         while let Some((x, y, z, level)) = blk_queue.pop_front() {
             if level <= 1 {
                 continue;
@@ -201,13 +313,12 @@ impl LightMap {
                 if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
                     continue;
                 }
-                let props = registry.get(world.get_block(nx, ny, nz));
-                if props.opaque {
+                let atten = Self::bfs_attenuation(registry.get(world.get_block(nx, ny, nz)));
+                if atten >= 15 {
                     continue;
                 }
-                let next_lvl = level - 1;
-                if next_lvl > self.get(nx, ny, nz).1 {
-                    self.set_block(nx, ny, nz, next_lvl);
+                let next_lvl = level.saturating_sub(atten);
+                if next_lvl > self.get(nx, ny, nz).1 && self.set_block(nx, ny, nz, next_lvl) {
                     blk_queue.push_back((nx, ny, nz, next_lvl));
                 }
             }
@@ -216,11 +327,24 @@ impl LightMap {
 
     /// Fast local 16-level light update restricted to the 3x3 chunk column neighborhood
     /// around `(wx, wy, wz)`. Ideal for interactive block breaking/placing & live multiplayer.
-    pub fn update_around(&mut self, world: &World, registry: &BlockRegistry, wx: i32, _wy: i32, wz: i32) {
-        if !self.computed {
-            self.recompute(world, registry);
+    pub fn update_around(&mut self, world: &World, registry: &BlockRegistry, wx: i32, wy: i32, wz: i32) {
+        self.update_around_with_sky(world, registry, [wx, wy, wz], true);
+    }
+
+    /// Dimension-aware local 16-level light update with 1-block outer boundary shell re-seeding
+    /// so neighboring chunks do not suffer dark seams.
+    pub fn update_around_with_sky(
+        &mut self,
+        world: &World,
+        registry: &BlockRegistry,
+        center: [i32; 3],
+        has_sky_light: bool,
+    ) {
+        if !self.computed || self.has_sky_light != has_sky_light {
+            self.recompute_with_sky(world, registry, has_sky_light);
             return;
         }
+        let [wx, _wy, wz] = center;
         let cx0 = wx.div_euclid(16) - 1;
         let cx1 = wx.div_euclid(16) + 1;
         let cz0 = wz.div_euclid(16) - 1;
@@ -253,7 +377,7 @@ impl LightMap {
 
         for z in min_z..=max_z {
             for x in min_x..=max_x {
-                let mut sky: u8 = 15;
+                let mut sky: u8 = if has_sky_light { 15 } else { 0 };
                 for y in (min_y..=max_y).rev() {
                     let state = world.get_block(x, y, z);
                     let props = registry.get(state);
@@ -261,15 +385,103 @@ impl LightMap {
                         self.set_block(x, y, z, props.light_emission);
                         blk_queue.push_back((x, y, z, props.light_emission));
                     }
-                    if props.opaque {
-                        sky = 0;
-                    } else if props.is_water {
-                        sky = sky.saturating_sub(2);
+                    if has_sky_light {
+                        let atten = Self::column_sky_attenuation(props);
+                        if atten >= 15 {
+                            sky = 0;
+                        } else if atten > 0 {
+                            sky = sky.saturating_sub(atten);
+                        }
+                        if sky > 0 {
+                            self.set_sky(x, y, z, sky);
+                            if sky < 15
+                                || y == min_y
+                                || Self::column_sky_attenuation(
+                                    registry.get(world.get_block(x, y - 1, z)),
+                                ) > 0
+                            {
+                                sky_queue.push_back((x, y, z, sky));
+                            }
+                        }
                     }
-                    if sky > 0 {
-                        self.set_sky(x, y, z, sky);
-                        if sky < 15 || y == min_y || registry.is_opaque(world.get_block(x, y - 1, z)) {
-                            sky_queue.push_back((x, y, z, sky));
+                }
+            }
+        }
+
+        // Seed sky light laterally from open-sky cells adjacent to shaded overhangs/caves inside local_secs
+        if has_sky_light {
+            for &pos in &local_secs {
+                let bx0 = pos.x * 16;
+                let by0 = pos.y * 16;
+                let bz0 = pos.z * 16;
+                for ly in 0..SECTION_SIZE {
+                    for lz in 0..SECTION_SIZE {
+                        for lx in 0..SECTION_SIZE {
+                            let wx = bx0 + lx as i32;
+                            let wy = by0 + ly as i32;
+                            let wz = bz0 + lz as i32;
+                            if self.get(wx, wy, wz).0 == 15 {
+                                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                    let nx = wx + dx;
+                                    let nz = wz + dz;
+                                    if nx >= min_x
+                                        && nx <= max_x
+                                        && nz >= min_z
+                                        && nz <= max_z
+                                        && Self::bfs_attenuation(registry.get(world.get_block(nx, wy, nz))) < 15
+                                        && self.get(nx, wy, nz).0 < 14
+                                    {
+                                        sky_queue.push_back((wx, wy, wz, 15));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-seed from the 1-block outer boundary shell immediately outside [min_x..=max_x] x [min_z..=max_z]
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                for &(ox, ix) in &[(min_x - 1, min_x), (max_x + 1, max_x)] {
+                    if let Some((os, ob)) = self.get_loaded(ox, y, z) {
+                        let atten = Self::bfs_attenuation(registry.get(world.get_block(ix, y, z)));
+                        if atten < 15 {
+                            if has_sky_light && os > atten {
+                                let ns = os - atten;
+                                if ns > self.get(ix, y, z).0 && self.set_sky(ix, y, z, ns) {
+                                    sky_queue.push_back((ix, y, z, ns));
+                                }
+                            }
+                            if ob > atten {
+                                let nb = ob - atten;
+                                if nb > self.get(ix, y, z).1 && self.set_block(ix, y, z, nb) {
+                                    blk_queue.push_back((ix, y, z, nb));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for x in min_x..=max_x {
+                for &(oz, iz) in &[(min_z - 1, min_z), (max_z + 1, max_z)] {
+                    if let Some((os, ob)) = self.get_loaded(x, y, oz) {
+                        let atten = Self::bfs_attenuation(registry.get(world.get_block(x, y, iz)));
+                        if atten < 15 {
+                            if has_sky_light && os > atten {
+                                let ns = os - atten;
+                                if ns > self.get(x, y, iz).0 && self.set_sky(x, y, iz, ns) {
+                                    sky_queue.push_back((x, y, iz, ns));
+                                }
+                            }
+                            if ob > atten {
+                                let nb = ob - atten;
+                                if nb > self.get(x, y, iz).1 && self.set_block(x, y, iz, nb) {
+                                    blk_queue.push_back((x, y, iz, nb));
+                                }
+                            }
                         }
                     }
                 }
@@ -280,20 +492,20 @@ impl LightMap {
             (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
         ];
 
-        while let Some((x, y, z, level)) = sky_queue.pop_front() {
-            if level <= 1 { continue; }
-            for (dx, dy, dz) in DIRS {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
-                    continue;
-                }
-                let props = registry.get(world.get_block(nx, ny, nz));
-                if props.opaque { continue; }
-                let atten = if props.is_water { 2 } else { 1 };
-                let next_lvl = level.saturating_sub(atten);
-                if next_lvl > self.get(nx, ny, nz).0 {
-                    self.set_sky(nx, ny, nz, next_lvl);
-                    sky_queue.push_back((nx, ny, nz, next_lvl));
+        if has_sky_light {
+            while let Some((x, y, z, level)) = sky_queue.pop_front() {
+                if level <= 1 { continue; }
+                for (dx, dy, dz) in DIRS {
+                    let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                    if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                        continue;
+                    }
+                    let atten = Self::bfs_attenuation(registry.get(world.get_block(nx, ny, nz)));
+                    if atten >= 15 { continue; }
+                    let next_lvl = level.saturating_sub(atten);
+                    if next_lvl > self.get(nx, ny, nz).0 && self.set_sky(nx, ny, nz, next_lvl) {
+                        sky_queue.push_back((nx, ny, nz, next_lvl));
+                    }
                 }
             }
         }
@@ -305,13 +517,32 @@ impl LightMap {
                 if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
                     continue;
                 }
-                if registry.is_opaque(world.get_block(nx, ny, nz)) { continue; }
-                let next_lvl = level - 1;
-                if next_lvl > self.get(nx, ny, nz).1 {
-                    self.set_block(nx, ny, nz, next_lvl);
+                let atten = Self::bfs_attenuation(registry.get(world.get_block(nx, ny, nz)));
+                if atten >= 15 { continue; }
+                let next_lvl = level.saturating_sub(atten);
+                if next_lvl > self.get(nx, ny, nz).1 && self.set_block(nx, ny, nz, next_lvl) {
                     blk_queue.push_back((nx, ny, nz, next_lvl));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v71_light_tests {
+    use crate::{BlockRegistry, BlockStateId, World};
+
+    #[test]
+    fn nether_has_zero_skylight() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let mut w = World::new();
+        w.set_block(0, 10, 0, BlockStateId(1)); // Stone
+        w.recompute_light_with_sky(&reg, false);
+        assert_eq!(w.get_light(0, 12, 0).0, 0);
+        // Unloaded section also returns 0 sky light when has_sky_light == false
+        assert_eq!(w.get_light(500, 12, 500).0, 0);
+        // Overworld has 15 sky light above open stone
+        w.recompute_light_with_sky(&reg, true);
+        assert_eq!(w.get_light(0, 12, 0).0, 15);
     }
 }

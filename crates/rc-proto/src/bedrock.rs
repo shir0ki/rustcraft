@@ -493,6 +493,9 @@ impl BedrockClientConn {
 
         // Reliability = 3 (ReliableOrdered) << 5 = 0x60
         frame.push(0x60);
+        if payload.len() > 8191 {
+            return Err(ProtoError::Io(format!("RakNet payload too large without fragmentation: {}", payload.len())));
+        }
         let bit_len = (payload.len() * 8) as u16;
         frame.extend_from_slice(&bit_len.to_be_bytes());
         write_u24_le(&mut frame, self.reliable_idx);
@@ -540,7 +543,8 @@ impl BedrockClientConn {
         let mut c = 1;
         let seq = read_u24_le(&buf[..n], &mut c)?;
         if let Some(prev) = self.last_rx_seq {
-            if seq > prev + 1 && seq - prev <= 64 {
+            let diff = seq.wrapping_sub(prev) & 0x00FF_FFFF;
+                if diff > 1 && diff <= 64 {
                 let _ = self.send_nack(prev + 1, seq - 1).await;
             }
         }
@@ -645,9 +649,10 @@ impl BedrockClientConn {
                 let algo = p[1];
                 let data = &p[2..];
                 if algo == 0x00 {
-                    let mut dec = DeflateDecoder::new(data);
+                    const MAX_DECOMPRESSED_LEN: usize = 16 * 1024 * 1024;
+                    let mut dec = DeflateDecoder::new(data).take((MAX_DECOMPRESSED_LEN + 1) as u64);
                     let mut decompressed = Vec::new();
-                    if dec.read_to_end(&mut decompressed).is_err() {
+                    if dec.read_to_end(&mut decompressed).is_err() || decompressed.len() > MAX_DECOMPRESSED_LEN {
                         continue;
                     }
                     decompressed
@@ -687,7 +692,7 @@ impl BedrockClientConn {
                 let mut resp = Vec::with_capacity(6);
                 write_uvarint(&mut resp, 0x08);
                 resp.push(3);
-                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_le_bytes());
                 self.send_game_packet(&resp).await?;
                 Ok(true)
             }
@@ -696,7 +701,7 @@ impl BedrockClientConn {
                 let mut resp = Vec::with_capacity(6);
                 write_uvarint(&mut resp, 0x08);
                 resp.push(4);
-                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_le_bytes());
                 self.send_game_packet(&resp).await?;
                 Ok(true)
             }
@@ -757,7 +762,7 @@ impl BedrockClientConn {
             }
             0x0B => {
                 // StartGame: unique_id (ZigZag64), runtime_id (UVarLong), gamemode, pos (3x f32)
-                let _uid = read_uvarlong(body, &mut c)?;
+                let _uid = read_zigzag64(body, &mut c)?;
                 let rid = read_uvarlong(body, &mut c)?;
                 self.runtime_entity_id = rid;
                 let _gm = read_zigzag32(body, &mut c)?;

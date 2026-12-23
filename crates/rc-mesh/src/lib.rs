@@ -122,13 +122,46 @@ impl PackedVertex {
             | ((half_y as u32) << 22)
             | ((half_x as u32) << 23)
             | ((half_z as u32) << 24)
-            | ((sub_mode & 0x03) << 25);
+            | ((sub_mode & 0x0F) << 25);
         let word1 = (texture_id as u32)
             | ((direct_atlas as u32) << 16)
             | (((tint as u32) & 0x03) << 17)
             | (((block_light as u32) & 0x0F) << 19)
             | (((sky_light as u32) & 0x0F) << 23);
         Self { word0, word1 }
+    }
+
+    /// Stamp block-ID-agnostic material flags from `BlockProps` into `word1` bits 27..=30:
+    /// - bit 27: `is_emissive` (`props.light_emission > 0`)
+    /// - bit 28: `is_cross_plant` (`props.shape == BlockShape::CrossPlant`)
+    /// - bit 29: `is_portal` (`props.is_portal`)
+    /// - bit 30: `is_cutout` (`!props.opaque && !props.is_water`)
+    #[inline]
+    pub fn with_props_flags(mut self, props: &rc_world::BlockProps) -> Self {
+        let mut flags = 0u32;
+        if props.light_emission > 0 {
+            flags |= 1 << 27;
+        }
+        if props.shape == BlockShape::CrossPlant {
+            flags |= 1 << 28;
+        }
+        if props.is_portal {
+            flags |= 1 << 29;
+        }
+        if !props.opaque && !props.is_translucent {
+            flags |= 1 << 30;
+        }
+        self.word1 |= flags;
+        self
+    }
+
+    #[inline]
+    pub fn with_raw_mat_flags(mut self, emissive: bool, cross_plant: bool, portal: bool, cutout: bool) -> Self {
+        if emissive { self.word1 |= 1 << 27; }
+        if cross_plant { self.word1 |= 1 << 28; }
+        if portal { self.word1 |= 1 << 29; }
+        if cutout { self.word1 |= 1 << 30; }
+        self
     }
 
     #[inline]
@@ -193,6 +226,14 @@ impl SectionMesh {
             + (self.indices.len() + self.water_indices.len()) * std::mem::size_of::<u32>()
     }
 
+    /// Release excess `Vec` doubling slack once a section mesh is finalized for caching.
+    pub fn shrink_to_fit(&mut self) {
+        self.vertices.shrink_to_fit();
+        self.indices.shrink_to_fit();
+        self.water_vertices.shrink_to_fit();
+        self.water_indices.shrink_to_fit();
+    }
+
     /// Sort translucent water quads back-to-front relative to section-local camera coordinates.
     pub fn sort_water_quads_back_to_front(&mut self, cam_local: [f32; 3]) {
         let quad_count = self.water_indices.len() / 6;
@@ -210,6 +251,9 @@ impl SectionMesh {
                 self.water_indices[base + 4],
                 self.water_indices[base + 5],
             ];
+            if (idx[0] as usize) >= self.water_vertices.len() || (idx[2] as usize) >= self.water_vertices.len() {
+                continue;
+            }
             let v0 = self.water_vertices[idx[0] as usize].position();
             let v2 = self.water_vertices[idx[2] as usize].position();
             let cx = (v0.0 + v2.0) as f32 * 0.5 - cam_local[0];
@@ -314,8 +358,57 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                 let wy = base_y + y as i32;
                 let wz = base_z + z as i32;
 
+                let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
+                if matches!(
+                    short,
+                    "enchanting_table"
+                        | "anvil"
+                        | "chipped_anvil"
+                        | "damaged_anvil"
+                        | "cauldron"
+                        | "water_cauldron"
+                        | "lava_cauldron"
+                        | "powder_snow_cauldron"
+                        | "campfire"
+                        | "soul_campfire"
+                ) || short.ends_with("_trapdoor")
+                {
+                    let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                    let blk_l = blk_l.max(props.light_emission);
+                    emit_utility_block(
+                        &mut mesh.vertices,
+                        &mut mesh.indices,
+                        x as u32,
+                        y as u32,
+                        z as u32,
+                        props,
+                        short,
+                        sky_l,
+                        blk_l,
+                    );
+                    continue;
+                }
+
                 match props.shape {
-                    BlockShape::CrossPlant | BlockShape::Torch => {
+                    BlockShape::Empty => {
+                        continue;
+                    }
+                    BlockShape::WallShelf => {
+                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let blk_l = blk_l.max(props.light_emission);
+                        emit_wall_shelf(
+                            &mut mesh.vertices,
+                            &mut mesh.indices,
+                            x as u32,
+                            y as u32,
+                            z as u32,
+                            props,
+                            sky_l,
+                            blk_l,
+                        );
+                        continue;
+                    }
+                    BlockShape::CrossPlant => {
                         let (tex_id, direct) = props.tile_for_face(0);
                         let (sky_l, blk_l) = world.get_light(wx, wy, wz);
                         let blk_l = blk_l.max(props.light_emission);
@@ -328,6 +421,21 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                             tex_id,
                             direct,
                             props.tint,
+                            sky_l,
+                            blk_l,
+                        );
+                        continue;
+                    }
+                    BlockShape::Torch => {
+                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let blk_l = blk_l.max(props.light_emission);
+                        emit_torch_column(
+                            &mut mesh.vertices,
+                            &mut mesh.indices,
+                            x as u32,
+                            y as u32,
+                            z as u32,
+                            props,
                             sky_l,
                             blk_l,
                         );
@@ -371,7 +479,75 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                     BlockShape::Fence => {
                         let (sky_l, blk_l) = world.get_light(wx, wy, wz);
                         let blk_l = blk_l.max(props.light_emission);
-                        emit_fence(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
+                        emit_fence_connected(
+                            world,
+                            registry,
+                            wx,
+                            wy,
+                            wz,
+                            &mut mesh.vertices,
+                            &mut mesh.indices,
+                            x as u32,
+                            y as u32,
+                            z as u32,
+                            props,
+                            sky_l,
+                            blk_l,
+                        );
+                        continue;
+                    }
+                    BlockShape::Portal => {
+                        let (tex_id, direct) = props.tile_for_face(0);
+                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let blk_l = blk_l.max(props.light_emission);
+                        // Orient thin centered plane along X if adjacent X neighbors are portal/solid, else along Z.
+                        let nx_l = world.get_block(wx - 1, wy, wz);
+                        let nx_r = world.get_block(wx + 1, wy, wz);
+                        let along_x = nx_l == state || nx_r == state
+                            || registry.is_opaque(nx_l) || registry.is_opaque(nx_r);
+                        emit_portal_pane(
+                            &mut mesh.water_vertices,
+                            &mut mesh.water_indices,
+                            x as u32,
+                            y as u32,
+                            z as u32,
+                            tex_id,
+                            direct,
+                            along_x,
+                            sky_l,
+                            blk_l,
+                        );
+                        continue;
+                    }
+                    BlockShape::Lantern => {
+                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let blk_l = blk_l.max(props.light_emission);
+                        emit_lantern(&mut mesh.vertices, &mut mesh.indices, x as u32, y as u32, z as u32, props, sky_l, blk_l);
+                        continue;
+                    }
+                    BlockShape::Pane => {
+                        let (sky_l, blk_l) = world.get_light(wx, wy, wz);
+                        let blk_l = blk_l.max(props.light_emission);
+                        let (target_verts, target_indices) = if props.is_translucent {
+                            (&mut mesh.water_vertices, &mut mesh.water_indices)
+                        } else {
+                            (&mut mesh.vertices, &mut mesh.indices)
+                        };
+                        emit_pane_connected(
+                            world,
+                            registry,
+                            wx,
+                            wy,
+                            wz,
+                            target_verts,
+                            target_indices,
+                            x as u32,
+                            y as u32,
+                            z as u32,
+                            props,
+                            sky_l,
+                            blk_l,
+                        );
                         continue;
                     }
                     BlockShape::FullCube => {}
@@ -389,7 +565,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                     }
 
                     let (tex_id, direct) = props.tile_for_face(face_idx);
-                    let (target_verts, target_indices) = if props.is_water {
+                    let (target_verts, target_indices) = if props.is_translucent {
                         (&mut mesh.water_vertices, &mut mesh.water_indices)
                     } else {
                         (&mut mesh.vertices, &mut mesh.indices)
@@ -465,7 +641,7 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
                             false,
                             v_sky,
                             v_blk,
-                        ));
+                        ).with_props_flags(props));
                     }
 
                     // Flip quad diagonal when AO or smooth-light interpolation is anisotropic.
@@ -495,10 +671,67 @@ pub fn mesh_section(world: &World, registry: &BlockRegistry, section_pos: Sectio
         }
     }
 
+    mesh.shrink_to_fit();
     mesh
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_portal_pane(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    tex_id: u16,
+    direct: bool,
+    along_x: bool,
+    sky_light: u8,
+    block_light: u8,
+) {
+    // Thin centered vertical portal sheet (half_z=1 when along X, half_x=1 when along Z), double-sided.
+    let (planes, normals, half_bit): ([[[u32; 3]; 4]; 2], [u32; 2], u32) = if along_x {
+        (
+            [
+                [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+                [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
+            ],
+            [4, 5],
+            1u32 << 24, // half_z = +0.5
+        )
+    } else {
+        (
+            [
+                [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+                [[0, 0, 1], [0, 0, 0], [0, 1, 0], [0, 1, 1]],
+            ],
+            [0, 1],
+            1u32 << 23, // half_x = +0.5
+        )
+    };
+    for (p_idx, corners) in planes.iter().enumerate() {
+        let base = verts.len() as u32;
+        for (c_idx, c) in corners.iter().enumerate() {
+            let mut v = PackedVertex::pack_lit(
+                x + c[0],
+                y + c[1],
+                z + c[2],
+                normals[p_idx],
+                3,
+                c_idx as u32,
+                tex_id,
+                direct,
+                BlockTint::None,
+                false,
+                sky_light,
+                block_light,
+            ).with_raw_mat_flags(true, false, true, true);
+            v.word0 |= half_bit;
+            verts.push(v);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
 fn emit_cross_quads(
     verts: &mut Vec<PackedVertex>,
     indices: &mut Vec<u32>,
@@ -534,7 +767,7 @@ fn emit_cross_quads(
                 false,
                 sky_light,
                 block_light,
-            ));
+            ).with_raw_mat_flags(false, true, false, true));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -577,7 +810,7 @@ fn emit_slab(
                 half_y,
                 sky_light,
                 block_light,
-            ));
+            ).with_props_flags(props));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -601,34 +834,63 @@ fn emit_stair(
     sky_light: u8,
     block_light: u8,
 ) {
-    // 1. Lower full slab (y: 0..0.5)
-    emit_slab(verts, indices, x, y, z, props, false, sky_light, block_light);
-    // 2. Upper back step (y: 0.5..1.0, z: 0.5..1.0)
+    let dir = props.facing & 0x03; // 0=N(-Z), 1=S(+Z), 2=E(+X), 3=W(-X)
+    let upside_down = (props.facing & 0x04) != 0;
+    // 1. Base full slab (bottom for normal stairs, top for upside-down stairs)
+    emit_slab(verts, indices, x, y, z, props, upside_down, sky_light, block_light);
+    // 2. Step half-block oriented by `facing` & `half`
+    let skip_face = if upside_down { 2 } else { 3 };
     for (face_idx, face) in FACES.iter().enumerate() {
-        // Skip internal -Y face at y = 0.5 where the upper step meets the lower slab.
-        if face_idx == 3 {
+        if face_idx == skip_face {
             continue;
         }
         let (tex_id, direct) = props.tile_for_face(face_idx);
         let base = verts.len() as u32;
         for (c_idx, corner) in face.corners.iter().enumerate() {
-            let (vy, hy) = if corner[1] == 0 { (y, true) } else { (y + 1, false) };
-            let (vz, hz) = if corner[2] == 0 { (z, true) } else { (z + 1, false) };
+            let (vy, hy) = if upside_down {
+                if corner[1] == 0 { (y, false) } else { (y, true) }
+            } else if corner[1] == 0 {
+                (y, true)
+            } else {
+                (y + 1, false)
+            };
+            let (vx, hx, vz, hz) = match dir {
+                0 => {
+                    // North (-Z): step occupies z in [0.0, 0.5]
+                    let (vz, hz) = if corner[2] == 0 { (z, false) } else { (z, true) };
+                    (x + corner[0], false, vz, hz)
+                }
+                2 => {
+                    // East (+X): step occupies x in [0.5, 1.0]
+                    let (vx, hx) = if corner[0] == 0 { (x, true) } else { (x + 1, false) };
+                    (vx, hx, z + corner[2], false)
+                }
+                3 => {
+                    // West (-X): step occupies x in [0.0, 0.5]
+                    let (vx, hx) = if corner[0] == 0 { (x, false) } else { (x, true) };
+                    (vx, hx, z + corner[2], false)
+                }
+                _ => {
+                    // South (+Z): step occupies z in [0.5, 1.0]
+                    let (vz, hz) = if corner[2] == 0 { (z, true) } else { (z + 1, false) };
+                    (x + corner[0], false, vz, hz)
+                }
+            };
             verts.push(PackedVertex::pack_sub(
-                x + corner[0], vy, vz,
+                vx, vy, vz,
                 face_idx as u32, 3, c_idx as u32,
                 tex_id, direct, props.tint,
-                false, hy, hz, 0,
+                hx, hy, hz, 0,
                 sky_light, block_light,
-            ));
+            ).with_props_flags(props));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
-/// Emit a thin 3/16 Vanilla Door leaf aligned along the block edge.
+/// Emit a compact centered 6/16 x 9/16 x 6/16 3D prism (`sub_mode = 6`: Lantern, Flower Pot, Candle, Skull, Heavy Core).
 #[allow(clippy::too_many_arguments)]
-fn emit_door(
+fn emit_lantern(
     verts: &mut Vec<PackedVertex>,
     indices: &mut Vec<u32>,
     x: u32,
@@ -642,15 +904,316 @@ fn emit_door(
         let (tex_id, direct) = props.tile_for_face(face_idx);
         let base = verts.len() as u32;
         for (c_idx, corner) in face.corners.iter().enumerate() {
-            let sub = if corner[2] == 1 { 2u32 } else { 0u32 };
-            let vz = z; // z=0 -> 0.0, z=1 -> +0.1875 (3/16 door thickness)
+            verts.push(
+                PackedVertex::pack_sub(
+                    x,
+                    y,
+                    z,
+                    face_idx as u32,
+                    3,
+                    c_idx as u32,
+                    tex_id,
+                    direct,
+                    props.tint,
+                    corner[0] == 1,
+                    corner[1] == 1,
+                    corner[2] == 1,
+                    6,
+                    sky_light,
+                    block_light,
+                )
+                .with_props_flags(props),
+            );
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+#[inline]
+fn connects_to_pane(world: &World, registry: &BlockRegistry, wx: i32, wy: i32, wz: i32) -> bool {
+    let p = registry.get(world.get_block(wx, wy, wz));
+    p.opaque || p.shape == BlockShape::Pane
+}
+
+/// Emit a 2/16 center post (`sub_mode = 9`) plus 2/16 connecting pane arms (`sub_mode = 7/8`)
+/// toward each opaque or `BlockShape::Pane` horizontal neighbor `(x±1, y, z)` / `(x, y, z±1)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_pane_connected(
+    world: &World,
+    registry: &BlockRegistry,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    sky_light: u8,
+    block_light: u8,
+) {
+    let conn_e = connects_to_pane(world, registry, wx + 1, wy, wz);
+    let conn_w = connects_to_pane(world, registry, wx - 1, wy, wz);
+    let conn_s = connects_to_pane(world, registry, wx, wy, wz + 1);
+    let conn_n = connects_to_pane(world, registry, wx, wy, wz - 1);
+    let full_y = [(0, false), (1, false)];
+
+    // Full-height 2/16 x 2/16 center post (`sub_mode = 9`)
+    emit_sub_box(
+        verts,
+        indices,
+        x,
+        y,
+        z,
+        props,
+        [(0, false), (0, true)],
+        full_y,
+        [(0, false), (0, true)],
+        9,
+        sky_light,
+        block_light,
+    );
+    if conn_e {
+        // East arm (+X): x in [0.5, 1.0], z in [0.4375, 0.5625] (`sub_mode = 7`)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, true), (1, false)],
+            full_y,
+            [(0, false), (0, true)],
+            7,
+            sky_light,
+            block_light,
+        );
+    }
+    if conn_w {
+        // West arm (-X): x in [0.0, 0.5], z in [0.4375, 0.5625] (`sub_mode = 7`)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, false), (0, true)],
+            full_y,
+            [(0, false), (0, true)],
+            7,
+            sky_light,
+            block_light,
+        );
+    }
+    if conn_s {
+        // South arm (+Z): z in [0.5, 1.0], x in [0.4375, 0.5625] (`sub_mode = 8`)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, false), (0, true)],
+            full_y,
+            [(0, true), (1, false)],
+            8,
+            sky_light,
+            block_light,
+        );
+    }
+    if conn_n {
+        // North arm (-Z): z in [0.0, 0.5], x in [0.4375, 0.5625] (`sub_mode = 8`)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, false), (0, true)],
+            full_y,
+            [(0, false), (0, true)],
+            8,
+            sky_light,
+            block_light,
+        );
+    }
+}
+
+/// Emit an authentic 3D 2/16 x 10/16 x 2/16 centered Vanilla Torch column (`sub_mode = 4`).
+#[allow(clippy::too_many_arguments)]
+fn emit_torch_column(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    sky_light: u8,
+    block_light: u8,
+) {
+    let (tex_id, direct) = props.tile_for_face(0);
+    for (face_idx, face) in FACES.iter().enumerate() {
+        let base = verts.len() as u32;
+        for (c_idx, corner) in face.corners.iter().enumerate() {
             verts.push(PackedVertex::pack_sub(
-                x + corner[0], y + corner[1], vz,
-                face_idx as u32, 3, c_idx as u32,
-                tex_id, direct, props.tint,
-                false, false, false, sub,
-                sky_light, block_light,
-            ));
+                x,
+                y,
+                z,
+                face_idx as u32,
+                3,
+                c_idx as u32,
+                tex_id,
+                direct,
+                props.tint,
+                corner[0] == 1,
+                corner[1] == 1,
+                corner[2] == 1,
+                4,
+                sky_light,
+                block_light,
+            ).with_props_flags(props));
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Emit a thin 3/16 Vanilla Door leaf flush against the facing edge.
+/// Repo facing convention: 0=North(-Z), 1=South(+Z), 2=East(+X), 3=West(-X).
+#[allow(clippy::too_many_arguments)]
+fn emit_door(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    sky_light: u8,
+    block_light: u8,
+) {
+    let dir = props.facing & 0x03;
+    for (face_idx, face) in FACES.iter().enumerate() {
+        let (tex_id, direct) = props.tile_for_face(face_idx);
+        let base = verts.len() as u32;
+        for (c_idx, corner) in face.corners.iter().enumerate() {
+            let (vx, hx, vz, hz, sub) = match dir {
+                0 => {
+                    // North (-Z): z in [0.0, 0.1875]
+                    let sub = if corner[2] == 1 { 2u32 } else { 0u32 };
+                    (x + corner[0], false, z, false, sub)
+                }
+                1 => {
+                    // South (+Z): z in [0.6875, 1.0] (flush against +Z edge)
+                    if corner[2] == 0 {
+                        (x + corner[0], false, z, true, 2u32)
+                    } else {
+                        (x + corner[0], false, z + 1, false, 0u32)
+                    }
+                }
+                2 => {
+                    // East (+X): x in [0.6875, 1.0] (flush against +X edge via sub_mode = 10)
+                    if corner[0] == 0 {
+                        (x, true, z + corner[2], false, 10u32)
+                    } else {
+                        (x + 1, false, z + corner[2], false, 0u32)
+                    }
+                }
+                _ => {
+                    // West (-X): x in [0.0, 0.1875] (via sub_mode = 10)
+                    let sub = if corner[0] == 1 { 10u32 } else { 0u32 };
+                    (x, false, z + corner[2], false, sub)
+                }
+            };
+            verts.push(
+                PackedVertex::pack_sub(
+                    vx,
+                    y + corner[1],
+                    vz,
+                    face_idx as u32,
+                    3,
+                    c_idx as u32,
+                    tex_id,
+                    direct,
+                    props.tint,
+                    hx,
+                    false,
+                    hz,
+                    sub,
+                    sky_light,
+                    block_light,
+                )
+                .with_props_flags(props),
+            );
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Emit a wall-attached horizontal shelf bracket (e.g. 26.4.1 `shelf_mushroom` on tree trunks).
+/// Occupies y in [0.50, 0.6875] (`sub_mode = 5` adds +0.1875 Y) and half-depth attached to the trunk wall.
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_shelf(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    sky_light: u8,
+    block_light: u8,
+) {
+    let dir = props.facing & 0x03; // 0=N(-Z), 1=S(+Z), 2=E(+X), 3=W(-X)
+    for (face_idx, face) in FACES.iter().enumerate() {
+        let (tex_id, direct) = props.tile_for_face(face_idx);
+        let base = verts.len() as u32;
+        for (c_idx, corner) in face.corners.iter().enumerate() {
+            let sub = if corner[1] == 1 { 5u32 } else { 0u32 };
+            let (vx, hx, vz, hz) = match dir {
+                0 => {
+                    // Facing North (-Z): attached to South (+Z) wall -> z in [0.5, 1.0]
+                    let (vz, hz) = if corner[2] == 0 { (z, true) } else { (z + 1, false) };
+                    (x + corner[0], false, vz, hz)
+                }
+                1 => {
+                    // Facing South (+Z): attached to North (-Z) wall -> z in [0.0, 0.5]
+                    let (vz, hz) = if corner[2] == 0 { (z, false) } else { (z, true) };
+                    (x + corner[0], false, vz, hz)
+                }
+                2 => {
+                    // Facing East (+X): attached to West (-X) wall -> x in [0.0, 0.5]
+                    let (vx, hx) = if corner[0] == 0 { (x, false) } else { (x, true) };
+                    (vx, hx, z + corner[2], false)
+                }
+                _ => {
+                    // Facing West (-X): attached to East (+X) wall -> x in [0.5, 1.0]
+                    let (vx, hx) = if corner[0] == 0 { (x, true) } else { (x + 1, false) };
+                    (vx, hx, z + corner[2], false)
+                }
+            };
+            verts.push(
+                PackedVertex::pack_sub(
+                    vx,
+                    y,
+                    vz,
+                    face_idx as u32,
+                    3,
+                    c_idx as u32,
+                    tex_id,
+                    direct,
+                    props.tint,
+                    hx,
+                    true,
+                    hz,
+                    sub,
+                    sky_light,
+                    block_light,
+                )
+                .with_props_flags(props),
+            );
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -677,12 +1240,12 @@ fn emit_flat_layer(
             tex_id, direct, props.tint,
             false, false, false, 1, // +0.0625 Y
             sky_light, block_light,
-        ));
+        ).with_props_flags(props));
     }
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// Emit a centered 4/16 Vanilla Fence post.
+/// Emit a centered 4/16 Vanilla Fence post (`sub_mode = 3`).
 #[allow(clippy::too_many_arguments)]
 fn emit_fence(
     verts: &mut Vec<PackedVertex>,
@@ -704,15 +1267,490 @@ fn emit_fence(
                 tex_id, direct, props.tint,
                 corner[0] == 1, false, corner[2] == 1, 3, // centered 0.375..0.625 post inset in shader
                 sky_light, block_light,
-            ));
+            ).with_props_flags(props));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+#[inline]
+fn connects_to_fence(world: &World, registry: &BlockRegistry, wx: i32, wy: i32, wz: i32) -> bool {
+    let p = registry.get(world.get_block(wx, wy, wz));
+    p.opaque || p.shape == BlockShape::Fence
+}
+
+/// Emit a centered 4/16 fence post plus exact Vanilla lower (0.25..0.4375) and upper (0.75..0.9375)
+/// horizontal rails (`sub_mode = 12..=15`) connecting to opaque or `BlockShape::Fence` neighbors.
+#[allow(clippy::too_many_arguments)]
+fn emit_fence_connected(
+    world: &World,
+    registry: &BlockRegistry,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    sky_light: u8,
+    block_light: u8,
+) {
+    emit_fence(verts, indices, x, y, z, props, sky_light, block_light);
+
+    let dirs = [
+        (1i32, 0i32, connects_to_fence(world, registry, wx + 1, wy, wz)),
+        (-1, 0, connects_to_fence(world, registry, wx - 1, wy, wz)),
+        (0, 1, connects_to_fence(world, registry, wx, wy, wz + 1)),
+        (0, -1, connects_to_fence(world, registry, wx, wy, wz - 1)),
+    ];
+
+    for (dx, dz, connected) in dirs {
+        if !connected {
+            continue;
+        }
+        let along_x = dx != 0;
+        let (bot_sub, top_sub) = if along_x { (15u32, 13u32) } else { (14u32, 12u32) };
+        for rail_upper in [false, true] {
+            for (face_idx, face) in FACES.iter().enumerate() {
+                let (tex_id, direct) = props.tile_for_face(face_idx);
+                let base = verts.len() as u32;
+                for (c_idx, corner) in face.corners.iter().enumerate() {
+                    let sub = if corner[1] == 0 { bot_sub } else { top_sub };
+                    let (vx, hx, vz, hz) = if dx > 0 {
+                        let (vx, hx) = if corner[0] == 0 { (x, true) } else { (x + 1, false) };
+                        (vx, hx, z, corner[2] == 1)
+                    } else if dx < 0 {
+                        let (vx, hx) = if corner[0] == 0 { (x, false) } else { (x, true) };
+                        (vx, hx, z, corner[2] == 1)
+                    } else if dz > 0 {
+                        let (vz, hz) = if corner[2] == 0 { (z, true) } else { (z + 1, false) };
+                        (x, corner[0] == 1, vz, hz)
+                    } else {
+                        let (vz, hz) = if corner[2] == 0 { (z, false) } else { (z, true) };
+                        (x, corner[0] == 1, vz, hz)
+                    };
+                    verts.push(
+                        PackedVertex::pack_sub(
+                            vx,
+                            y,
+                            vz,
+                            face_idx as u32,
+                            3,
+                            c_idx as u32,
+                            tex_id,
+                            direct,
+                            props.tint,
+                            hx,
+                            rail_upper,
+                            hz,
+                            sub,
+                            sky_light,
+                            block_light,
+                        )
+                        .with_props_flags(props),
+                    );
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+    }
+}
+
+/// Emit a single sub-voxel box inside `[x..=x+1, y..=y+1, z..=z+1]`.
+#[allow(clippy::too_many_arguments)]
+fn emit_sub_box(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    x_bounds: [(u32, bool); 2],
+    y_bounds: [(u32, bool); 2],
+    z_bounds: [(u32, bool); 2],
+    sub_mode: u32,
+    sky_light: u8,
+    block_light: u8,
+) {
+    for (face_idx, face) in FACES.iter().enumerate() {
+        let (tex_id, direct) = props.tile_for_face(face_idx);
+        let base = verts.len() as u32;
+        for (c_idx, corner) in face.corners.iter().enumerate() {
+            let (dx, hx) = x_bounds[corner[0] as usize];
+            let (dy, hy) = y_bounds[corner[1] as usize];
+            let (dz, hz) = z_bounds[corner[2] as usize];
+            verts.push(
+                PackedVertex::pack_sub(
+                    x + dx,
+                    y + dy,
+                    z + dz,
+                    face_idx as u32,
+                    3,
+                    c_idx as u32,
+                    tex_id,
+                    direct,
+                    props.tint,
+                    hx,
+                    hy,
+                    hz,
+                    sub_mode,
+                    sky_light,
+                    block_light,
+                )
+                .with_props_flags(props),
+            );
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Emit distinct multi-box shapes for utility blocks (`enchanting_table`, `anvil`,
+/// `cauldron`, `campfire`/`soul_campfire`, and `*_trapdoor`).
+#[allow(clippy::too_many_arguments)]
+fn emit_utility_block(
+    verts: &mut Vec<PackedVertex>,
+    indices: &mut Vec<u32>,
+    x: u32,
+    y: u32,
+    z: u32,
+    props: &rc_world::BlockProps,
+    short: &str,
+    sky_light: u8,
+    block_light: u8,
+) {
+    let full = [(0, false), (1, false)];
+    if short == "enchanting_table" {
+        // Exact 3/4-height table: y in [0.0, 0.75] (bottom sub=0, top half_y=true + sub=11)
+        for (face_idx, face) in FACES.iter().enumerate() {
+            let (tex_id, direct) = props.tile_for_face(face_idx);
+            let base = verts.len() as u32;
+            for (c_idx, corner) in face.corners.iter().enumerate() {
+                let (hy, sub) = if corner[1] == 0 { (false, 0u32) } else { (true, 11u32) };
+                verts.push(
+                    PackedVertex::pack_sub(
+                        x + corner[0],
+                        y,
+                        z + corner[2],
+                        face_idx as u32,
+                        3,
+                        c_idx as u32,
+                        tex_id,
+                        direct,
+                        props.tint,
+                        false,
+                        hy,
+                        false,
+                        sub,
+                        sky_light,
+                        block_light,
+                    )
+                    .with_props_flags(props),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    } else if matches!(short, "anvil" | "chipped_anvil" | "damaged_anvil") {
+        // 3-tier anvil: lower base (0..0.25), narrow 4/16 neck (0.25..0.5), top face (0.5..1.0)
+        for (face_idx, face) in FACES.iter().enumerate() {
+            let (tex_id, direct) = props.tile_for_face(face_idx);
+            let base = verts.len() as u32;
+            for (c_idx, corner) in face.corners.iter().enumerate() {
+                let sub = if corner[1] == 0 { 0u32 } else { 11u32 };
+                verts.push(
+                    PackedVertex::pack_sub(
+                        x + corner[0],
+                        y,
+                        z + corner[2],
+                        face_idx as u32,
+                        3,
+                        c_idx as u32,
+                        tex_id,
+                        direct,
+                        props.tint,
+                        false,
+                        false,
+                        false,
+                        sub,
+                        sky_light,
+                        block_light,
+                    )
+                    .with_props_flags(props),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        // Narrow 4/16 neck (0..0.5)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, false), (0, true)],
+            [(0, false), (0, true)],
+            [(0, false), (0, true)],
+            3,
+            sky_light,
+            block_light,
+        );
+        // Heavy top anvil head (0.5..1.0)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            full,
+            [(0, true), (1, false)],
+            full,
+            0,
+            sky_light,
+            block_light,
+        );
+    } else if matches!(
+        short,
+        "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron"
+    ) {
+        // Hollow cauldron basin: bottom floor (0..0.25) + 4 thin perimeter walls
+        for (face_idx, face) in FACES.iter().enumerate() {
+            let (tex_id, direct) = props.tile_for_face(face_idx);
+            let base = verts.len() as u32;
+            for (c_idx, corner) in face.corners.iter().enumerate() {
+                let sub = if corner[1] == 0 { 0u32 } else { 11u32 };
+                verts.push(
+                    PackedVertex::pack_sub(
+                        x + corner[0],
+                        y,
+                        z + corner[2],
+                        face_idx as u32,
+                        3,
+                        c_idx as u32,
+                        tex_id,
+                        direct,
+                        props.tint,
+                        false,
+                        false,
+                        false,
+                        sub,
+                        sky_light,
+                        block_light,
+                    )
+                    .with_props_flags(props),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        // North wall (z: 0..0.1875) & South wall (z: 0.6875..1.0)
+        for wall_south in [false, true] {
+            for (face_idx, face) in FACES.iter().enumerate() {
+                let (tex_id, direct) = props.tile_for_face(face_idx);
+                let base = verts.len() as u32;
+                for (c_idx, corner) in face.corners.iter().enumerate() {
+                    let (vz, hz, sub) = if !wall_south {
+                        (z, false, if corner[2] == 1 { 2u32 } else { 0u32 })
+                    } else if corner[2] == 0 {
+                        (z, true, 2u32)
+                    } else {
+                        (z + 1, false, 0u32)
+                    };
+                    verts.push(
+                        PackedVertex::pack_sub(
+                            x + corner[0],
+                            y + corner[1],
+                            vz,
+                            face_idx as u32,
+                            3,
+                            c_idx as u32,
+                            tex_id,
+                            direct,
+                            props.tint,
+                            false,
+                            false,
+                            hz,
+                            sub,
+                            sky_light,
+                            block_light,
+                        )
+                        .with_props_flags(props),
+                    );
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        // West wall (x: 0..0.1875) & East wall (x: 0.6875..1.0)
+        for wall_east in [false, true] {
+            for (face_idx, face) in FACES.iter().enumerate() {
+                let (tex_id, direct) = props.tile_for_face(face_idx);
+                let base = verts.len() as u32;
+                for (c_idx, corner) in face.corners.iter().enumerate() {
+                    let (vx, hx, sub) = if !wall_east {
+                        (x, false, if corner[0] == 1 { 10u32 } else { 0u32 })
+                    } else if corner[0] == 0 {
+                        (x, true, 10u32)
+                    } else {
+                        (x + 1, false, 0u32)
+                    };
+                    verts.push(
+                        PackedVertex::pack_sub(
+                            vx,
+                            y + corner[1],
+                            z + corner[2],
+                            face_idx as u32,
+                            3,
+                            c_idx as u32,
+                            tex_id,
+                            direct,
+                            props.tint,
+                            hx,
+                            false,
+                            false,
+                            sub,
+                            sky_light,
+                            block_light,
+                        )
+                        .with_props_flags(props),
+                    );
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+    } else if matches!(short, "campfire" | "soul_campfire") {
+        // Crossed log bed (y: 0..0.50 via crossed 2/16 beams sub_mode = 7 & 8)
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            full,
+            [(0, false), (0, true)],
+            [(0, false), (0, true)],
+            7,
+            sky_light,
+            block_light,
+        );
+        emit_sub_box(
+            verts,
+            indices,
+            x,
+            y,
+            z,
+            props,
+            [(0, false), (0, true)],
+            [(0, false), (0, true)],
+            full,
+            8,
+            sky_light,
+            block_light,
+        );
+    } else {
+        // Trapdoor: bottom (y: 0..0.1875) or top (`SlabTop`, y: 0.75..1.0)
+        let is_top = props.shape == BlockShape::SlabTop;
+        for (face_idx, face) in FACES.iter().enumerate() {
+            let (tex_id, direct) = props.tile_for_face(face_idx);
+            let base = verts.len() as u32;
+            for (c_idx, corner) in face.corners.iter().enumerate() {
+                let (vy, hy, sub) = if is_top {
+                    if corner[1] == 0 {
+                        (y, true, 11u32) // y + 0.75
+                    } else {
+                        (y + 1, false, 0u32) // y + 1.0
+                    }
+                } else {
+                    (y, false, if corner[1] == 1 { 5u32 } else { 0u32 })
+                };
+                verts.push(
+                    PackedVertex::pack_sub(
+                        x + corner[0],
+                        vy,
+                        z + corner[2],
+                        face_idx as u32,
+                        3,
+                        c_idx as u32,
+                        tex_id,
+                        direct,
+                        props.tint,
+                        false,
+                        hy,
+                        false,
+                        sub,
+                        sky_light,
+                        block_light,
+                    )
+                    .with_props_flags(props),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lantern_and_pane_shapes_emit_sub_modes_6_and_7() {
+        let sample = r#"{
+            "minecraft:air": { "states": [ { "id": 0 } ] },
+            "minecraft:lantern": { "states": [ { "id": 1 } ] },
+            "minecraft:iron_bars": { "states": [ { "id": 2 } ] }
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
+        assert_eq!(reg.get(rc_world::BlockStateId(1)).shape, BlockShape::Lantern);
+        assert_eq!(reg.get(rc_world::BlockStateId(2)).shape, BlockShape::Pane);
+        let mut world = World::new();
+        world.set_block(2, 2, 2, rc_world::BlockStateId(1));
+        world.set_block(6, 2, 2, rc_world::BlockStateId(2));
+        let mesh = mesh_section(&world, &reg, SectionPos::new(0, 0, 0));
+        assert_eq!(mesh.vertices.len(), 48);
+        let lantern_sub_modes = mesh.vertices.iter().filter(|v| ((v.word0 >> 25) & 0x0F) == 6).count();
+        let pane_post_sub_modes = mesh.vertices.iter().filter(|v| ((v.word0 >> 25) & 0x0F) == 9).count();
+        assert_eq!(lantern_sub_modes, 24);
+        assert_eq!(pane_post_sub_modes, 24);
+    }
+
+    #[test]
+    fn v72_connected_fences_panes_doors_and_utility_blocks() {
+        let sample = r#"{
+            "minecraft:air": { "states": [ { "id": 0 } ] },
+            "minecraft:stone": { "states": [ { "id": 1 } ] },
+            "minecraft:oak_fence": { "states": [ { "id": 2 } ] },
+            "minecraft:glass_pane": { "states": [ { "id": 3 } ] },
+            "minecraft:enchanting_table": { "states": [ { "id": 4 } ] },
+            "minecraft:anvil": { "states": [ { "id": 5 } ] },
+            "minecraft:cauldron": { "states": [ { "id": 6 } ] }
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
+        let mut world = World::new();
+        // Adjacent fence + stone => post (24) + 2 rails (48) = 72 verts for fence + stone faces
+        world.set_block(2, 2, 2, rc_world::BlockStateId(2));
+        world.set_block(3, 2, 2, rc_world::BlockStateId(2));
+        let mesh = mesh_section(&world, &reg, SectionPos::new(0, 0, 0));
+        let rail_verts = mesh.vertices.iter().filter(|v| matches!((v.word0 >> 25) & 0x0F, 12..=15)).count();
+        assert_eq!(rail_verts, 96); // 2 fences * 2 rails * 24 verts
+
+        // Connected glass pane (E-W) => center posts (sub 9) + X arms (sub 7)
+        let mut w2 = World::new();
+        w2.set_block(4, 2, 4, rc_world::BlockStateId(3));
+        w2.set_block(5, 2, 4, rc_world::BlockStateId(3));
+        let m2 = mesh_section(&w2, &reg, SectionPos::new(0, 0, 0));
+        let x_arms = m2.vertices.iter().filter(|v| ((v.word0 >> 25) & 0x0F) == 7).count();
+        assert_eq!(x_arms, 48);
+
+        // Utility blocks: enchanting_table (24), anvil (72), cauldron (120)
+        let mut w3 = World::new();
+        w3.set_block(1, 1, 1, rc_world::BlockStateId(4));
+        w3.set_block(4, 1, 1, rc_world::BlockStateId(5));
+        w3.set_block(7, 1, 1, rc_world::BlockStateId(6));
+        let m3 = mesh_section(&w3, &reg, SectionPos::new(0, 0, 0));
+        assert_eq!(m3.vertices.len(), 24 + 72 + 120);
+    }
 
     #[test]
     fn packed_vertex_roundtrip_is_8_bytes() {
@@ -734,7 +1772,7 @@ mod tests {
     fn adjacent_opaque_blocks_cull_shared_face() {
         let reg = BlockRegistry::bootstrap_vanilla_subset();
         let mut world = World::new();
-        let stone = BlockStateId(1);
+        let stone = rc_world::blocks::STONE;
         world.set_block(0, 0, 0, stone);
         world.set_block(1, 0, 0, stone);
 
@@ -751,7 +1789,7 @@ mod tests {
         }"#;
         let reg = BlockRegistry::from_vanilla_blocks_json(sample, |_| Some(55)).unwrap();
         let mut world = World::new();
-        world.set_block(2, 2, 2, BlockStateId(1));
+        world.set_block(2, 2, 2, rc_world::blocks::STONE);
         let mesh = mesh_section(&world, &reg, SectionPos::new(0, 0, 0));
         assert_eq!(mesh.quad_count(), 4);
     }
@@ -775,7 +1813,7 @@ mod tests {
     #[test]
     fn fence_post_packs_centered_sub_mode_3() {
         let reg = BlockRegistry::bootstrap_vanilla_subset();
-        let props = reg.get(BlockStateId(8));
+        let props = reg.get(rc_world::blocks::OAK_PLANKS);
         let mut verts = Vec::new();
         let mut indices = Vec::new();
         emit_fence(&mut verts, &mut indices, 4, 2, 6, props, 15, 0);

@@ -52,22 +52,26 @@ impl PackedLight {
 
 /// Vanilla light emission level (0..=15) for common emissive blocks.
 pub fn block_emission(id: BlockStateId) -> u8 {
-    match id.0 {
-        18 => 14, // Torch
-        19 => 10, // Furnace
-        21 | 28 => 15, // Glowstone / Lit Redstone Lamp
-        25 | 38 => 7,  // Redstone Torch / Enchanting Table
-        30 => 4,       // Lever On
-        35 => 11,      // Nether Portal
+    use crate::blocks::*;
+    match id {
+        TORCH => 14,
+        FURNACE => 10,
+        GLOWSTONE | REDSTONE_LAMP_ON => 15,
+        REDSTONE_TORCH | ENCHANTING_TABLE | REDSTONE_REPEATER_ON => 7,
+        LEVER_ON => 4,
+        NETHER_PORTAL => 11,
         _ => 0,
     }
 }
 
 /// Vanilla opacity (0 = fully transparent air/glass/water, 15 = opaque solid).
 pub fn block_opacity(id: BlockStateId) -> u8 {
-    match id.0 {
-        0 | 10 | 18 | 23 | 24 | 25 | 26 | 29 | 30 | 33 | 35 => 0, // Air, Glass, Torch, Plants, Redstone, Lever, Open Door, Portal
-        6 | 7 | 22 | 31 | 32 | 38 => 1, // Leaves, Water, Slab, Bed, Closed Door, Enchanting Table
+    use crate::blocks::*;
+    match id {
+        AIR | GLASS | TORCH | TALL_GRASS | POPPY | REDSTONE_TORCH | REDSTONE_WIRE
+        | LEVER_OFF | LEVER_ON | OAK_DOOR_OPEN | NETHER_PORTAL | REDSTONE_REPEATER_OFF
+        | REDSTONE_REPEATER_ON => 0,
+        OAK_LEAVES | WATER | OAK_SLAB | RED_BED | OAK_DOOR_CLOSED | ENCHANTING_TABLE => 1,
         _ => 15,
     }
 }
@@ -88,7 +92,7 @@ impl LightEngine {
         self.cells
             .get(&[x, y, z])
             .copied()
-            .unwrap_or(PackedLight::new(15, 0))
+            .unwrap_or(PackedLight::new(0, 0))
     }
 
     #[inline]
@@ -118,14 +122,17 @@ impl LightEngine {
                         break;
                     }
                 }
+                let mut sky_level: u8 = if sunlit { 15 } else { 0 };
                 for y in (min[1]..=max[1]).rev() {
                     let b = world.get_block(x, y, z);
                     let op = block_opacity(b);
                     let emit = block_emission(b);
                     if op >= 15 {
-                        sunlit = false;
+                        sky_level = 0;
+                    } else if op > 0 {
+                        sky_level = sky_level.saturating_sub(op);
                     }
-                    let sky = if sunlit { 15u8.saturating_sub(op) } else { 0 };
+                    let sky = sky_level;
                     self.cells.insert([x, y, z], PackedLight::new(sky, emit));
                     if sky > 1 {
                         sky_q.push_back([x, y, z]);
@@ -227,7 +234,7 @@ mod tests {
     #[test]
     fn torch_block_light_decays_by_manhattan_distance() {
         let mut world = World::new();
-        world.set_block(0, 4, 0, BlockStateId(18)); // Torch (emission 14)
+        world.set_block(0, 4, 0, crate::blocks::TORCH); // Torch (emission 14)
         let mut light = LightEngine::default();
         light.rebuild_region(&world, [-4, 0, -4], [4, 8, 4]);
         assert_eq!(light.get(0, 4, 0).block(), 14);

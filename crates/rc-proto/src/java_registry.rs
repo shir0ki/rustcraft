@@ -10,7 +10,29 @@ pub struct BiomeAtmosphere {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub water_color: [f32; 3],
+    pub grass_color: Option<[f32; 3]>,
+    pub foliage_color: Option<[f32; 3]>,
     pub temperature: f32,
+}
+
+/// Convert packed 24-bit sRGB integer (`0xRRGGBB`) to linear RGB `[f32; 3]`.
+#[inline]
+pub fn srgb_u32_to_linear(rgb: u32) -> [f32; 3] {
+    let r = (((rgb >> 16) & 0xFF) as f32 / 255.0).powf(2.2);
+    let g = (((rgb >> 8) & 0xFF) as f32 / 255.0).powf(2.2);
+    let b = ((rgb & 0xFF) as f32 / 255.0).powf(2.2);
+    [r, g, b]
+}
+
+/// Parse a `#RRGGBB` or `RRGGBB` hex color string from Java `26.4.1` biome NBT.
+#[inline]
+pub fn parse_biome_color_str(s: &str) -> Option<u32> {
+    let trimmed = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if trimmed.len() == 6 {
+        u32::from_str_radix(trimmed, 16).ok()
+    } else {
+        None
+    }
 }
 
 /// Server link shown in Pause Menu (`ServerLinks 0x7D`).
@@ -25,12 +47,25 @@ pub struct ServerLinkEntry {
 #[derive(Clone, Debug, Default)]
 pub struct VanillaRegistryStore {
     pub biomes: HashMap<String, BiomeAtmosphere>,
+    pub registry_entries: HashMap<String, Vec<String>>,
     pub block_tags: HashMap<String, HashSet<i32>>,
     pub cookies: HashMap<String, Vec<u8>>,
     pub server_links: Vec<ServerLinkEntry>,
 }
 
 impl VanillaRegistryStore {
+    pub fn register_registry_entries(&mut self, registry_id: String, entries: Vec<String>) {
+        self.registry_entries.insert(registry_id, entries);
+    }
+
+    pub fn register_biome(&mut self, id: String, atmo: BiomeAtmosphere) {
+        self.biomes.insert(id, atmo);
+    }
+
+    pub fn registry_entry_count(&self, registry_id: &str) -> usize {
+        self.registry_entries.get(registry_id).map(|v| v.len()).unwrap_or(0)
+    }
+
     pub fn register_tag(&mut self, tag_name: String, ids: Vec<i32>) {
         self.block_tags
             .entry(tag_name)
@@ -129,6 +164,11 @@ mod tests {
         let mut reg = VanillaRegistryStore::default();
         reg.register_tag("minecraft:climbable".to_owned(), vec![65, 106]);
         assert!(reg.block_has_tag("minecraft:climbable", 65));
+        reg.register_registry_entries(
+            "minecraft:worldgen/biome".to_owned(),
+            vec!["minecraft:plains".to_owned(), "minecraft:desert".to_owned()],
+        );
+        assert_eq!(reg.registry_entry_count("minecraft:worldgen/biome"), 2);
         reg.store_cookie("proxy:route".to_owned(), b"lobby-1".to_vec());
         assert_eq!(reg.get_cookie("proxy:route"), Some(b"lobby-1".as_slice()));
     }

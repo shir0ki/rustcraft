@@ -94,7 +94,7 @@ pub fn scan_lan_once(edition: ServerEdition, listen_window: Duration) -> Vec<Lan
             ping.push(0x01);
             ping.extend_from_slice(&0i64.to_be_bytes());
             ping.extend_from_slice(&crate::bedrock::RAKNET_MAGIC);
-            ping.extend_from_slice(&0x5243_4C41_4Eu64.to_be_bytes());
+            ping.extend_from_slice(&0x0052_434C_414E_u64.to_be_bytes());
             let _ = sock.send_to(&ping, "255.255.255.255:19132");
             let mut buf = [0u8; 1024];
             if let Ok((n, addr)) = sock.recv_from(&mut buf) {

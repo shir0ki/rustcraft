@@ -27,6 +27,7 @@ use rc_world::{BlockRegistry, ChunkSection, SECTION_SIZE, SectionPos, World};
 #[derive(Debug)]
 pub enum NetEvent {
     Connected { protocol_version: i32 },
+    RegistrySynced(rc_proto::java_registry::VanillaRegistryStore),
     ChunkLoaded(DecodedChunk),
     World(WorldEvent),
     Error(String),
@@ -76,6 +77,8 @@ pub enum NetCmd {
     ContainerClose { window_id: i32 },
     CommandSuggest { id: i32, text: String },
     ResourcePackResponse { uuid: [u8; 16], result: i32 },
+    CustomPayload { channel: String, data: Vec<u8> },
+    CookieResponse { key: String, payload: Option<Vec<u8>> },
     PlayerAbilities { flying: bool },
     UseItem { hand: i32, yaw: f32, pitch: f32 },
     DropItem { entire_stack: bool },
@@ -110,6 +113,17 @@ impl NetBridge {
         protocol_version: Option<i32>,
         edition: ServerEdition,
     ) -> Self {
+        Self::spawn_with_cookies(host, port, username, protocol_version, edition, HashMap::new())
+    }
+
+    pub fn spawn_with_cookies(
+        host: String,
+        port: u16,
+        username: String,
+        protocol_version: Option<i32>,
+        edition: ServerEdition,
+        initial_cookies: HashMap<String, Vec<u8>>,
+    ) -> Self {
         let (ev_tx, ev_rx) = mpsc::channel::<NetEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<NetCmd>();
         let target_label = format!("[{}] {host}:{port}", edition.badge());
@@ -130,6 +144,7 @@ impl NetBridge {
                         port,
                         username,
                         protocol_version,
+                        initial_cookies,
                         ev_tx.clone(),
                         cmd_rx,
                     )),
@@ -246,6 +261,14 @@ impl NetBridge {
         let _ = self.tx.send(NetCmd::ResourcePackResponse { uuid, result });
     }
 
+    pub fn send_custom_payload(&self, channel: String, data: Vec<u8>) {
+        let _ = self.tx.send(NetCmd::CustomPayload { channel, data });
+    }
+
+    pub fn send_cookie_response(&self, key: String, payload: Option<Vec<u8>>) {
+        let _ = self.tx.send(NetCmd::CookieResponse { key, payload });
+    }
+
     pub fn send_player_abilities(&self, flying: bool) {
         let _ = self.tx.send(NetCmd::PlayerAbilities { flying });
     }
@@ -308,6 +331,7 @@ async fn run_session(
     port: u16,
     username: String,
     protocol_version: Option<i32>,
+    initial_cookies: HashMap<String, Vec<u8>>,
     ev_tx: Sender<NetEvent>,
     cmd_rx: Receiver<NetCmd>,
 ) -> Result<(), ProtoError> {
@@ -324,21 +348,46 @@ async fn run_session(
         Duration::from_secs(5),
     )
     .await?;
+    if !initial_cookies.is_empty() {
+        conn.set_initial_cookies(initial_cookies);
+    }
     conn.complete_login_to_play(Duration::from_secs(10)).await?;
+    let _ = conn.send_client_brand("rustcraft").await;
     conn.send_player_loaded().await?;
     let chunk_pid = if conn.protocol_version() >= 779 { 0x2F } else { 0x28 };
     let _ = ev_tx.send(NetEvent::Connected {
         protocol_version: conn.protocol_version(),
     });
+    let _ = ev_tx.send(NetEvent::RegistrySynced(conn.registry().clone()));
+    for pack_ev in conn.take_config_resource_packs() {
+        let _ = ev_tx.send(NetEvent::World(pack_ev));
+    }
 
     let mut seq = 1i32;
     let mut section_count = 24usize;
+    let mut spawn_teleported = false;
+    let mut player_loaded_sent = false;
+    let mut last_server_teleport: Option<(f64, f64, f64, std::time::Instant)> = None;
     loop {
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => match cmd {
                     NetCmd::MoveLook { x, y, z, yaw, pitch, on_ground } => {
-                        conn.send_player_move_look(x, y, z, yaw, pitch, on_ground).await?;
+                        let stale_pre_tp = last_server_teleport.is_some_and(|(tx, ty, tz, at)| {
+                            at.elapsed() < Duration::from_millis(800)
+                                && ((x - tx).powi(2) + (y - ty).powi(2) + (z - tz).powi(2)) > 256.0
+                        });
+                        if spawn_teleported
+                            && !stale_pre_tp
+                            && x.is_finite()
+                            && y.is_finite()
+                            && z.is_finite()
+                            && yaw.is_finite()
+                            && pitch.is_finite()
+                        {
+                            conn.send_player_move_look(x, y, z, yaw, pitch, on_ground).await?;
+                            conn.send_client_tick_end().await?;
+                        }
                     }
                     NetCmd::Dig { x, y, z, face } => {
                         conn.send_player_dig(0, x, y, z, face, seq).await?;
@@ -388,6 +437,8 @@ async fn run_session(
                     }
                     NetCmd::CommandSuggest { id, text } => { conn.send_command_suggestion_request(id, &text).await?; }
                     NetCmd::ResourcePackResponse { uuid, result } => { conn.send_resource_pack_response(uuid, result).await?; }
+                    NetCmd::CustomPayload { channel, data } => { conn.send_custom_payload(&channel, &data).await?; }
+                    NetCmd::CookieResponse { key, payload } => { conn.send_cookie_response(&key, payload.as_deref()).await?; }
                     NetCmd::PlayerAbilities { flying } => { conn.send_player_abilities(flying).await?; }
                     NetCmd::UseItem { hand, yaw, pitch } => { conn.send_use_item(hand, seq, yaw, pitch).await?; seq = seq.wrapping_add(1); }
                     NetCmd::DropItem { entire_stack } => { conn.send_drop_item(entire_stack).await?; }
@@ -434,10 +485,20 @@ async fn run_session(
                             }
                             WorldEvent::Teleport { x, y, z, yaw, pitch, teleport_id } => {
                                 conn.send_confirm_teleport_pos(*teleport_id, *x, *y, *z, *yaw, *pitch).await?;
+                                last_server_teleport = Some((*x, *y, *z, std::time::Instant::now()));
+                                spawn_teleported = true;
+                                if !player_loaded_sent {
+                                    conn.send_player_loaded().await?;
+                                    player_loaded_sent = true;
+                                }
                             }
                             WorldEvent::ResourcePackPush { uuid, .. } => {
+                                // Only acknowledge ACCEPTED (3) here; real SUCCESSFULLY_LOADED (0) /
+                                // FAILED_DOWNLOAD (2) / FAILED_RELOAD (6) is sent after NetCache finishes.
                                 let _ = conn.send_resource_pack_response(*uuid, 3).await;
-                                let _ = conn.send_resource_pack_response(*uuid, 0).await;
+                            }
+                            WorldEvent::StoreCookie { key, payload } => {
+                                conn.store_cookie(key.clone(), payload.clone());
                             }
                             WorldEvent::DimensionRespawn { dimension_name } => {
                                 let low = dimension_name.to_ascii_lowercase();
@@ -905,6 +966,7 @@ async fn run_nethernet_session(
                                             .map(|_| DecodedSection {
                                                 block_count: 0,
                                                 states: Vec::new(),
+                                                primary_biome: None,
                                             })
                                             .collect()
                                     });

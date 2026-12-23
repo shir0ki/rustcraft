@@ -108,6 +108,7 @@ pub fn decode_bedrock_subchunks(
         }
         out.push(DecodedSection {
             block_count,
+            primary_biome: None,
             states: primary_states,
         });
     }

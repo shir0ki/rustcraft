@@ -16,8 +16,12 @@ use std::collections::{HashMap, HashSet};
 
 use rc_proto::ServerEdition;
 
-use crate::renderer::HudVertex;
-use crate::ui::font::{draw_text_left, push_rect};
+use crate::inventory::HudSpriteTiles;
+use crate::renderer::{
+    HudTexVertex, HudVertex, push_official_button_9slice, push_tex_rect, push_tiled_gui_sprite,
+};
+use crate::ui::font::{draw_text_centered, draw_text_left, push_rect};
+use crate::ui::theme::VANILLA_GUI_PX;
 
 /// Single Villager trade offer synced via `MerchantOffers (0x32)`.
 #[derive(Clone, Debug)]
@@ -59,6 +63,8 @@ pub struct VanillaModalState {
     pub sign_is_front: bool,
     pub sign_lines: [String; 4],
     pub sign_active_line: usize,
+    /// 1.17 Glow Ink Sac: renders sign text with bright glowing outline.
+    pub sign_glowing: bool,
     pub book_open: bool,
     pub book_title: String,
     pub book_pages: Vec<String>,
@@ -73,6 +79,8 @@ pub struct VanillaModalState {
 
     // Advancements (`L`), Statistics (`AwardStats`), Social (`P`)
     pub advancements_open: bool,
+    /// 1.12 Remembered Advancements tab: 0=Minecraft, 1=Adventure, 2=Nether, 3=The End, 4=Husbandry
+    pub advancements_tab: usize,
     pub unlocked_advancements: Vec<(String, String)>,
     pub stats: HashMap<String, i32>,
     pub social_open: bool,
@@ -101,6 +109,7 @@ impl Default for VanillaModalState {
             sign_is_front: true,
             sign_lines: [String::new(), String::new(), String::new(), String::new()],
             sign_active_line: 0,
+            sign_glowing: false,
             book_open: false,
             book_title: "Written Book".to_owned(),
             book_pages: vec!["Page 1".to_owned()],
@@ -111,6 +120,7 @@ impl Default for VanillaModalState {
             direct_port: 25565,
             direct_edition: ServerEdition::Java,
             advancements_open: false,
+            advancements_tab: 0,
             unlocked_advancements: Vec::new(),
             stats: HashMap::new(),
             social_open: false,
@@ -244,141 +254,359 @@ pub fn draw_vanilla_item_tooltip(
     }
 }
 
-/// Draw the `L` Advancements Tree & Statistics overlay (styled per active Java / Bedrock edition).
+/// Draw the `L` Advancements Tree & Statistics overlay using the official 26.4.1 `advancements/window.png` frame.
 pub fn draw_advancements_overlay(
-    verts: &mut Vec<HudVertex>,
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    hud_sprites: &HudSpriteTiles,
     state: &VanillaModalState,
     edition: ServerEdition,
     aspect: f32,
 ) {
-    let accent = if edition == ServerEdition::Bedrock { [0.22, 0.85, 0.45, 1.0] } else { [1.0, 0.88, 0.35, 1.0] };
-    push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.62]);
-    push_rect(verts, -0.76, -0.68, 0.76, 0.68, [0.10, 0.11, 0.14, 0.95]);
+    let safe_aspect = aspect.max(0.5);
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.66]);
+
+    // Official `advancements/window.png` is 252x140 GUI pixels; shifted up slightly so footer clears HUD bars.
+    let panel_h = 1.12_f32;
+    let panel_w = (panel_h * (252.0 / 140.0) / safe_aspect).min(1.60);
+    let cy = 0.09_f32;
+    let x0 = -panel_w * 0.5;
+    let x1 = panel_w * 0.5;
+    let y0 = cy - panel_h * 0.5;
+    let y1 = cy + panel_h * 0.5;
+
+    // Dark recessed stone-slate canvas behind the transparent cutout of `advancements/window.png`
+    push_rect(
+        bg_out,
+        x0 + panel_w * 0.032,
+        y0 + panel_h * 0.060,
+        x1 - panel_w * 0.032,
+        y1 - panel_h * 0.125,
+        [0.11, 0.12, 0.15, 0.96],
+    );
+    if let Some(spr) = hud_sprites.advancements_window.as_ref() {
+        push_tiled_gui_sprite(tex_out, x0, y0, x1, y1, spr, [1.0; 3]);
+    } else {
+        push_rect(bg_out, x0, y0, x1, y1, [0.12, 0.13, 0.16, 0.96]);
+    }
+
+    // 1.12 Vanilla 5-Tab Advancements bar (remembers last selected tab; cycle via [TAB])
+    const ADV_TABS: [&str; 5] = ["Minecraft", "冒险", "下界", "末地", "农牧"];
+    let active_tab = state.advancements_tab % ADV_TABS.len();
+    let tab_w = (panel_w * 0.88) / ADV_TABS.len() as f32;
+    let tab_h = 0.072;
+    let tab_y0 = y1 + 0.004;
+    for (ti, tab_name) in ADV_TABS.iter().enumerate() {
+        let tx0 = x0 + panel_w * 0.06 + ti as f32 * tab_w;
+        let tx1 = tx0 + tab_w - 0.012;
+        let is_sel = ti == active_tab;
+        let bg = if is_sel { [0.22, 0.36, 0.24, 0.96] } else { [0.12, 0.13, 0.17, 0.86] };
+        let fg = if is_sel { [1.0, 0.94, 0.45, 1.0] } else { [0.76, 0.80, 0.86, 0.92] };
+        push_rect(bg_out, tx0, tab_y0, tx1, tab_y0 + tab_h, bg);
+        draw_text_centered(top_out, tab_name, (tx0 + tx1) * 0.5, tab_y0 + tab_h * 0.48, 0.0034, safe_aspect, fg);
+    }
 
     let title = match edition {
-        ServerEdition::Java => "ADVANCEMENTS & STATISTICS [L]",
-        ServerEdition::Bedrock => "ACHIEVEMENTS & STATS [L]",
+        ServerEdition::Java => format!("进度 - {} [TAB切换 / L关闭]", ADV_TABS[active_tab]),
+        ServerEdition::Bedrock => format!("成就 - {} [TAB切换 / L关闭]", ADV_TABS[active_tab]),
     };
-    draw_text_left(verts, title, -0.70, 0.58, 0.0052, aspect, accent);
+    let title_color = if hud_sprites.advancements_window.is_some() {
+        [0.25, 0.25, 0.25, 1.0]
+    } else {
+        [1.0, 0.88, 0.35, 1.0]
+    };
+    draw_text_left(top_out, &title, x0 + panel_w * 0.04, y1 - panel_h * 0.068, 0.0042, safe_aspect, title_color);
+
+    let inner_x0 = x0 + panel_w * 0.055;
+    let mid_x = (x0 + x1) * 0.5;
+    let header_y = y1 - panel_h * 0.21;
 
     // Left column: Advancements tree nodes
-    draw_text_left(verts, "UNLOCKED MILESTONES", -0.70, 0.46, 0.0040, aspect, [0.85, 0.88, 0.92, 1.0]);
+    draw_text_left(top_out, "已解锁进度", inner_x0, header_y, 0.0040, safe_aspect, [1.0, 0.90, 0.42, 1.0]);
     if state.unlocked_advancements.is_empty() {
-        draw_text_left(verts, "NONE YET - PLAY TO UNLOCK", -0.68, 0.36, 0.0038, aspect, [0.65, 0.68, 0.72, 1.0]);
+        draw_text_left(
+            top_out,
+            "暂无进度 - 探索世界以解锁",
+            inner_x0,
+            header_y - 0.10,
+            0.0036,
+            safe_aspect,
+            [0.68, 0.72, 0.78, 1.0],
+        );
     } else {
-        for (i, (_, adv_title)) in state.unlocked_advancements.iter().take(10).enumerate() {
-            let y = 0.36 - i as f32 * 0.085;
-            push_rect(verts, -0.70, y - 0.02, -0.04, y + 0.045, [0.14, 0.28, 0.16, 0.90]);
-            draw_text_left(verts, adv_title, -0.67, y + 0.005, 0.0038, aspect, [1.0, 0.92, 0.42, 1.0]);
+        for (i, (_, adv_title)) in state.unlocked_advancements.iter().take(8).enumerate() {
+            let y = header_y - 0.10 - i as f32 * 0.095;
+            push_rect(top_out, inner_x0 - 0.01, y - 0.025, mid_x - 0.03, y + 0.045, [0.12, 0.30, 0.16, 0.88]);
+            draw_text_left(top_out, adv_title, inner_x0 + 0.01, y + 0.006, 0.0036, safe_aspect, [1.0, 0.94, 0.48, 1.0]);
         }
     }
 
     // Right column: Vanilla Statistics (`AwardStats`)
-    draw_text_left(verts, "SERVER STATISTICS", 0.04, 0.46, 0.0040, aspect, [0.85, 0.88, 0.92, 1.0]);
+    let col2_x = mid_x + 0.03;
+    draw_text_left(top_out, "服务器统计", col2_x, header_y, 0.0040, safe_aspect, [0.76, 0.88, 1.0, 1.0]);
     if state.stats.is_empty() {
-        draw_text_left(verts, "WAITING FOR AWARD_STATS...", 0.06, 0.36, 0.0038, aspect, [0.65, 0.68, 0.72, 1.0]);
+        draw_text_left(
+            top_out,
+            "等待统计数据同步...",
+            col2_x,
+            header_y - 0.10,
+            0.0036,
+            safe_aspect,
+            [0.68, 0.72, 0.78, 1.0],
+        );
     } else {
-        for (i, (k, v)) in state.stats.iter().take(12).enumerate() {
-            let y = 0.36 - i as f32 * 0.072;
+        for (i, (k, v)) in state.stats.iter().take(10).enumerate() {
+            let y = header_y - 0.10 - i as f32 * 0.075;
             let row = format!("{k}: {v}");
-            draw_text_left(verts, &row, 0.06, y, 0.0036, aspect, [0.92, 0.94, 0.98, 1.0]);
+            draw_text_left(top_out, &row, col2_x, y, 0.0034, safe_aspect, [0.92, 0.94, 0.98, 1.0]);
         }
     }
-    draw_text_left(verts, "PRESS [L] OR [ESC] TO CLOSE", -0.70, -0.62, 0.0036, aspect, [0.75, 0.78, 0.82, 1.0]);
+
+    draw_text_centered(
+        top_out,
+        "按 [L] 或 [ESC] 关闭",
+        0.0,
+        y0 - 0.06,
+        0.0036,
+        safe_aspect,
+        [0.86, 0.88, 0.92, 0.96],
+    );
 }
 
-/// Draw the `P` Social Interactions screen (local player mute list + Java chat signature status).
+/// Draw the `P` Social Interactions screen using the official 26.4.1 `social_interactions/background.png` panel.
 pub fn draw_social_overlay(
-    verts: &mut Vec<HudVertex>,
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    hud_sprites: &HudSpriteTiles,
     state: &VanillaModalState,
     online_players: &[String],
     edition: ServerEdition,
     aspect: f32,
-) {
+) -> Vec<crate::ui::UiHitbox> {
+    let mut hitboxes = Vec::new();
+    let safe_aspect = aspect.max(0.5);
     let accent = if edition == ServerEdition::Bedrock { [0.22, 0.85, 0.45, 1.0] } else { [1.0, 0.88, 0.35, 1.0] };
-    push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.62]);
-    push_rect(verts, -0.62, -0.60, 0.62, 0.60, [0.10, 0.11, 0.14, 0.95]);
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.66]);
 
-    draw_text_left(verts, "SOCIAL INTERACTIONS [P]", -0.56, 0.50, 0.0050, aspect, accent);
-    let trust = match edition {
-        ServerEdition::Java => "JAVA CHAT SIGNATURES: VERIFIED / SYSTEM",
-        ServerEdition::Bedrock => "BEDROCK XBOX LIVE SAFETY FILTER ACTIVE",
-    };
-    draw_text_left(verts, trust, -0.56, 0.40, 0.0035, aspect, [0.45, 0.92, 0.55, 1.0]);
-
-    for (i, name) in online_players.iter().take(10).enumerate() {
-        let y = 0.28 - i as f32 * 0.08;
-        let muted = state.muted_players.contains(name);
-        let bg = if muted { [0.35, 0.10, 0.10, 0.88] } else { [0.14, 0.16, 0.20, 0.88] };
-        push_rect(verts, -0.56, y - 0.02, 0.56, y + 0.045, bg);
-        let badge = if muted { "[MUTED]" } else { "[ACTIVE]" };
-        let line = format!("{name}  {badge}");
-        draw_text_left(verts, &line, -0.52, y + 0.004, 0.0038, aspect, [0.95, 0.95, 0.95, 1.0]);
+    let x0 = -0.60;
+    let x1 = 0.60;
+    let y0 = -0.58;
+    let y1 = 0.58;
+    if let Some(spr) = hud_sprites.social_bg.as_ref() {
+        push_tiled_gui_sprite(tex_out, x0, y0, x1, y1, spr, [1.0; 3]);
+    } else {
+        push_rect(bg_out, x0, y0, x1, y1, [0.10, 0.11, 0.14, 0.95]);
     }
-    draw_text_left(verts, "PRESS [P] OR [ESC] TO CLOSE", -0.56, -0.54, 0.0035, aspect, [0.75, 0.78, 0.82, 1.0]);
+
+    draw_text_left(top_out, "社交互动 [P]", x0 + 0.06, y1 - 0.10, 0.0048, safe_aspect, accent);
+    let trust = match edition {
+        ServerEdition::Java => "Java 版聊天签名：已验证 / 系统消息",
+        ServerEdition::Bedrock => "基岩版 Xbox Live 安全过滤已启用",
+    };
+    draw_text_left(top_out, trust, x0 + 0.06, y1 - 0.19, 0.0035, safe_aspect, [0.45, 0.92, 0.55, 1.0]);
+
+    if online_players.is_empty() {
+        draw_text_centered(
+            top_out,
+            "当前无其他在线玩家",
+            0.0,
+            0.04,
+            0.0040,
+            safe_aspect,
+            [0.72, 0.75, 0.80, 1.0],
+        );
+    } else {
+        let icon_h = 0.056;
+        let icon_w = icon_h / safe_aspect;
+        for (i, name) in online_players.iter().take(9).enumerate() {
+            let y = 0.28 - i as f32 * 0.088;
+            let muted = state.muted_players.contains(name);
+            let bg = if muted { [0.35, 0.10, 0.10, 0.84] } else { [0.14, 0.16, 0.20, 0.84] };
+            push_rect(bg_out, x0 + 0.05, y - 0.025, x1 - 0.05, y + 0.048, bg);
+            let badge = if muted { "[已静音]" } else { "[正常]" };
+            let line = format!("{name}  {badge}");
+            draw_text_left(top_out, &line, x0 + 0.08, y + 0.005, 0.0038, safe_aspect, [0.95, 0.95, 0.95, 1.0]);
+            let bx0 = x1 - 0.08 - icon_w;
+            let bx1 = x1 - 0.08;
+            let by0 = y - 0.018;
+            let by1 = by0 + icon_h;
+            let btn_spr = if muted {
+                hud_sprites.social_unmute_btn.as_ref()
+            } else {
+                hud_sprites.social_mute_btn.as_ref()
+            };
+            if let Some(spr) = btn_spr {
+                push_tiled_gui_sprite(tex_out, bx0, by0, bx1, by1, spr, [1.0; 3]);
+            } else {
+                push_rect(bg_out, bx0, by0, bx1, by1, if muted { [0.60, 0.18, 0.18, 0.95] } else { [0.22, 0.28, 0.34, 0.95] });
+            }
+            hitboxes.push(crate::ui::UiHitbox {
+                x0: bx0,
+                y0: by0,
+                x1: bx1,
+                y1: by1,
+                action: crate::ui::UiAction::ToggleMutePlayer(player_name_hash(name)),
+            });
+        }
+    }
+    draw_text_centered(top_out, "按 [P] 或 [ESC] 关闭", 0.0, y0 + 0.06, 0.0035, safe_aspect, [0.78, 0.82, 0.86, 1.0]);
+    hitboxes
 }
 
-/// Draw the 4-line Sign Editor modal (`OpenSignEditor 0x35`).
+/// Draw the 4-line Sign Editor modal (`OpenSignEditor 0x35`) using the official tiled `block/oak_planks` texture.
 pub fn draw_sign_editor_overlay(
-    verts: &mut Vec<HudVertex>,
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    hud_sprites: &HudSpriteTiles,
     state: &VanillaModalState,
     aspect: f32,
 ) {
-    push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.55]);
-    // Oak plank board
-    push_rect(verts, -0.46, -0.24, 0.46, 0.30, [0.58, 0.44, 0.26, 0.98]);
-    push_rect(verts, -0.44, -0.22, 0.44, 0.28, [0.68, 0.53, 0.32, 0.98]);
-    draw_text_left(verts, "EDIT SIGN MESSAGE", -0.34, 0.34, 0.0048, aspect, [1.0, 1.0, 1.0, 1.0]);
+    let safe_aspect = aspect.max(0.5);
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.58]);
+
+    let x0 = -0.46;
+    let x1 = 0.46;
+    let y0 = -0.24;
+    let y1 = 0.30;
+    // Crisp dark wood frame around oak planks sign board
+    push_rect(bg_out, x0 - 0.014 / safe_aspect, y0 - 0.014, x1 + 0.014 / safe_aspect, y1 + 0.014, [0.16, 0.11, 0.06, 0.98]);
+    if let Some(plank_tile) = hud_sprites.tab_oak_planks {
+        let cols = 6usize;
+        let rows = 3usize;
+        let cw = (x1 - x0) / cols as f32;
+        let ch = (y1 - y0) / rows as f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let cx0 = x0 + c as f32 * cw;
+                let cy0 = y0 + r as f32 * ch;
+                push_tex_rect(tex_out, cx0, cy0, cx0 + cw, cy0 + ch, plank_tile, [0.96, 0.94, 0.90]);
+            }
+        }
+    } else {
+        push_rect(bg_out, x0, y0, x1, y1, [0.68, 0.53, 0.32, 0.98]);
+    }
+    draw_text_centered(top_out, "编辑告示牌内容", 0.0, 0.38, 0.0048, safe_aspect, [1.0, 1.0, 1.0, 1.0]);
 
     for (i, line) in state.sign_lines.iter().enumerate() {
-        let y = 0.16 - i as f32 * 0.10;
+        let y = 0.18 - i as f32 * 0.115;
         let is_cur = i == state.sign_active_line;
         if is_cur {
-            push_rect(verts, -0.40, y - 0.02, 0.40, y + 0.05, [0.52, 0.39, 0.22, 0.85]);
+            push_rect(top_out, x0 + 0.04, y - 0.025, x1 - 0.04, y + 0.055, [0.12, 0.08, 0.04, 0.28]);
         }
         let text = if is_cur { format!("> {line}_") } else { line.clone() };
-        draw_text_left(verts, &text, -0.36, y, 0.0042, aspect, [0.08, 0.06, 0.04, 1.0]);
+        if state.sign_glowing {
+            crate::ui::font::draw_text_outlined_centered(
+                top_out, &text, 0.0, y + 0.008, 0.0042, safe_aspect,
+                [0.72, 1.0, 0.96, 1.0], [0.04, 0.22, 0.24, 0.98],
+            );
+        } else {
+            draw_text_centered(top_out, &text, 0.0, y + 0.008, 0.0042, safe_aspect, [0.08, 0.05, 0.03, 1.0]);
+        }
     }
-    draw_text_left(verts, "ENTER: NEXT LINE  |  ESC: SAVE & CLOSE", -0.38, -0.34, 0.0036, aspect, [0.85, 0.88, 0.92, 1.0]);
+    draw_text_centered(
+        top_out,
+        "回车：下一行  |  ESC：保存并关闭",
+        0.0,
+        -0.34,
+        0.0036,
+        safe_aspect,
+        [0.88, 0.90, 0.94, 1.0],
+    );
 }
 
-/// Draw the Written Book page viewer (`OpenBook 0x33`).
+/// Draw the Written Book page viewer (`OpenBook 0x33`) using the official 26.4.1 `textures/gui/book.png` page.
 pub fn draw_book_viewer_overlay(
-    verts: &mut Vec<HudVertex>,
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    hud_sprites: &HudSpriteTiles,
     state: &VanillaModalState,
     aspect: f32,
 ) {
-    push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.58]);
-    push_rect(verts, -0.38, -0.58, 0.38, 0.58, [0.95, 0.91, 0.78, 0.98]);
-    let header = format!(
-        "{} ({}/{})",
-        state.book_title,
+    let safe_aspect = aspect.max(0.5);
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.62]);
+
+    // Official `book.png` is 192x192 square GUI pixels; book page sits at x=20..166, y=1..181
+    let book_h = 1.38_f32;
+    let book_w = book_h / safe_aspect;
+    let bx0 = -book_w * 0.5;
+    let bx1 = book_w * 0.5;
+    let by0 = -book_h * 0.5;
+    let by1 = book_h * 0.5;
+    if let Some(spr) = hud_sprites.book_panel.as_ref() {
+        push_tiled_gui_sprite(tex_out, bx0, by0, bx1, by1, spr, [1.0; 3]);
+    } else {
+        push_rect(bg_out, -0.38, -0.58, 0.38, 0.58, [0.95, 0.91, 0.78, 0.98]);
+    }
+
+    let text_x0 = bx0 + book_w * (36.0 / 192.0);
+    let page_header = format!(
+        "第 {} / {} 页",
         state.book_page_idx + 1,
         state.book_pages.len().max(1)
     );
-    draw_text_left(verts, &header, -0.32, 0.48, 0.0042, aspect, [0.22, 0.16, 0.10, 1.0]);
+    draw_text_left(top_out, &state.book_title, text_x0, by1 - book_h * 0.12, 0.0040, safe_aspect, [0.22, 0.16, 0.10, 1.0]);
+    draw_text_left(top_out, &page_header, text_x0, by1 - book_h * 0.18, 0.0033, safe_aspect, [0.42, 0.34, 0.24, 1.0]);
     if let Some(page) = state.book_pages.get(state.book_page_idx) {
         for (i, line) in page.lines().take(12).enumerate() {
-            let y = 0.36 - i as f32 * 0.068;
-            draw_text_left(verts, line, -0.32, y, 0.0036, aspect, [0.12, 0.10, 0.08, 1.0]);
+            let y = by1 - book_h * 0.25 - i as f32 * 0.072;
+            draw_text_left(top_out, line, text_x0, y, 0.0035, safe_aspect, [0.12, 0.10, 0.08, 1.0]);
         }
     }
-    draw_text_left(verts, "[LEFT/RIGHT] TURN PAGE  |  [ESC] CLOSE", -0.32, -0.52, 0.0034, aspect, [0.35, 0.28, 0.20, 1.0]);
+    draw_text_centered(
+        top_out,
+        "[← / →] 翻页  |  [ESC] 关闭",
+        0.0,
+        by0 - 0.05,
+        0.0035,
+        safe_aspect,
+        [0.88, 0.90, 0.94, 1.0],
+    );
 }
 
-/// Draw the Disconnected Screen with server reason & one-click RECONNECT prompt.
+/// Draw the Disconnected Screen using the official 26.4.1 `popup/background.png` panel & 9-slice `widget/button.png`.
 pub fn draw_disconnected_overlay(
-    verts: &mut Vec<HudVertex>,
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    hud_sprites: &HudSpriteTiles,
     reason: &str,
     edition: ServerEdition,
     aspect: f32,
 ) {
-    let accent = if edition == ServerEdition::Bedrock { [0.22, 0.85, 0.45, 1.0] } else { [1.0, 0.88, 0.35, 1.0] };
-    push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.05, 0.04, 0.05, 0.88]);
-    push_rect(verts, -0.62, -0.36, 0.62, 0.36, [0.10, 0.11, 0.14, 0.95]);
-    draw_text_left(verts, "CONNECTION LOST", -0.34, 0.22, 0.0058, aspect, [1.0, 0.42, 0.42, 1.0]);
-    draw_text_left(verts, reason, -0.54, 0.04, 0.0040, aspect, [0.95, 0.95, 0.95, 1.0]);
-    draw_text_left(verts, "[R] RECONNECT   |   [ESC] BACK TO SERVER LIST", -0.48, -0.22, 0.0040, aspect, accent);
+    let safe_aspect = aspect.max(0.5);
+    let accent = if edition == ServerEdition::Bedrock { [0.22, 0.85, 0.45, 1.0] } else { [1.0, 0.92, 0.55, 1.0] };
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.05, 0.04, 0.05, 0.86]);
+
+    let x0 = -0.60;
+    let x1 = 0.60;
+    let y0 = -0.38;
+    let y1 = 0.38;
+    if let Some(spr) = hud_sprites.popup_bg.as_ref() {
+        push_tiled_gui_sprite(tex_out, x0, y0, x1, y1, spr, [1.0; 3]);
+    } else {
+        push_rect(bg_out, x0, y0, x1, y1, [0.10, 0.11, 0.14, 0.95]);
+    }
+
+    draw_text_centered(top_out, "连接已断开", 0.0, 0.22, 0.0056, safe_aspect, [1.0, 0.45, 0.45, 1.0]);
+    draw_text_centered(top_out, reason, 0.0, 0.04, 0.0038, safe_aspect, [0.95, 0.95, 0.95, 1.0]);
+
+    let px = VANILLA_GUI_PX / safe_aspect;
+    let btn_y0 = -0.26;
+    let btn_y1 = -0.14;
+    if let Some(btn_spr) = hud_sprites.widget_button.as_ref() {
+        push_official_button_9slice(tex_out, -0.52, btn_y0, -0.04, btn_y1, btn_spr, px, [1.0; 3]);
+        push_official_button_9slice(tex_out, 0.04, btn_y0, 0.52, btn_y1, btn_spr, px, [1.0; 3]);
+    } else {
+        push_rect(bg_out, -0.52, btn_y0, -0.04, btn_y1, [0.22, 0.24, 0.28, 0.95]);
+        push_rect(bg_out, 0.04, btn_y0, 0.52, btn_y1, [0.22, 0.24, 0.28, 0.95]);
+    }
+    let btn_cy = (btn_y0 + btn_y1) * 0.5;
+    draw_text_centered(top_out, "[R] 重新连接", -0.28, btn_cy, 0.0038, safe_aspect, accent);
+    draw_text_centered(top_out, "[ESC] 返回服务器列表", 0.28, btn_cy, 0.0038, safe_aspect, [0.95, 0.95, 0.95, 1.0]);
 }
 
 /// Draw a compact handheld 128x128 Map Item preview in the bottom-right corner when active.
@@ -409,5 +637,14 @@ pub fn draw_handheld_map_preview(
             }
         }
     }
-    draw_text_left(verts, &format!("MAP #{map_id}"), x0, y0 + size_y + 0.025, 0.0034, aspect, [0.96, 0.92, 0.80, 1.0]);
+    draw_text_left(verts, &format!("地图 #{map_id}"), x0, y0 + size_y + 0.025, 0.0034, aspect, [0.96, 0.92, 0.80, 1.0]);
+}
+
+pub fn player_name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }

@@ -726,7 +726,12 @@ where
                 && (i.relative_path.starts_with("sounds/") || i.relative_path.starts_with("music/"))
         });
 
-    if !need_client && !need_server && !need_audio {
+    let need_panorama = (0..6).any(|i| {
+        let p = root.join("panorama").join(format!("panorama_{i}.png"));
+        fs::metadata(&p).map(|m| m.len() < 1024).unwrap_or(true)
+    });
+
+    if !need_client && !need_server && !need_audio && !need_panorama {
         on_progress(1.0, "VERIFYING ASSETS", "ALL ASSETS INTACT".to_owned());
         return Ok(DownloadSyncResult {
             version_id: "cached".to_owned(),
@@ -814,8 +819,8 @@ where
         }
     }
 
-    // 3. Download vanilla SFX + Music OGG files into unified `assets/sounds/` with SHA-1 checks
-    if need_audio {
+    // 3. Download official Mojang panorama_0..5.png + vanilla SFX/Music OGGs from assetIndex
+    if need_audio || need_panorama {
         if let Some((idx_id, idx_url, idx_sha1)) = extract_asset_index(&version_json) {
             on_progress(
                 0.62,
@@ -830,7 +835,32 @@ where
                 fs::read_to_string(&idx_cache).map_err(|e| e.to_string())?
             };
 
-            let targets = plan_unified_audio_downloads(&idx_json, root);
+            if need_panorama {
+                let pano_dir = root.join("panorama");
+                let _ = fs::create_dir_all(&pano_dir);
+                for i in 0..6 {
+                    let key = format!("minecraft/textures/gui/title/background/panorama_{i}.png");
+                    if let Some(pos) = idx_json.find(&format!("\"{key}\"")) {
+                        let sub = &idx_json[pos..];
+                        if let Some(obj_s) = sub.find('{') {
+                            let obj_tail = &sub[obj_s..];
+                            let obj_slice = obj_tail.find('}').map(|e| &obj_tail[..=e]).unwrap_or(obj_tail);
+                            if let Some(hash) = extract_json_string_field(obj_slice, "hash") {
+                                if hash.len() >= 40 {
+                                    let dst = pano_dir.join(format!("panorama_{i}.png"));
+                                    if !file_matches_sha1(&dst, &hash) {
+                                        let url = format!("{}/{}/{}", resources_base.trim_end_matches('/'), &hash[..2], hash);
+                                        on_progress(0.63 + (i as f32 / 6.0) * 0.02, "DOWNLOADING PANORAMA", format!("panorama_{i}.png"));
+                                        let _ = http_download_verified_sha1(&url, &dst, &hash);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let targets = if need_audio { plan_unified_audio_downloads(&idx_json, root) } else { Vec::new() };
             let total = targets.len().max(1);
             for (i, (is_music, hash, dest)) in targets.iter().enumerate() {
                 let frac = 0.65 + ((i + 1) as f32 / total as f32) * 0.30;
@@ -890,8 +920,139 @@ fn curl_binary() -> &'static str {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_no_window(_cmd: &mut Command) {}
+
+/// Detect proxy from environment variables first, then fall back to Windows
+/// System Proxy (`HKCU\...\Internet Settings\ProxyServer`) so double-clicking
+/// the app outside a terminal automatically honors Xray/Clash/v2rayN system proxy.
+fn detect_effective_proxy() -> Option<&'static str> {
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            for key in [
+                "RUSTCRAFT_PROXY",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(sys_proxy) = read_windows_system_proxy() {
+                    println!("[assets] detected Windows system proxy: {sys_proxy}");
+                    return Some(sys_proxy);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_proxy() -> Option<String> {
+    const REG_PATH: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    let mut enable_cmd = Command::new("reg.exe");
+    enable_cmd.args(["query", REG_PATH, "/v", "ProxyEnable"]);
+    apply_no_window(&mut enable_cmd);
+    let enable_out = enable_cmd.output().ok()?;
+    if !enable_out.status.success() {
+        return None;
+    }
+    let enable_txt = String::from_utf8_lossy(&enable_out.stdout);
+    let enabled = enable_txt
+        .lines()
+        .any(|l| l.contains("ProxyEnable") && l.contains("0x1"));
+    if !enabled {
+        return None;
+    }
+
+    let mut srv_cmd = Command::new("reg.exe");
+    srv_cmd.args(["query", REG_PATH, "/v", "ProxyServer"]);
+    apply_no_window(&mut srv_cmd);
+    let srv_out = srv_cmd.output().ok()?;
+    if !srv_out.status.success() {
+        return None;
+    }
+    let srv_txt = String::from_utf8_lossy(&srv_out.stdout);
+    let raw_val = srv_txt.lines().find_map(|line| {
+        let idx = line.find("REG_SZ")?;
+        let v = line[idx + "REG_SZ".len()..].trim();
+        if v.is_empty() { None } else { Some(v) }
+    })?;
+
+    parse_windows_proxy_server(raw_val)
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Single proxy address like `127.0.0.1:10808` or `http://127.0.0.1:10808`
+    if !raw.contains('=') {
+        return Some(if raw.contains("://") {
+            raw.to_owned()
+        } else {
+            format!("http://{raw}")
+        });
+    }
+    // Per-scheme mapping like `http=127.0.0.1:10808;https=127.0.0.1:10808;socks=127.0.0.1:10809`
+    let mut https_p = None;
+    let mut http_p = None;
+    let mut socks_p = None;
+    for part in raw.split(';') {
+        if let Some((scheme, addr)) = part.split_once('=') {
+            let addr = addr.trim();
+            if addr.is_empty() {
+                continue;
+            }
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" => https_p = Some(addr),
+                "http" => http_p = Some(addr),
+                "socks" | "socks5" => socks_p = Some(addr),
+                _ => {}
+            }
+        }
+    }
+    if let Some(a) = https_p.or(http_p) {
+        return Some(if a.contains("://") {
+            a.to_owned()
+        } else {
+            format!("http://{a}")
+        });
+    }
+    socks_p.map(|a| {
+        if a.contains("://") {
+            a.to_owned()
+        } else {
+            format!("socks5h://{a}")
+        }
+    })
+}
+
 fn build_curl_command(url: &str) -> Command {
     let mut cmd = Command::new(curl_binary());
+    apply_no_window(&mut cmd);
     cmd.args([
         "-fsSL",
         "--retry",
@@ -901,11 +1062,8 @@ fn build_curl_command(url: &str) -> Command {
         "--max-time",
         "300",
     ]);
-    if let Ok(proxy) = std::env::var("RUSTCRAFT_PROXY") {
-        let p = proxy.trim();
-        if !p.is_empty() {
-            cmd.args(["--proxy", p]);
-        }
+    if let Some(p) = detect_effective_proxy() {
+        cmd.args(["--proxy", p]);
     }
     cmd.arg(url);
     cmd
@@ -1405,4 +1563,45 @@ mod tests {
         assert!(plan.iter().any(|(is_m, _, dest)| *is_m && dest.ends_with("sounds/music/track_00.ogg")));
         assert!(plan.iter().any(|(is_m, _, dest)| !*is_m && dest.ends_with("sounds/ui_click/0.ogg")));
     }
+}
+
+
+/// Ensure `assets/blocks.json` exists by running Mojang's official data generator
+/// (`net.minecraft.data.Main --reports`) against `assets/server/server.jar` once when absent.
+/// Prevents Singleplayer / Vanilla 26.4.1 servers from rendering unknown block states as void.
+pub fn ensure_vanilla_blocks_json(assets_root: &Path) -> Option<PathBuf> {
+    let target = assets_root.join("blocks.json");
+    if target.is_file() && std::fs::metadata(&target).map(|m| m.len() > 100_000).unwrap_or(false) {
+        return Some(target);
+    }
+    let server_jar = assets_root.join("server").join("server.jar");
+    if !server_jar.is_file() {
+        return None;
+    }
+    let out_dir = assets_root.join("reports_gen");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let java_bin = std::env::var("RUSTCRAFT_JAVA_BIN").unwrap_or_else(|_| "java".to_owned());
+    println!("[assets] generating official Vanilla blocks.json from server.jar...");
+    let status = std::process::Command::new(&java_bin)
+        .current_dir(assets_root.join("server"))
+        .args([
+            "-DbundlerMainClass=net.minecraft.data.Main",
+            "-jar",
+            "server.jar",
+            "--reports",
+            "--output",
+            &out_dir.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.map(|s| s.success()).unwrap_or(false) {
+        let generated = out_dir.join("reports").join("blocks.json");
+        if generated.is_file() && std::fs::copy(&generated, &target).is_ok() {
+            println!("[assets] generated {}", target.display());
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return Some(target);
+        }
+    }
+    None
 }

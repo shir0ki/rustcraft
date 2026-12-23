@@ -18,10 +18,14 @@ pub enum CommandAction {
     ToggleMusic,
     ToggleFly,
     Respawn,
+    SetDimension(rc_world::dimension::Dimension),
     SaveWorld,
     LoadWorld,
     SetSunAngle(f32, &'static str),
     Teleport(f64, f64, f64),
+    Kill,
+    SetBlock(i32, i32, i32, String),
+    SetDifficulty(u8),
     Connect {
         host: String,
         port: u16,
@@ -44,7 +48,7 @@ pub fn parse_local_command(trimmed: &str) -> CommandAction {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     match parts.first().copied().unwrap_or("").to_ascii_lowercase().as_str() {
         "help" => CommandAction::ChatReply(
-            "CMDS: /SHADER | /UPSCALER [OFF|TAA|TSR|FSR|PERF] | /WEATHER | /GIVE | /GAMEMODE | /EFFECT | /TIME | /TP | /SAVE".to_owned(),
+            "CMDS: /SHADER | /UPSCALER | /WEATHER | /GIVE | /GAMEMODE | /EFFECT | /TIME | /TP | /KILL | /SETBLOCK | /DIFFICULTY | /SAVE".to_owned(),
         ),
         "upscaler" | "fsr" | "taa" | "tsr" | "dlss" => {
             let arg = parts.get(1).map(|s| s.to_ascii_lowercase());
@@ -118,6 +122,12 @@ pub fn parse_local_command(trimmed: &str) -> CommandAction {
         "music" => CommandAction::ToggleMusic,
         "fly" => CommandAction::ToggleFly,
         "respawn" => CommandAction::Respawn,
+        "dim" | "dimension" => match parts.get(1).copied().unwrap_or("").to_ascii_lowercase().as_str() {
+            "overworld" | "ow" | "0" => CommandAction::SetDimension(rc_world::dimension::Dimension::Overworld),
+            "nether" | "hell" | "1" => CommandAction::SetDimension(rc_world::dimension::Dimension::Nether),
+            "end" | "the_end" | "2" => CommandAction::SetDimension(rc_world::dimension::Dimension::TheEnd),
+            _ => CommandAction::ChatReply("USAGE: /DIM OVERWORLD|NETHER|END".to_owned()),
+        },
         "save" => CommandAction::SaveWorld,
         "load" => CommandAction::LoadWorld,
         "time" => match parts.get(1).copied().unwrap_or("").to_ascii_lowercase().as_str() {
@@ -127,7 +137,7 @@ pub fn parse_local_command(trimmed: &str) -> CommandAction {
             "night" => CommandAction::SetSunAngle(4.71, "NIGHT"),
             _ => CommandAction::ChatReply("USAGE: /TIME DAY|NOON|SUNSET|NIGHT".to_owned()),
         },
-        "tp" => {
+        "tp" | "teleport" => {
             if parts.len() >= 4 {
                 if let (Ok(x), Ok(y), Ok(z)) = (
                     parts[1].parse::<f64>(),
@@ -145,6 +155,26 @@ pub fn parse_local_command(trimmed: &str) -> CommandAction {
             }
             CommandAction::ChatReply("USAGE: /TP X Y Z".to_owned())
         }
+        "kill" => CommandAction::Kill,
+        "setblock" => {
+            if parts.len() >= 5 {
+                if let (Ok(x), Ok(y), Ok(z)) = (
+                    parts[1].parse::<i32>(),
+                    parts[2].parse::<i32>(),
+                    parts[3].parse::<i32>(),
+                ) {
+                    return CommandAction::SetBlock(x, y, z, parts[4].to_ascii_lowercase());
+                }
+            }
+            CommandAction::ChatReply("USAGE: /SETBLOCK X Y Z <BLOCK_ID>".to_owned())
+        }
+        "difficulty" => match parts.get(1).copied().unwrap_or("").to_ascii_lowercase().as_str() {
+            "peaceful" | "p" | "0" => CommandAction::SetDifficulty(0),
+            "easy" | "e" | "1" => CommandAction::SetDifficulty(1),
+            "normal" | "n" | "2" => CommandAction::SetDifficulty(2),
+            "hard" | "h" | "3" => CommandAction::SetDifficulty(3),
+            _ => CommandAction::ChatReply("USAGE: /DIFFICULTY PEACEFUL|EASY|NORMAL|HARD".to_owned()),
+        },
         "connect" => {
             if let Some(target) = parts.get(1) {
                 let (host, port) = parse_host_port(target);
@@ -183,6 +213,19 @@ mod tests {
         assert!(matches!(
             parse_local_command("/shader vanilla"),
             CommandAction::SelectShader(Some(ref id)) if id == "vanilla"
+        ));
+        assert!(matches!(parse_local_command("/kill"), CommandAction::Kill));
+        assert!(matches!(
+            parse_local_command("/teleport 1 64 -2"),
+            CommandAction::Teleport(1.0, 64.0, -2.0)
+        ));
+        assert!(matches!(
+            parse_local_command("/setblock 10 70 10 stone"),
+            CommandAction::SetBlock(10, 70, 10, ref id) if id == "stone"
+        ));
+        assert!(matches!(
+            parse_local_command("/difficulty hard"),
+            CommandAction::SetDifficulty(3)
         ));
     }
 }

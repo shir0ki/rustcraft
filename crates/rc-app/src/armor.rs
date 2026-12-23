@@ -65,13 +65,16 @@ impl ArmorTier {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub enum EnchantmentKind {
-    Sharpness,
-    Power,
-    Efficiency,
     Protection,
     FeatherFalling,
+    Sharpness,
+    Efficiency,
     Unbreaking,
+    Mending,
+    Power,
+    Looting,
 }
 
 impl EnchantmentKind {
@@ -83,6 +86,8 @@ impl EnchantmentKind {
             Self::Protection => "PROTECTION",
             Self::FeatherFalling => "FEATHER FALLING",
             Self::Unbreaking => "UNBREAKING",
+            Self::Mending => "MENDING",
+            Self::Looting => "LOOTING",
         }
     }
 
@@ -90,7 +95,8 @@ impl EnchantmentKind {
         match self {
             Self::Sharpness | Self::Power | Self::Efficiency => 5,
             Self::Protection | Self::FeatherFalling => 4,
-            Self::Unbreaking => 3,
+            Self::Unbreaking | Self::Looting => 3,
+            Self::Mending => 1,
         }
     }
 }
@@ -104,6 +110,8 @@ pub struct ArmorLoadout {
     pub protection: u8,
     pub feather_falling: u8,
     pub unbreaking: u8,
+    pub mending: u8,
+    pub looting: u8,
     rng: u64,
 }
 
@@ -115,20 +123,17 @@ impl Default for ArmorLoadout {
 
 impl ArmorLoadout {
     pub fn new() -> Self {
-        // Start with Iron Helmet + Iron Chestplate + Iron Boots (10 armor points)
+        // Start unarmored, matching Vanilla Survival.
         Self {
-            slots: [
-                Some(ArmorTier::Iron),
-                Some(ArmorTier::Iron),
-                None,
-                Some(ArmorTier::Iron),
-            ],
+            slots: [None, None, None, None],
             sharpness: 0,
             power: 0,
             efficiency: 0,
             protection: 0,
             feather_falling: 0,
             unbreaking: 0,
+            mending: 0,
+            looting: 0,
             rng: 0xE4C4_A471_5EED_CAFEu64,
         }
     }
@@ -143,8 +148,30 @@ impl ArmorLoadout {
             protection: 0,
             feather_falling: 0,
             unbreaking: 0,
+            mending: 0,
+            looting: 0,
             rng: 0xE4C4_A471_5EED_CAFEu64,
         }
+    }
+
+    /// Parse a vanilla armor item ID into its `(ArmorSlot, ArmorTier)`.
+    pub fn parse_item_id(id: &str) -> Option<(ArmorSlot, ArmorTier)> {
+        let (tier_str, slot_str) = id.split_once('_')?;
+        let tier = match tier_str {
+            "leather" => ArmorTier::Leather,
+            "iron" => ArmorTier::Iron,
+            "golden" => ArmorTier::Gold,
+            "diamond" => ArmorTier::Diamond,
+            _ => return None,
+        };
+        let slot = match slot_str {
+            "helmet" => ArmorSlot::Helmet,
+            "chestplate" => ArmorSlot::Chestplate,
+            "leggings" => ArmorSlot::Leggings,
+            "boots" => ArmorSlot::Boots,
+            _ => return None,
+        };
+        Some((slot, tier))
     }
 
     pub fn equip(&mut self, slot: ArmorSlot, tier: ArmorTier) {
@@ -188,12 +215,11 @@ impl ArmorLoadout {
             dmg *= 1.0 - eff_def / 25.0;
         }
         // Enchantment Protection Factor (EPF): capped at 20 -> up to 80% extra reduction
-        let mut epf = self.protection as f32 * 4.0;
+        let mut epf = self.protection as u16 * 4;
         if is_fall {
-            epf += self.feather_falling as f32 * 3.0;
+            epf += self.feather_falling as u16 * 3;
         }
-        let epf_clamped = epf.min(20.0);
-        dmg * (1.0 - epf_clamped * 0.04)
+        epf_damage_reduction(dmg, epf.min(20) as u8)
     }
 
     pub fn melee_bonus(&self) -> f32 {
@@ -213,7 +239,13 @@ impl ArmorLoadout {
     }
 
     pub fn mining_speed_mult(&self) -> f32 {
-        1.0 + self.efficiency as f32 * 0.25
+        if self.efficiency == 0 {
+            1.0
+        } else {
+            // Vanilla Efficiency adds (level^2 + 1) mining speed bonus.
+            let lvl = self.efficiency as f32;
+            1.0 + (lvl * lvl + 1.0) * 0.25
+        }
     }
 
     /// Roll a Vanilla enchantment at an Enchanting Table (costs 1 XP level).
@@ -221,8 +253,6 @@ impl ArmorLoadout {
         if *xp_level == 0 {
             return None;
         }
-        *xp_level -= 1;
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let pool = [
             EnchantmentKind::Sharpness,
             EnchantmentKind::Power,
@@ -230,8 +260,30 @@ impl ArmorLoadout {
             EnchantmentKind::Protection,
             EnchantmentKind::FeatherFalling,
             EnchantmentKind::Unbreaking,
+            EnchantmentKind::Looting,
         ];
-        let kind = pool[((self.rng >> 32) as usize) % pool.len()];
+        let available: Vec<EnchantmentKind> = pool
+            .into_iter()
+            .filter(|&k| {
+                let cur = match k {
+                    EnchantmentKind::Sharpness => self.sharpness,
+                    EnchantmentKind::Power => self.power,
+                    EnchantmentKind::Efficiency => self.efficiency,
+                    EnchantmentKind::Protection => self.protection,
+                    EnchantmentKind::FeatherFalling => self.feather_falling,
+                    EnchantmentKind::Unbreaking => self.unbreaking,
+                    EnchantmentKind::Looting => self.looting,
+                    EnchantmentKind::Mending => return false,
+                };
+                cur < k.max_level()
+            })
+            .collect();
+        if available.is_empty() {
+            return None;
+        }
+        *xp_level -= 1;
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let kind = available[((self.rng >> 32) as usize) % available.len()];
         let slot_ref = match kind {
             EnchantmentKind::Sharpness => &mut self.sharpness,
             EnchantmentKind::Power => &mut self.power,
@@ -239,11 +291,75 @@ impl ArmorLoadout {
             EnchantmentKind::Protection => &mut self.protection,
             EnchantmentKind::FeatherFalling => &mut self.feather_falling,
             EnchantmentKind::Unbreaking => &mut self.unbreaking,
+            EnchantmentKind::Looting => &mut self.looting,
+            EnchantmentKind::Mending => return None,
         };
         let next = (*slot_ref + 1).min(kind.max_level());
         *slot_ref = next;
         Some((kind, next))
     }
+}
+
+/// Lapis lazuli costs for Enchanting Table slots 1, 2, and 3.
+pub const ENCHANTING_LAPIS_COSTS: [u8; 3] = [1, 2, 3];
+
+/// Vanilla Enchantment Protection Factor (EPF) damage reduction.
+/// Caps `total_epf` at 20 for a maximum 80% reduction (`20 / 25.0`).
+pub fn epf_damage_reduction(damage: f32, total_epf: u8) -> f32 {
+    if !damage.is_finite() || damage <= 0.0 {
+        return 0.0;
+    }
+    damage * (1.0 - total_epf.min(20) as f32 / 25.0)
+}
+
+/// Bookshelf-scaled Enchanting Table offered levels `[slot_1, slot_2, slot_3]`.
+/// Caps `bookshelves` at 15 and the top slot at level 30.
+pub fn enchanting_slot_levels(bookshelves: u8, base_roll: u8) -> [u8; 3] {
+    let shelf = bookshelves.min(15) as u16;
+    let roll = base_roll.clamp(1, 8) as u16;
+    let base = roll + shelf / 2 + (shelf.saturating_mul(roll)) / 8;
+    let slot1 = (base / 3).max(1).min(30) as u8;
+    let slot2 = ((base * 2) / 3 + 1).max(1).min(30) as u8;
+    let slot3 = base.max(shelf * 2).min(30) as u8;
+    [slot1, slot2, slot3]
+}
+
+/// Vanilla Anvil repair/combine XP level cost calculator.
+/// Uses overflow-safe prior work penalty `(1u32 << n).saturating_sub(1)`.
+pub fn anvil_combine_cost(
+    prior_work_left: u32,
+    prior_work_right: u32,
+    base_cost: u32,
+    renamed: bool,
+    creative: bool,
+) -> Result<(u32, u32), &'static str> {
+    if base_cost == 0 && !renamed {
+        return Err("No operation");
+    }
+    let penalty = |n: u32| -> u32 {
+        if n >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << n).saturating_sub(1)
+        }
+    };
+    let total = base_cost
+        .saturating_add(u32::from(renamed))
+        .saturating_add(penalty(prior_work_left))
+        .saturating_add(penalty(prior_work_right));
+    let rename_only = base_cost == 0 && renamed && prior_work_right == 0;
+    if total >= 40 && !creative {
+        if rename_only {
+            return Ok((39, prior_work_left));
+        }
+        return Err("Too Expensive!");
+    }
+    let next_work = if rename_only {
+        prior_work_left
+    } else {
+        prior_work_left.max(prior_work_right).saturating_add(1)
+    };
+    Ok((total, next_work))
 }
 
 #[cfg(test)]
@@ -271,5 +387,34 @@ mod tests {
         let res = loadout.roll_enchant(&mut xp);
         assert!(res.is_some());
         assert_eq!(xp, 2);
+    }
+
+    #[test]
+    fn epf_caps_at_80_percent_and_enchantment_kinds_have_vanilla_max_levels() {
+        assert_eq!(EnchantmentKind::Mending.max_level(), 1);
+        assert_eq!(EnchantmentKind::Looting.max_level(), 3);
+        assert!((epf_damage_reduction(10.0, 20) - 2.0).abs() < 1e-4);
+        assert!((epf_damage_reduction(10.0, 25) - 2.0).abs() < 1e-4);
+        assert!((epf_damage_reduction(0.0, 20) - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn enchanting_slot_levels_cap_bookshelves_and_top_slot() {
+        assert_eq!(ENCHANTING_LAPIS_COSTS, [1, 2, 3]);
+        assert_eq!(enchanting_slot_levels(0, 1), [1, 1, 1]);
+        let at_15 = enchanting_slot_levels(15, 8);
+        let at_25 = enchanting_slot_levels(25, 8);
+        assert_eq!(at_15, at_25);
+        assert_eq!(at_15[2], 30);
+        assert!(at_15[0] <= at_15[1] && at_15[1] <= at_15[2]);
+    }
+
+    #[test]
+    fn anvil_combine_cost_handles_prior_work_too_expensive_and_overflow() {
+        assert_eq!(anvil_combine_cost(0, 0, 5, true, false), Ok((6, 1)));
+        assert_eq!(anvil_combine_cost(2, 1, 4, false, false), Ok((8, 3)));
+        assert_eq!(anvil_combine_cost(5, 3, 2, false, false), Err("Too Expensive!"));
+        assert_eq!(anvil_combine_cost(5, 3, 2, false, true), Ok((40, 6)));
+        assert_eq!(anvil_combine_cost(40, 0, 1, false, false), Err("Too Expensive!"));
     }
 }

@@ -206,10 +206,11 @@ fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) -> Result<(),
         return Err(ProtoError::Io("NBT skip depth exceeded".to_owned()));
     }
     let advance = |buf: &[u8], c: &mut usize, n: usize| -> Result<(), ProtoError> {
-        if *c + n > buf.len() {
+        let end = c.checked_add(n).ok_or(ProtoError::UnexpectedEof)?;
+        if end > buf.len() {
             return Err(ProtoError::UnexpectedEof);
         }
-        *c += n;
+        *c = end;
         Ok(())
     };
     match tag {
@@ -228,7 +229,11 @@ fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) -> Result<(),
         }
         TAG_LIST => {
             let elem_tag = read_u8(buf, c)?;
-            let n = read_i32_be(buf, c)?.max(0) as usize;
+            let n_i32 = read_i32_be(buf, c)?;
+            if n_i32 < 0 || (elem_tag == TAG_END && n_i32 > 0) || (n_i32 as usize) > buf.len().saturating_sub(*c) {
+                return Err(ProtoError::Io("invalid NBT list length".to_owned()));
+            }
+            let n = n_i32 as usize;
             for _ in 0..n {
                 skip_nbt_payload(buf, c, elem_tag, depth + 1)?;
             }
@@ -245,11 +250,13 @@ fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) -> Result<(),
         },
         TAG_INT_ARRAY => {
             let n = read_i32_be(buf, c)?.max(0) as usize;
-            advance(buf, c, n * 4)
+            let bytes = n.checked_mul(4).ok_or(ProtoError::UnexpectedEof)?;
+            advance(buf, c, bytes)
         }
         TAG_LONG_ARRAY => {
             let n = read_i32_be(buf, c)?.max(0) as usize;
-            advance(buf, c, n * 8)
+            let bytes = n.checked_mul(8).ok_or(ProtoError::UnexpectedEof)?;
+            advance(buf, c, bytes)
         }
         _ => Err(ProtoError::Io(format!("unknown NBT tag {tag}"))),
     }

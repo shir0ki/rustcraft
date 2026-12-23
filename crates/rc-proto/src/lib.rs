@@ -5,6 +5,9 @@
 
 pub mod chunk;
 pub mod conn;
+mod nbt;
+mod play_decode;
+mod play_send;
 pub mod crypto;
 pub mod lan_discovery;
 pub mod mojang_auth;
@@ -150,11 +153,11 @@ pub fn read_varlong(buf: &[u8], cursor: &mut usize) -> Result<i64, ProtoError> {
         }
         let byte = buf[*cursor];
         *cursor += 1;
-        result |= ((byte & 0x7F) as u64) << (7 * num_read);
-        num_read += 1;
-        if num_read > 10 {
+        if num_read >= 10 {
             return Err(ProtoError::VarIntTooLong);
         }
+        result |= ((byte & 0x7F) as u64) << (7 * num_read);
+        num_read += 1;
         if (byte & 0x80) == 0 {
             break;
         }
@@ -171,11 +174,11 @@ pub async fn read_varint_async<R: AsyncReadExt + Unpin>(reader: &mut R) -> Resul
             .read_u8()
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
-        result |= ((byte & 0x7F) as u32) << (7 * num_read);
-        num_read += 1;
-        if num_read > 5 {
+        if num_read >= 5 {
             return Err(ProtoError::VarIntTooLong);
         }
+        result |= ((byte & 0x7F) as u32) << (7 * num_read);
+        num_read += 1;
         if (byte & 0x80) == 0 {
             break;
         }
@@ -496,6 +499,8 @@ pub enum WorldEvent {
     BedrockChunkPublisher { x: i32, y: i32, z: i32, radius_blocks: u32 },
     CookieRequest { key: String },
     StoreCookie { key: String, payload: Vec<u8> },
+    CustomPayload { channel: String, data: Vec<u8> },
+    UpdateRecipes { property_set_count: usize, stonecutter_count: usize },
     Chat { message: String },
     Disconnect { reason: String },
 }

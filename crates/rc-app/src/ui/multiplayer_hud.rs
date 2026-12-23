@@ -12,7 +12,7 @@ use rc_proto::{BossBarAction, PlayerListDelta};
 
 use crate::renderer::HudVertex;
 use crate::ui::font::{draw_text_centered, draw_text_left, draw_text_right, push_rect};
-use crate::ui::theme::{ButtonStyle, UiTheme, push_themed_button};
+use crate::ui::theme::{ButtonStyle, UiTheme};
 use crate::ui::{UiAction, UiHitbox};
 
 #[derive(Clone, Debug)]
@@ -365,15 +365,16 @@ pub fn append_tab_player_list(
     let row_h = 0.050;
     let panel_w = (0.92 / safe_aspect).clamp(0.56, 0.92);
     let header_h = 0.064;
-    let panel_h = header_h + visible as f32 * row_h + 0.024;
+    let tab_hdr_h = if state.tab_header.trim().is_empty() { 0.0 } else { 0.044 };
+    let tab_ftr_h = if state.tab_footer.trim().is_empty() { 0.0 } else { 0.044 };
+    let panel_h = header_h + tab_hdr_h + visible as f32 * row_h + tab_ftr_h + 0.024;
     let x0 = -panel_w * 0.5;
     let x1 = panel_w * 0.5;
     let y1 = 0.88;
     let y0 = y1 - panel_h;
 
     if theme == crate::ui::theme::UiTheme::Java {
-        // Tight Vanilla Java header strip instead of an oversized monolithic container box
-        push_rect(out, x0, y1 - header_h + 0.004, x1, y1, [0.04, 0.04, 0.05, 0.56]);
+        push_rect(out, x0, y1 - header_h - tab_hdr_h + 0.004, x1, y1, [0.04, 0.04, 0.05, 0.56]);
     } else {
         push_rect(out, x0 - 0.005, y0 - 0.005, x1 + 0.005, y1 + 0.005, [0.02, 0.03, 0.05, 0.82]);
         push_rect(out, x0, y0, x1, y1, [0.06, 0.08, 0.11, 0.78]);
@@ -384,9 +385,20 @@ pub fn append_tab_player_list(
         None => format!("PLAYERS ({}) - LOCAL SESSION", rows.len()),
     };
     draw_text_centered(out, &title, 0.0, y1 - header_h * 0.5, 0.0050, safe_aspect, [0.95, 0.97, 1.0, 0.98]);
+    if tab_hdr_h > 0.0 {
+        draw_text_centered(
+            out,
+            state.tab_header.trim(),
+            0.0,
+            y1 - header_h - tab_hdr_h * 0.5,
+            0.0040,
+            safe_aspect,
+            [0.88, 0.90, 0.95, 0.96],
+        );
+    }
 
     for (idx, (name, ping, gm)) in rows.iter().take(visible).enumerate() {
-        let ry1 = y1 - header_h - idx as f32 * row_h;
+        let ry1 = y1 - header_h - tab_hdr_h - idx as f32 * row_h;
         let ry0 = ry1 - row_h + 0.006;
         let bg = if theme == crate::ui::theme::UiTheme::Java {
             [0.08, 0.08, 0.10, 0.56]
@@ -405,13 +417,29 @@ pub fn append_tab_player_list(
             _ => "",
         };
         let label = format!("{}{}", name.to_ascii_uppercase(), gm_tag);
-        draw_text_left(out, &label, x0 + 0.026, cy, 0.0046, safe_aspect, [0.94, 0.96, 1.0, 0.98]);
+        let name_col = if *gm == 3 {
+            [0.65, 0.65, 0.65, 0.65]
+        } else {
+            [0.94, 0.96, 1.0, 0.98]
+        };
+        draw_text_left(out, &label, x0 + 0.026, cy, 0.0046, safe_aspect, name_col);
 
         // Ping ms text + 5-bar Vanilla signal icon
         let ping_txt = format!("{ping}MS");
         let bars_x1 = x1 - 0.022;
         let bar_step = 0.008 / safe_aspect;
         let bar_w = 0.0055 / safe_aspect;
+        if let Some(score) = state.scoreboard.list_score(name) {
+            draw_text_right(
+                out,
+                &format!("{score}"),
+                bars_x1 - bar_step * 5.8 - 0.085 / safe_aspect,
+                cy,
+                0.0042,
+                safe_aspect,
+                [1.0, 0.85, 0.25, 0.98],
+            );
+        }
         let lit_bars = if *ping <= 0 {
             5
         } else if *ping < 150 {
@@ -452,43 +480,77 @@ pub fn append_tab_player_list(
             push_rect(out, bx0, ry0 + 0.008, bx0 + bar_w, ry0 + 0.008 + bh, col);
         }
     }
+
+    if tab_ftr_h > 0.0 {
+        let fy1 = y1 - header_h - tab_hdr_h - visible as f32 * row_h - 0.004;
+        let fy0 = fy1 - tab_ftr_h;
+        if theme == crate::ui::theme::UiTheme::Java {
+            push_rect(out, x0, fy0, x1, fy1, [0.04, 0.04, 0.05, 0.56]);
+        }
+        draw_text_centered(
+            out,
+            state.tab_footer.trim(),
+            0.0,
+            (fy0 + fy1) * 0.5,
+            0.0040,
+            safe_aspect,
+            [0.88, 0.90, 0.95, 0.96],
+        );
+    }
 }
 
-/// Classic Vanilla Crimson Death Screen ("YOU DIED!") with Respawn button.
+/// Classic Vanilla Crimson Death Screen ("你死了！") with official 9-slice Respawn & Title buttons.
+#[allow(clippy::too_many_arguments)]
 pub fn build_death_screen(
+    bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<crate::renderer::HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
     aspect: f32,
-    cursor_ndc: [f32; 2],
+    cursor_ndc: (f32, f32),
     xp_level: u32,
     theme: UiTheme,
-) -> (Vec<HudVertex>, Vec<UiHitbox>) {
-    let mut out = Vec::with_capacity(2048);
+    hud_sprites: &crate::inventory::HudSpriteTiles,
+) -> Vec<UiHitbox> {
     let mut hits = Vec::with_capacity(4);
     let safe_aspect = aspect.max(0.5);
+    let gp = crate::ui::theme::VANILLA_GUI_PX;
+    let px = gp / safe_aspect;
+    let py = gp;
+    let is_hov = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        cursor_ndc.0 >= x0 && cursor_ndc.0 <= x1 && cursor_ndc.1 >= y0 && cursor_ndc.1 <= y1
+    };
 
     // Translucent crimson vignette wash
-    push_rect(&mut out, -1.0, -1.0, 1.0, 1.0, [0.42, 0.04, 0.04, 0.62]);
+    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.42, 0.04, 0.04, 0.62]);
 
-    draw_text_centered(&mut out, "YOU DIED!", 0.004, 0.356, 0.019, safe_aspect, [0.06, 0.01, 0.01, 0.92]);
-    draw_text_centered(&mut out, "YOU DIED!", 0.0, 0.362, 0.019, safe_aspect, [0.98, 0.94, 0.94, 1.0]);
+    draw_text_centered(top_out, "你死了！", 0.004, 0.356, 0.014, safe_aspect, [0.06, 0.01, 0.01, 0.92]);
+    draw_text_centered(top_out, "你死了！", 0.0, 0.362, 0.014, safe_aspect, [0.98, 0.94, 0.94, 1.0]);
 
-    let score = format!("SCORE: {}", xp_level * 100);
-    draw_text_centered(&mut out, &score, 0.0, 0.21, 0.0070, safe_aspect, [0.98, 0.88, 0.36, 0.98]);
+    let score = format!("分数: {}", xp_level * 100);
+    draw_text_centered(top_out, &score, 0.0, 0.19, 0.0064, safe_aspect, [0.98, 0.88, 0.36, 0.98]);
 
-    let bw = 0.72;
-    let bh = 0.11;
+    let bw = 200.0 * px;
+    let bh = 20.0 * py;
     let x0 = -bw * 0.5;
     let x1 = bw * 0.5;
 
-    let r_y0 = -0.04;
-    let r_y1 = r_y0 + bh;
-    let mut top_dummy = Vec::new();
-    let _ = cursor_ndc;
-    push_themed_button(theme, &mut out, &mut top_dummy, &mut hits, x0, r_y0, x1, r_y1, "RESPAWN", ButtonStyle::Primary, safe_aspect, UiAction::Respawn);
+    let r_y0 = -0.06;
+    crate::ui::screens::push_vanilla_button_9slice(
+        theme, bg_out, tex_out, top_out, &mut hits,
+        x0, r_y0, x1, r_y0 + bh,
+        "重生", ButtonStyle::Normal, safe_aspect,
+        is_hov(x0, r_y0, x1, r_y0 + bh),
+        hud_sprites, UiAction::Respawn,
+    );
 
-    let t_y0 = -0.20;
-    let t_y1 = t_y0 + bh;
-    push_themed_button(theme, &mut out, &mut top_dummy, &mut hits, x0, t_y0, x1, t_y1, "TITLE SCREEN", ButtonStyle::Danger, safe_aspect, UiAction::OpenMainMenu);
-    out.extend(top_dummy);
+    let t_y0 = r_y0 - bh - 6.0 * py;
+    crate::ui::screens::push_vanilla_button_9slice(
+        theme, bg_out, tex_out, top_out, &mut hits,
+        x0, t_y0, x1, t_y0 + bh,
+        "标题画面", ButtonStyle::Normal, safe_aspect,
+        is_hov(x0, t_y0, x1, t_y0 + bh),
+        hud_sprites, UiAction::OpenMainMenu,
+    );
 
-    (out, hits)
+    hits
 }

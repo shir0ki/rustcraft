@@ -10,6 +10,21 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static HIGH_CONTRAST_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Set 1.19.4 Accessibility High Contrast UI theme mode (applied across buttons & panels).
+pub fn set_high_contrast(enabled: bool) {
+    HIGH_CONTRAST_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns true when 1.19.4 Accessibility High Contrast UI theme is active.
+pub fn is_high_contrast() -> bool {
+    HIGH_CONTRAST_MODE.load(Ordering::Relaxed)
+}
+
+
 use crate::renderer::HudVertex;
 use crate::ui::font::{draw_text_fitted_centered, draw_text_fitted_left, push_rect};
 use crate::ui::{UiAction, UiHitbox};
@@ -76,6 +91,7 @@ pub enum ButtonStyle {
     Normal,
     Primary,
     Danger,
+    Disabled,
 }
 
 /// Simple deterministic hash for authentic pixel-art stone/dirt dithering.
@@ -247,8 +263,19 @@ pub fn push_themed_button_ex(
 
     match theme {
         UiTheme::Java => {
-            // 1. Crisp 1px outer border (#000000 normal, #FFFFFF hovered)
-            let rim = if hovered {
+            let disabled = style == ButtonStyle::Disabled;
+            let active_hover = hovered && !disabled;
+            let hc = is_high_contrast();
+            // 1. Crisp 1px outer border (#000000 normal, #FFFFFF hovered; High Contrast: cyan/yellow)
+            let rim = if hc {
+                if disabled {
+                    [0.36, 0.36, 0.38, 0.98]
+                } else if active_hover {
+                    [1.0, 1.0, 0.0, 1.0]
+                } else {
+                    [0.0, 0.95, 1.0, 1.0]
+                }
+            } else if active_hover {
                 [1.0, 1.0, 1.0, 1.0]
             } else {
                 [0.0, 0.0, 0.0, 0.99]
@@ -259,15 +286,25 @@ pub fn push_themed_button_ex(
             let ix1 = x1 - px;
             let iy1 = y1 - py;
 
-            let (shadow_c, hi_c, face_c, grain_hi, grain_lo, grain_deep) = if hovered {
-                // Authentic Vanilla blue-tinted hover stone
+            let (shadow_c, hi_c, face_c, grain_hi, grain_lo, grain_deep) = if disabled {
+                // Authentic Vanilla disabled dark stone button (#2D2D2F)
                 (
-                    [0.310, 0.355, 0.465, 0.99], // bottom/right shadow
-                    [0.745, 0.805, 0.940, 0.99], // top/left highlight
-                    [0.475, 0.530, 0.665, 0.99], // main blue-stone face
-                    [0.525, 0.580, 0.720, 0.50],
-                    [0.430, 0.485, 0.615, 0.50],
-                    [0.390, 0.440, 0.565, 0.40],
+                    [0.145, 0.145, 0.155, 0.98],
+                    [0.235, 0.235, 0.245, 0.98],
+                    [0.180, 0.180, 0.190, 0.98],
+                    [0.195, 0.195, 0.205, 0.40],
+                    [0.165, 0.165, 0.175, 0.40],
+                    [0.150, 0.150, 0.160, 0.35],
+                )
+            } else if active_hover {
+                // Latest 1.20.2–26.4.1 Vanilla `button_highlighted.png`: neutral stone gray + crisp 1px white outline (no old blue tint!)
+                (
+                    [0.325, 0.325, 0.330, 0.99], // bottom/right shadow
+                    [0.750, 0.750, 0.755, 0.99], // top/left highlight
+                    [0.485, 0.485, 0.490, 0.99], // neutral stone face
+                    [0.515, 0.515, 0.520, 0.55],
+                    [0.455, 0.455, 0.460, 0.55],
+                    [0.420, 0.420, 0.425, 0.42],
                 )
             } else {
                 // Authentic 26.3 stone button (#6E6E6E - #7B7B7B face, #B8B8B8 top/left, #4E4E4E bottom/right)
@@ -285,12 +322,16 @@ pub fn push_themed_button_ex(
             push_rect(bg_out, ix0, iy0, ix1, iy1, shadow_c);
             // 3. Top & left 1px bright highlight (#B8B8B8)
             push_rect(bg_out, ix0, iy0 + 2.0 * py, ix1 - 2.0 * px, iy1, hi_c);
-            // 4. Main stone face
+            // 4. Main stone face (High Contrast: pure black #000000 body)
             let fx0 = ix0 + px;
             let fy0 = iy0 + 2.0 * py;
             let fx1 = ix1 - 2.0 * px;
             let fy1 = iy1 - py;
-            push_rect(bg_out, fx0, fy0, fx1, fy1, face_c);
+            if hc {
+                push_rect(bg_out, ix0, iy0, ix1, iy1, [0.02, 0.02, 0.04, 0.98]);
+            } else {
+                push_rect(bg_out, fx0, fy0, fx1, fy1, face_c);
+            }
 
             // 5. Deterministic pixel-noise stone grain across button face
             let cols = (((fx1 - fx0) / (3.0 * px)).round() as usize).clamp(2, 64);
@@ -319,12 +360,16 @@ pub fn push_themed_button_ex(
                 let fh = ((y1 - y0) * 0.255).clamp(0.0046, 0.0074);
                 let sh_x = px * 0.85;
                 let sh_y = py * 0.85;
-                let text_col = if hovered {
+                let text_col = if disabled {
+                    [0.627, 0.627, 0.627, 0.94]
+                } else if active_hover {
                     [1.0, 1.0, 0.65, 1.0]
                 } else {
                     [0.98, 0.98, 0.98, 1.0]
                 };
-                let shadow_txt = if hovered {
+                let shadow_txt = if disabled {
+                    [0.12, 0.12, 0.12, 0.85]
+                } else if active_hover {
                     [0.24, 0.24, 0.14, 0.98]
                 } else {
                     [0.247, 0.247, 0.247, 0.98]
@@ -367,6 +412,13 @@ pub fn push_themed_button_ex(
                     [0.14, 0.05, 0.05, 0.98],
                     [1.0, 0.97, 0.97, 1.0],
                 ),
+                ButtonStyle::Disabled => (
+                    [0.42, 0.43, 0.45, 0.86],
+                    [0.50, 0.51, 0.53, 0.86],
+                    [0.24, 0.25, 0.27, 0.90],
+                    [0.14, 0.14, 0.15, 0.92],
+                    [0.66, 0.67, 0.70, 0.90],
+                ),
                 ButtonStyle::Normal => (
                     [0.816, 0.820, 0.831, 0.98],
                     [0.945, 0.949, 0.957, 0.99],
@@ -402,7 +454,9 @@ pub fn push_themed_button_ex(
         }
     }
 
-    hitboxes.push(UiHitbox { x0, y0, x1, y1, action });
+    if style != ButtonStyle::Disabled {
+        hitboxes.push(UiHitbox { x0, y0, x1, y1, action });
+    }
 }
 
 /// Renders Minecraft Java 26.3's pure-black `#000000` `200×20` search input box
@@ -510,10 +564,11 @@ pub fn push_mc_panel_9slice(
     let px = gui_px / safe_aspect;
     let py = gui_px;
 
-    let black = [0.0, 0.0, 0.0, 0.99];
-    let white = [1.0, 1.0, 1.0, 0.99];
-    let shadow = [0.333, 0.333, 0.333, 0.99]; // #555555
-    let face = [0.776, 0.776, 0.776, 0.99]; // #C6C6C6
+    let hc = is_high_contrast();
+    let black = if hc { [1.0, 1.0, 0.0, 0.99] } else { [0.0, 0.0, 0.0, 0.99] };
+    let white = if hc { [0.0, 0.95, 1.0, 0.99] } else { [1.0, 1.0, 1.0, 0.99] };
+    let shadow = if hc { [0.18, 0.22, 0.28, 0.99] } else { [0.333, 0.333, 0.333, 0.99] };
+    let face = if hc { [0.05, 0.05, 0.07, 0.99] } else { [0.776, 0.776, 0.776, 0.99] };
 
     // Outer notched black silhouette (2px pixel-rounded corners)
     push_rect(bg_out, x0 + 2.0 * px, y0, x1 - 2.0 * px, y1, black);
@@ -734,56 +789,108 @@ pub fn push_mc_hotbar(
     let bar_h = 22.0 * py;
     let bar_x0 = -bar_w * 0.5;
     let bar_x1 = bar_w * 0.5;
-    let bar_y0 = -1.0 + 2.0 * py;
+    let bar_y0 = -1.0 + 1.0 * py;
     let bar_y1 = bar_y0 + bar_h;
 
-    // 1. Outer 1px black frame
-    push_rect(bg_out, bar_x0, bar_y0, bar_x1, bar_y1, [0.0, 0.0, 0.0, 0.86]);
-    // 2. Classic stone-grey 1px bevel frame around the 9 slots
-    push_rect(bg_out, bar_x0 + px, bar_y0 + py, bar_x1 - px, bar_y1 - py, [0.38, 0.38, 0.40, 0.84]);
-    push_rect(bg_out, bar_x0 + px, bar_y1 - 2.0 * py, bar_x1 - px, bar_y1 - py, [0.60, 0.60, 0.62, 0.86]);
-
-    // 3. 9 contiguous 20x20 slots (semi-transparent black interior)
+    // 1. Authentic Vanilla translucent dark hotbar backdrop (world subtly visible through slots!)
     let slot_step = 20.0 * px;
+    // Outer 1px dark rim
+    push_rect(bg_out, bar_x0, bar_y1 - py, bar_x1, bar_y1, [0.05, 0.05, 0.06, 0.78]);
+    push_rect(bg_out, bar_x0, bar_y0, bar_x1, bar_y0 + py, [0.05, 0.05, 0.06, 0.78]);
+    push_rect(bg_out, bar_x0, bar_y0, bar_x0 + px, bar_y1, [0.05, 0.05, 0.06, 0.78]);
+    push_rect(bg_out, bar_x1 - px, bar_y0, bar_x1, bar_y1, [0.05, 0.05, 0.06, 0.78]);
+    // Inner subtle metallic bevel ring
+    push_rect(bg_out, bar_x0 + px, bar_y1 - 2.0 * py, bar_x1 - px, bar_y1 - py, [0.56, 0.56, 0.58, 0.72]);
+    push_rect(bg_out, bar_x0 + px, bar_y0 + py, bar_x1 - px, bar_y0 + 2.0 * py, [0.34, 0.34, 0.36, 0.74]);
+    push_rect(bg_out, bar_x0 + px, bar_y0 + py, bar_x0 + 2.0 * px, bar_y1 - py, [0.50, 0.50, 0.52, 0.72]);
+    push_rect(bg_out, bar_x1 - 2.0 * px, bar_y0 + py, bar_x1 - px, bar_y1 - py, [0.38, 0.38, 0.40, 0.74]);
+
+    // 2. 9 contiguous 20x20 slots (translucent dark interior + thin 1px slot dividers)
     for i in 0..9 {
         let sx0 = bar_x0 + px + i as f32 * slot_step;
         let sx1 = sx0 + slot_step;
         let sy0 = bar_y0 + py;
         let sy1 = bar_y1 - py;
-        push_rect(bg_out, sx0 + px, sy0 + py, sx1 - px, sy1 - py, [0.08, 0.08, 0.09, 0.72]);
+        push_rect(bg_out, sx0 + px, sy0 + py, sx1 - px, sy1 - py, [0.07, 0.07, 0.08, 0.46]);
         if i > 0 {
-            push_rect(bg_out, sx0, sy0, sx0 + px, sy1, [0.04, 0.04, 0.05, 0.84]);
+            push_rect(bg_out, sx0, sy0 + py, sx0 + px, sy1 - py, [0.44, 0.44, 0.46, 0.68]);
         }
     }
 
-    // 4. Iconic 24×24 bright silver-white 3D-bevelled active slot selector protruding 1px outside hotbar!
+    // 3. Iconic 24×24 thick 3D silver-white metallic active slot selector protruding 1px outside hotbar
     let sel = selected_slot.min(8);
     let sel_x0 = bar_x0 - px + sel as f32 * slot_step;
     let sel_x1 = sel_x0 + 24.0 * px;
     let sel_y0 = bar_y0 - py;
     let sel_y1 = bar_y1 + py;
 
-    let frame_outer = [0.06, 0.06, 0.07, 0.96];
-    let frame_bright = [0.95, 0.95, 0.96, 0.99];
-    let frame_mid = [0.74, 0.74, 0.76, 0.98];
-    let frame_dark = [0.36, 0.36, 0.38, 0.98];
+    let frame_outer = [0.04, 0.04, 0.05, 0.95];
+    let frame_hi = [0.96, 0.96, 0.97, 0.99];
+    let frame_mid = [0.78, 0.79, 0.81, 0.98];
+    let frame_sh = [0.46, 0.47, 0.49, 0.98];
 
-    // Top bar (3px thick)
-    push_rect(top_out, sel_x0, sel_y1 - 3.0 * py, sel_x1, sel_y1, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y1 - 2.0 * py, sel_x1 - px, sel_y1 - py, frame_bright);
-    // Bottom bar (3px thick)
-    push_rect(top_out, sel_x0, sel_y0, sel_x1, sel_y0 + 3.0 * py, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 2.0 * py, frame_mid);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 1.5 * py, frame_dark);
-    // Left bar (3px thick)
-    push_rect(top_out, sel_x0, sel_y0, sel_x0 + 3.0 * px, sel_y1, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x0 + 2.0 * px, sel_y1 - py, frame_bright);
-    // Right bar (3px thick)
-    push_rect(top_out, sel_x1 - 3.0 * px, sel_y0, sel_x1, sel_y1, frame_outer);
-    push_rect(top_out, sel_x1 - 2.0 * px, sel_y0 + py, sel_x1 - px, sel_y1 - py, frame_mid);
+    // Top 4px border
+    push_rect(top_out, sel_x0, sel_y1 - 4.0 * py, sel_x1, sel_y1, frame_outer);
+    push_rect(top_out, sel_x0 + px, sel_y1 - 3.0 * py, sel_x1 - px, sel_y1 - py, frame_mid);
+    push_rect(top_out, sel_x0 + px, sel_y1 - 2.0 * py, sel_x1 - px, sel_y1 - py, frame_hi);
+    // Bottom 4px border
+    push_rect(top_out, sel_x0, sel_y0, sel_x1, sel_y0 + 4.0 * py, frame_outer);
+    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 3.0 * py, frame_mid);
+    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 2.0 * py, frame_sh);
+    // Left 4px border
+    push_rect(top_out, sel_x0, sel_y0, sel_x0 + 4.0 * px, sel_y1, frame_outer);
+    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x0 + 3.0 * px, sel_y1 - py, frame_mid);
+    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x0 + 2.0 * px, sel_y1 - py, frame_hi);
+    // Right 4px border
+    push_rect(top_out, sel_x1 - 4.0 * px, sel_y0, sel_x1, sel_y1, frame_outer);
+    push_rect(top_out, sel_x1 - 3.0 * px, sel_y0 + py, sel_x1 - px, sel_y1 - py, frame_mid);
+    push_rect(top_out, sel_x1 - 2.0 * px, sel_y0 + py, sel_x1 - px, sel_y1 - py, frame_sh);
 
     (bar_x0, bar_x1, bar_y0, bar_y1, slot_step, 20.0 * py)
 }
+
+/// Authentic Vanilla Creative Inventory recessed `#8B8B8B` scrollbar track + `#C6C6C6` beveled knob.
+pub fn push_mc_creative_scrollbar(
+    out: &mut Vec<HudVertex>,
+    x0: f32,
+    y0: f32,
+    y1: f32,
+    scroll_frac: f32,
+    gp: f32,
+    aspect: f32,
+) {
+    let safe_aspect = aspect.max(0.5);
+    let px = gp / safe_aspect;
+    let py = gp;
+    let w = 12.0 * px;
+    let x1 = x0 + w;
+
+    // Recessed #8B8B8B track (matches slot interior!)
+    push_rect(out, x0, y0, x1, y1, [0.545, 0.545, 0.545, 1.0]);
+    push_rect(out, x0, y1 - py, x1, y1, [0.216, 0.216, 0.216, 1.0]);
+    push_rect(out, x0, y0, x0 + px, y1, [0.216, 0.216, 0.216, 1.0]);
+    push_rect(out, x0, y0, x1, y0 + py, [1.0, 1.0, 1.0, 1.0]);
+    push_rect(out, x1 - px, y0, x1, y1, [1.0, 1.0, 1.0, 1.0]);
+
+    // Classic 12x15 beveled #C6C6C6 thumb with horizontal grip lines
+    let thumb_h = (15.0 * py).min((y1 - y0) * 0.35);
+    let track_span = ((y1 - y0) - 2.0 * py - thumb_h).max(0.0);
+    let ty1 = (y1 - py) - track_span * scroll_frac.clamp(0.0, 1.0);
+    let ty0 = ty1 - thumb_h;
+    let tx0 = x0 + px;
+    let tx1 = x1 - px;
+    push_rect(out, tx0, ty0, tx1, ty1, [0.776, 0.776, 0.776, 1.0]);
+    push_rect(out, tx0, ty1 - py, tx1, ty1, [1.0, 1.0, 1.0, 1.0]);
+    push_rect(out, tx0, ty0, tx0 + px, ty1, [1.0, 1.0, 1.0, 1.0]);
+    push_rect(out, tx0, ty0, tx1, ty0 + py, [0.333, 0.333, 0.333, 1.0]);
+    push_rect(out, tx1 - px, ty0, tx1, ty1, [0.333, 0.333, 0.333, 1.0]);
+    // 3 subtle grip lines
+    for g in 0..3 {
+        let gy = ty0 + (4.0 + g as f32 * 3.0) * py;
+        push_rect(out, tx0 + 2.0 * px, gy, tx1 - 2.0 * px, gy + py, [0.46, 0.46, 0.46, 1.0]);
+    }
+}
+
 
 /// Draw a themed modal panel frame (Java `#C6C6C6` 9-slice vs. Bedrock dark OreUI card).
 pub fn push_themed_panel(

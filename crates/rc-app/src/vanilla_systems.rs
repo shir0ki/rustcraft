@@ -227,14 +227,30 @@ impl WorldBorderState {
 
 pub struct FrameTimeGraph {
     samples_ms: VecDeque<f32>,
+    net_ping_ms: VecDeque<f32>,
+    pub world_ms: f32,
+    pub mesh_ms: f32,
+    pub sim_ms: f32,
+    pub ui_ms: f32,
     pub visible: bool,
+    /// 1.20.2 `F3 + 1` Profiler / Frame Breakdown Chart
+    pub show_pie: bool,
+    /// 1.20.2 `F3 + 3` Network Ping & Bandwidth Chart
+    pub show_net: bool,
 }
 
 impl Default for FrameTimeGraph {
     fn default() -> Self {
         Self {
             samples_ms: VecDeque::with_capacity(128),
+            net_ping_ms: VecDeque::with_capacity(128),
+            world_ms: 0.0,
+            mesh_ms: 0.0,
+            sim_ms: 0.0,
+            ui_ms: 0.0,
             visible: false,
+            show_pie: false,
+            show_net: false,
         }
     }
 }
@@ -248,46 +264,136 @@ impl FrameTimeGraph {
         self.samples_ms.push_back(ms);
     }
 
-    /// Render classic Vanilla Java `F3 + 2` bottom-left frame-time bar chart.
-    pub fn append_hud(&self, out: &mut Vec<HudVertex>, aspect: f32) {
-        if !self.visible || self.samples_ms.is_empty() {
-            return;
-        }
-        let safe_aspect = aspect.max(0.5);
-        let x0 = -0.97;
-        let y0 = -0.97;
-        let w = 0.62;
-        let h = 0.24;
-        push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.72]);
-        // 60 FPS (16.6ms) reference line
-        let line_60_y = y0 + (16.67 / 50.0) * h;
-        push_rect(out, x0, line_60_y, x0 + w, line_60_y + 0.003, [0.45, 0.90, 0.45, 0.65]);
+    pub fn push_breakdown(&mut self, world_ms: f32, mesh_ms: f32, sim_ms: f32, ui_ms: f32) {
+        self.world_ms = world_ms.max(0.0);
+        self.mesh_ms = mesh_ms.max(0.0);
+        self.sim_ms = sim_ms.max(0.0);
+        self.ui_ms = ui_ms.max(0.0);
+    }
 
-        let bar_w = w / 120.0;
-        let mut sum = 0.0f32;
-        for (i, &ms) in self.samples_ms.iter().enumerate() {
-            sum += ms;
-            let frac = (ms / 50.0).clamp(0.02, 1.0);
-            let col = if ms <= 16.7 {
-                [0.24, 0.88, 0.34, 0.92]
-            } else if ms <= 33.3 {
-                [0.95, 0.82, 0.20, 0.92]
-            } else {
-                [0.92, 0.22, 0.20, 0.95]
-            };
-            let bx0 = x0 + i as f32 * bar_w;
-            push_rect(out, bx0, y0, bx0 + bar_w * 0.92, y0 + frac * h, col);
+    pub fn push_ping(&mut self, ping_ms: f32) {
+        let clamped = ping_ms.clamp(0.0, 500.0);
+        if self.net_ping_ms.len() >= 120 {
+            self.net_ping_ms.pop_front();
         }
-        let avg = sum / self.samples_ms.len() as f32;
-        draw_text_left(
-            out,
-            &format!("F3+2 AVG {avg:.1}MS ({:.0} FPS)", 1000.0 / avg.max(0.1)),
-            x0 + 0.01,
-            y0 + h + 0.018,
-            0.0040,
-            safe_aspect,
-            [0.92, 0.96, 0.98, 0.96],
-        );
+        self.net_ping_ms.push_back(clamped);
+    }
+
+    /// Render Vanilla Java 1.20.2+ debug charts: `F3+2` FPS/Frame-time, `F3+1` Profiler Breakdown, `F3+3` Net Ping.
+    pub fn append_hud(&self, out: &mut Vec<HudVertex>, aspect: f32) {
+        let safe_aspect = aspect.max(0.5);
+        // F3+2: Bottom-left FPS & frame-time bar chart
+        if self.visible && !self.samples_ms.is_empty() {
+            let x0 = -0.97;
+            let y0 = -0.97;
+            let w = 0.62;
+            let h = 0.24;
+            push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.72]);
+            let line_60_y = y0 + (16.67 / 50.0) * h;
+            push_rect(out, x0, line_60_y, x0 + w, line_60_y + 0.003, [0.45, 0.90, 0.45, 0.65]);
+
+            let bar_w = w / 120.0;
+            let mut sum = 0.0f32;
+            for (i, &ms) in self.samples_ms.iter().enumerate() {
+                sum += ms;
+                let frac = (ms / 50.0).clamp(0.02, 1.0);
+                let col = if ms <= 16.7 {
+                    [0.24, 0.88, 0.34, 0.92]
+                } else if ms <= 33.3 {
+                    [0.95, 0.82, 0.20, 0.92]
+                } else {
+                    [0.92, 0.22, 0.20, 0.95]
+                };
+                let bx0 = x0 + i as f32 * bar_w;
+                push_rect(out, bx0, y0, bx0 + bar_w * 0.92, y0 + frac * h, col);
+            }
+            let avg = sum / self.samples_ms.len() as f32;
+            draw_text_left(
+                out,
+                &format!("F3+2 AVG {avg:.1}MS ({:.0} FPS)", 1000.0 / avg.max(0.1)),
+                x0 + 0.01,
+                y0 + h + 0.018,
+                0.0040,
+                safe_aspect,
+                [0.92, 0.96, 0.98, 0.96],
+            );
+        }
+
+        // F3+1: Bottom-right Profiler Breakdown chart (1.20.2+)
+        if self.show_pie {
+            let w = 0.56;
+            let h = 0.22;
+            let x0 = 0.97 - w;
+            let y0 = if self.show_net { -0.69 } else { -0.97 };
+            push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.78]);
+            draw_text_left(out, "F3+1 PROFILER [root.tick]", x0 + 0.012, y0 + h - 0.026, 0.0038, safe_aspect, [0.95, 0.97, 1.0, 0.96]);
+            let total_ms = self.world_ms + self.mesh_ms + self.sim_ms + self.ui_ms;
+            let (fw, fm, fs, fu) = if total_ms > 0.001 {
+                (
+                    self.world_ms / total_ms,
+                    self.mesh_ms / total_ms,
+                    self.sim_ms / total_ms,
+                    self.ui_ms / total_ms,
+                )
+            } else {
+                (0.54, 0.22, 0.14, 0.10)
+            };
+            let slices: [(&str, f32, [f32; 4]); 4] = [
+                ("WORLD RENDER", fw, [0.28, 0.78, 0.42, 0.92]),
+                ("CHUNK MESH",   fm, [0.30, 0.62, 0.95, 0.92]),
+                ("ENTITIES/AI",  fs, [0.95, 0.72, 0.22, 0.92]),
+                ("HUD & UI",     fu, [0.85, 0.36, 0.78, 0.92]),
+            ];
+            let bar_x0 = x0 + 0.014;
+            let bar_w = w - 0.028;
+            let bar_y0 = y0 + h - 0.072;
+            let mut cx = bar_x0;
+            for &(_, frac, col) in &slices {
+                let sw = bar_w * frac;
+                push_rect(out, cx, bar_y0, cx + sw, bar_y0 + 0.024, col);
+                cx += sw;
+            }
+            for (idx, &(label, frac, col)) in slices.iter().enumerate() {
+                let ly = bar_y0 - 0.026 - idx as f32 * 0.028;
+                push_rect(out, bar_x0, ly - 0.008, bar_x0 + 0.016, ly + 0.008, col);
+                draw_text_left(out, &format!("{label} {:.0}%", frac * 100.0), bar_x0 + 0.026, ly, 0.0034, safe_aspect, [0.90, 0.93, 0.96, 0.94]);
+            }
+        }
+
+        // F3+3: Bottom-right Network Ping & Bandwidth chart (1.20.2+)
+        if self.show_net {
+            let w = 0.56;
+            let h = 0.22;
+            let x0 = 0.97 - w;
+            let y0 = -0.97;
+            push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.76]);
+            let bar_w = w / 120.0;
+            let mut sum = 0.0f32;
+            let count = self.net_ping_ms.len().max(1);
+            for (i, &pms) in self.net_ping_ms.iter().enumerate() {
+                sum += pms;
+                let frac = (pms / 250.0).clamp(0.03, 1.0);
+                let col = if pms <= 60.0 {
+                    [0.24, 0.85, 0.92, 0.92]
+                } else if pms <= 150.0 {
+                    [0.95, 0.80, 0.24, 0.92]
+                } else {
+                    [0.94, 0.26, 0.24, 0.95]
+                };
+                let bx0 = x0 + i as f32 * bar_w;
+                push_rect(out, bx0, y0, bx0 + bar_w * 0.92, y0 + frac * h, col);
+            }
+            let avg_ping = if self.net_ping_ms.is_empty() { 0.0 } else { sum / count as f32 };
+            draw_text_left(
+                out,
+                &format!("F3+3 PING {avg_ping:.0}MS (NET)"),
+                x0 + 0.01,
+                y0 + h + 0.018,
+                0.0040,
+                safe_aspect,
+                [0.72, 0.95, 1.0, 0.96],
+            );
+        }
     }
 }
 
@@ -432,6 +538,153 @@ impl SoundMixerConfig {
     }
 }
 
+// ─────────────────────────── 5. Vanilla Villager Trading ───────────────────────────
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VillagerProfession {
+    Farmer,
+    Librarian,
+    Armorer,
+    Weaponsmith,
+    Cleric,
+    Cartographer,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum VillagerLevel {
+    Novice,
+    Apprentice,
+    Journeyman,
+    Expert,
+    Master,
+}
+
+impl VillagerLevel {
+    pub fn min_xp(self) -> u32 {
+        match self {
+            Self::Novice => 0,
+            Self::Apprentice => 10,
+            Self::Journeyman => 70,
+            Self::Expert => 150,
+            Self::Master => 250,
+        }
+    }
+
+    pub fn from_xp(xp: u32) -> Self {
+        match xp {
+            0..=9 => Self::Novice,
+            10..=69 => Self::Apprentice,
+            70..=149 => Self::Journeyman,
+            150..=249 => Self::Expert,
+            _ => Self::Master,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Novice => "NOVICE",
+            Self::Apprentice => "APPRENTICE",
+            Self::Journeyman => "JOURNEYMAN",
+            Self::Expert => "EXPERT",
+            Self::Master => "MASTER",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TradeOffer {
+    pub cost_item: &'static str,
+    pub cost_count: u8,
+    pub result_item: &'static str,
+    pub result_count: u8,
+    pub uses: u32,
+    pub max_uses: u32,
+    pub demand: i32,
+    pub xp_reward: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct VillagerTrader {
+    pub profession: VillagerProfession,
+    pub xp: u32,
+    pub level: VillagerLevel,
+    pub offers: Vec<TradeOffer>,
+    pub restocks_today: u8,
+}
+
+impl VillagerTrader {
+    pub const MAX_RESTOCKS_PER_DAY: u8 = 2;
+
+    pub fn new(profession: VillagerProfession, offers: Vec<TradeOffer>) -> Self {
+        Self {
+            profession,
+            xp: 0,
+            level: VillagerLevel::Novice,
+            offers,
+            restocks_today: 0,
+        }
+    }
+
+    /// Canonical singleplayer local trader backed by the 6 UI trade offers in `VILLAGER_TRADES`.
+    pub fn default_local_trader() -> Self {
+        Self::new(
+            VillagerProfession::Farmer,
+            vec![
+                TradeOffer { cost_item: "wheat", cost_count: 15, result_item: "emerald", result_count: 1, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
+                TradeOffer { cost_item: "coal", cost_count: 15, result_item: "emerald", result_count: 1, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
+                TradeOffer { cost_item: "emerald", cost_count: 1, result_item: "bread", result_count: 4, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
+                TradeOffer { cost_item: "emerald", cost_count: 3, result_item: "iron_pickaxe", result_count: 1, uses: 0, max_uses: 12, demand: 0, xp_reward: 5 },
+                TradeOffer { cost_item: "emerald", cost_count: 5, result_item: "ender_pearl", result_count: 1, uses: 0, max_uses: 12, demand: 0, xp_reward: 10 },
+                TradeOffer { cost_item: "emerald", cost_count: 8, result_item: "totem_of_undying", result_count: 1, uses: 0, max_uses: 3, demand: 0, xp_reward: 30 },
+            ],
+        )
+    }
+
+    pub fn effective_cost(&self, offer_idx: usize, hero_of_village_level: u8) -> Option<u8> {
+        let offer = self.offers.get(offer_idx)?;
+        let base = offer.cost_count as i32;
+        let demand_adj = (offer.demand as f32 * offer.cost_count as f32 * 0.05).floor() as i32;
+        let hero_discount = if hero_of_village_level > 0 {
+            let pct = (0.30 + 0.0625 * (hero_of_village_level - 1) as f32).min(1.0);
+            ((pct * offer.cost_count as f32).floor() as i32).max(1)
+        } else {
+            0
+        };
+        Some(base.saturating_add(demand_adj).saturating_sub(hero_discount).clamp(1, 64) as u8)
+    }
+
+    pub fn execute_trade(&mut self, offer_idx: usize) -> Option<(&'static str, u8)> {
+        let offer = self.offers.get_mut(offer_idx)?;
+        if offer.uses >= offer.max_uses {
+            return None;
+        }
+        offer.uses += 1;
+        let xp_gain = offer.xp_reward;
+        let result = (offer.result_item, offer.result_count);
+        self.xp = self.xp.saturating_add(xp_gain);
+        self.level = VillagerLevel::from_xp(self.xp);
+        Some(result)
+    }
+
+    pub fn restock(&mut self) -> bool {
+        if self.restocks_today >= Self::MAX_RESTOCKS_PER_DAY {
+            return false;
+        }
+        for offer in &mut self.offers {
+            let unused = i64::from(offer.max_uses.saturating_sub(offer.uses));
+            let next_demand = i64::from(offer.demand) + i64::from(offer.uses) - unused;
+            offer.demand = next_demand.clamp(0, i64::from(i32::MAX)) as i32;
+            offer.uses = 0;
+        }
+        self.restocks_today += 1;
+        true
+    }
+
+    pub fn reset_daily_restocks(&mut self) {
+        self.restocks_today = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,9 +707,61 @@ mod tests {
     }
 
     #[test]
+    fn debug_charts_f3_1_2_3_emit_hud_vertices() {
+        let mut g = FrameTimeGraph::default();
+        g.push_dt(0.016);
+        g.push_ping(42.0);
+        g.visible = true;
+        g.show_pie = true;
+        g.show_net = true;
+        let mut verts = Vec::new();
+        g.append_hud(&mut verts, 16.0 / 9.0);
+        assert!(verts.len() > 60, "F3+1/2/3 charts should emit HUD geometry");
+    }
+
+    #[test]
     fn sound_mixer_3d_rolloff_decays_to_zero_at_16_blocks() {
         let mix = SoundMixerConfig::default();
         assert!((mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [0.0; 3], 1.0) - 1.0).abs() < 1e-4);
         assert_eq!(mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [20.0, 0.0, 0.0], 1.0), 0.0);
+    }
+
+    #[test]
+    fn villager_trading_levels_up_discounts_and_restocks_twice_per_day() {
+        assert_eq!(VillagerLevel::Novice.min_xp(), 0);
+        assert_eq!(VillagerLevel::Apprentice.min_xp(), 10);
+        assert_eq!(VillagerLevel::Journeyman.min_xp(), 70);
+        assert_eq!(VillagerLevel::Expert.min_xp(), 150);
+        assert_eq!(VillagerLevel::Master.min_xp(), 250);
+
+        let mut trader = VillagerTrader::new(
+            VillagerProfession::Farmer,
+            vec![TradeOffer {
+                cost_item: "wheat",
+                cost_count: 20,
+                result_item: "emerald",
+                result_count: 1,
+                uses: 0,
+                max_uses: 2,
+                demand: 0,
+                xp_reward: 5,
+            }],
+        );
+        assert_eq!(trader.effective_cost(0, 0), Some(20));
+        assert_eq!(trader.effective_cost(0, 1), Some(14));
+
+        assert_eq!(trader.execute_trade(0), Some(("emerald", 1)));
+        assert_eq!(trader.level, VillagerLevel::Novice);
+        assert_eq!(trader.execute_trade(0), Some(("emerald", 1)));
+        assert_eq!(trader.xp, 10);
+        assert_eq!(trader.level, VillagerLevel::Apprentice);
+        assert_eq!(trader.execute_trade(0), None);
+
+        assert!(trader.restock());
+        assert_eq!(trader.offers[0].uses, 0);
+        assert_eq!(trader.offers[0].demand, 2);
+        assert_eq!(trader.effective_cost(0, 0), Some(22));
+        assert!(trader.restock());
+        assert!(!trader.restock());
     }
 }

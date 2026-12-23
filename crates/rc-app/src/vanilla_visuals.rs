@@ -290,7 +290,14 @@ pub fn enchanting_book_pose(table_pos: [i32; 3], player_pos: [f64; 3], time_secs
 
 /// Compute Beacon beam inner/outer half-widths and vertical rotation angle.
 pub fn beacon_beam_params(time_secs: f32) -> (f32, f32, f32) {
-    (0.20, 0.28, (time_secs * 1.25) % std::f32::consts::TAU)
+    beacon_beam_params_at_distance(time_secs, 0.0)
+}
+
+/// 1.21.5 Long-Range Beacon Beam scaling: smoothly widens beam radius beyond 96 blocks
+/// (up to 2048 blocks) so distant beacons remain crisp and visible without sub-pixel aliasing.
+pub fn beacon_beam_params_at_distance(time_secs: f32, camera_dist: f32) -> (f32, f32, f32) {
+    let dist_scale = (camera_dist / 96.0).clamp(1.0, 2048.0 / 96.0);
+    (0.20 * dist_scale, 0.28 * dist_scale, (time_secs * 1.25) % std::f32::consts::TAU)
 }
 
 #[cfg(test)]
@@ -311,5 +318,14 @@ mod tests {
         driver.tick();
         driver.tick();
         assert_eq!(driver.sample(AnimatedTextureKind::WaterStill).0, 1);
+    }
+
+    #[test]
+    fn beacon_beam_scales_adaptively_at_long_range_1_21_5() {
+        let (near_in, near_out, _) = beacon_beam_params_at_distance(1.0, 32.0);
+        let (far_in, far_out, _) = beacon_beam_params_at_distance(1.0, 384.0);
+        assert!((near_in - 0.20).abs() < 1e-4);
+        assert!((far_in - 0.80).abs() < 1e-4);
+        assert!(far_out > near_out * 3.9);
     }
 }

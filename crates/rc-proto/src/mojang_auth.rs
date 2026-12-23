@@ -70,8 +70,11 @@ impl MojangSessionConfig {
     /// Submit the Mojang sessionserver join request using system `curl` if available
     /// (keeps `rc-proto` 100% zero-C-dependency without pulling openssl/aws-lc-sys).
     pub fn join_sessionserver(&self, server_hash: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
         let body = self.join_request_json(server_hash);
-        let output = std::process::Command::new("curl")
+        let mut child = Command::new("curl")
             .args([
                 "-sS",
                 "-f",
@@ -81,12 +84,23 @@ impl MojangSessionConfig {
                 "POST",
                 "-H",
                 "Content-Type: application/json",
-                "-d",
-                &body,
+                "--data-binary",
+                "@-",
                 "https://sessionserver.mojang.com/session/minecraft/join",
             ])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("sessionserver curl launch failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(body.as_bytes())
+                .map_err(|e| format!("sessionserver curl stdin write failed: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("sessionserver curl wait failed: {e}"))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -216,7 +230,10 @@ impl MojangSessionConfig {
             "client_id={}&scope=XboxLive.signin%20offline_access",
             client_id.trim()
         );
-        let out = std::process::Command::new("curl")
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("curl")
             .args([
                 "-sSf",
                 "--max-time",
@@ -225,12 +242,23 @@ impl MojangSessionConfig {
                 "POST",
                 "-H",
                 "Content-Type: application/x-www-form-urlencoded",
-                "-d",
-                &form,
+                "--data-binary",
+                "@-",
                 "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
             ])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("devicecode curl failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(form.as_bytes())
+                .map_err(|e| format!("devicecode curl stdin write failed: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("devicecode curl wait failed: {e}"))?;
         if !out.status.success() {
             return Err(format!("devicecode rejected: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -282,17 +310,32 @@ impl MojangSessionConfig {
             .ok_or_else(|| "missing Minecraft access_token".to_owned())?;
 
         // 4. Fetch Java Profile (username + UUID)
-        let prof_out = std::process::Command::new("curl")
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("curl")
             .args([
                 "-sSf",
                 "--max-time",
                 "10",
                 "-H",
-                &format!("Authorization: Bearer {access_token}"),
+                "@-",
                 "https://api.minecraftservices.com/minecraft/profile",
             ])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("profile curl failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let hdr = format!("Authorization: Bearer {access_token}\n");
+            stdin
+                .write_all(hdr.as_bytes())
+                .map_err(|e| format!("profile curl stdin write failed: {e}"))?;
+        }
+        let prof_out = child
+            .wait_with_output()
+            .map_err(|e| format!("profile curl wait failed: {e}"))?;
         if !prof_out.status.success() {
             return Err("Minecraft profile fetch failed (account may not own Java Edition)".to_owned());
         }
@@ -309,14 +352,65 @@ impl MojangSessionConfig {
     }
 }
 
-fn curl_post_json(url: &str, body: &str, bearer: Option<&str>) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sSf", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "-H", "Accept: application/json"]);
-    if let Some(tok) = bearer {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+fn curl_config_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
     }
-    cmd.args(["-d", body, url]);
-    let out = cmd.output().map_err(|e| format!("curl {url} failed: {e}"))?;
+    out
+}
+
+fn curl_post_json(url: &str, body: &str, bearer: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cfg = String::new();
+    if let Some(tok) = bearer {
+        if tok.contains(['\r', '\n']) {
+            return Err("invalid bearer token containing CR/LF".to_owned());
+        }
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_config_escape(tok)
+        ));
+    }
+    cfg.push_str(&format!("data-raw = \"{}\"\n", curl_config_escape(body)));
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sSf",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json",
+            "--config",
+            "-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl {url} failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .map_err(|e| format!("curl {url} stdin write failed: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl {url} wait failed: {e}"))?;
     if !out.status.success() {
         return Err(format!("HTTP error from {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }

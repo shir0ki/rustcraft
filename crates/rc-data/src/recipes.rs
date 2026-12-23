@@ -44,6 +44,20 @@ pub const CRAFT_RECIPES: &[CraftRecipe] = &[
     CraftRecipe { name: "Diamond Chestplate", requires_table: true, ingredients: &[("diamond", 8)], output_id: "diamond_chestplate", output_count: 1 },
     CraftRecipe { name: "Diamond Leggings", requires_table: true, ingredients: &[("diamond", 7)], output_id: "diamond_leggings", output_count: 1 },
     CraftRecipe { name: "Diamond Boots", requires_table: true, ingredients: &[("diamond", 4)], output_id: "diamond_boots", output_count: 1 },
+    // 1.21 Tricky Trials -> 26.1 Tiny Takeover Vanilla recipes
+    CraftRecipe { name: "Mace", requires_table: true, ingredients: &[("heavy_core", 1), ("breeze_rod", 1)], output_id: "mace", output_count: 1 },
+    CraftRecipe { name: "Crafter", requires_table: true, ingredients: &[("iron_ingot", 5), ("crafting_table", 1), ("redstone", 2)], output_id: "crafter", output_count: 1 },
+    CraftRecipe { name: "Copper Bulb", requires_table: true, ingredients: &[("copper_block", 3), ("blaze_rod", 1), ("redstone", 1)], output_id: "copper_bulb", output_count: 4 },
+    CraftRecipe { name: "Bundle", requires_table: false, ingredients: &[("leather", 1), ("string", 1)], output_id: "bundle", output_count: 1 },
+    CraftRecipe { name: "Name Tag", requires_table: false, ingredients: &[("paper", 1), ("iron_ingot", 1)], output_id: "name_tag", output_count: 1 },
+    CraftRecipe { name: "Golden Dandelion", requires_table: true, ingredients: &[("dandelion", 1), ("gold_nugget", 8)], output_id: "golden_dandelion", output_count: 1 },
+    CraftRecipe { name: "Saddle", requires_table: true, ingredients: &[("leather", 3), ("iron_ingot", 1)], output_id: "saddle", output_count: 1 },
+    CraftRecipe { name: "Dried Ghast", requires_table: true, ingredients: &[("ghast_tear", 8), ("soul_sand", 1)], output_id: "dried_ghast", output_count: 1 },
+    CraftRecipe { name: "Harness", requires_table: true, ingredients: &[("leather", 3), ("glass", 2), ("wool", 1)], output_id: "harness", output_count: 1 },
+    CraftRecipe { name: "Copper Chest", requires_table: true, ingredients: &[("copper_ingot", 8)], output_id: "copper_chest", output_count: 1 },
+    CraftRecipe { name: "Copper Lantern", requires_table: true, ingredients: &[("copper_nugget", 8), ("torch", 1)], output_id: "copper_lantern", output_count: 1 },
+    CraftRecipe { name: "Resin Bricks", requires_table: false, ingredients: &[("resin_brick", 4)], output_id: "resin_bricks", output_count: 1 },
+    CraftRecipe { name: "Spear", requires_table: true, ingredients: &[("iron_ingot", 1), ("stick", 2)], output_id: "spear", output_count: 1 },
 ];
 
 /// Core 1:1 vanilla furnace smelting recipes.
@@ -97,5 +111,23 @@ mod tests {
             })
             .sum();
         assert_eq!(total, 24);
+    }
+
+    #[test]
+    fn modern_1_21_to_26_1_recipes_match_vanilla() {
+        let mace = CRAFT_RECIPES.iter().find(|r| r.output_id == "mace").expect("mace");
+        assert_eq!(mace.ingredients, &[("heavy_core", 1), ("breeze_rod", 1)]);
+        let bundle = CRAFT_RECIPES.iter().find(|r| r.output_id == "bundle").expect("bundle");
+        assert!(!bundle.requires_table);
+        let nametag = CRAFT_RECIPES.iter().find(|r| r.output_id == "name_tag").expect("name_tag");
+        assert_eq!(nametag.ingredients, &[("paper", 1), ("iron_ingot", 1)]);
+        for expected in ["saddle", "dried_ghast", "harness", "copper_chest", "copper_lantern", "resin_bricks", "spear"] {
+            assert!(
+                CRAFT_RECIPES.iter().any(|r| r.output_id == expected),
+                "missing modern recipe: {expected}"
+            );
+        }
+        let resin = CRAFT_RECIPES.iter().find(|r| r.output_id == "resin_bricks").expect("resin_bricks");
+        assert!(!resin.requires_table);
     }
 }

@@ -7,7 +7,6 @@
 //! Zero C dependencies (`no aws-lc-sys`, `no openssl-sys`), cross-compiles cleanly
 //! to Linux, Windows (`mingw`), macOS, and Android (`aarch64`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ProtoError;
 
@@ -437,22 +436,31 @@ impl BigUint {
     }
 }
 
-/// Generate non-zero pseudo-random bytes using high-resolution timestamp + SplitMix64.
-pub fn generate_shared_secret() -> [u8; 16] {
-    let mut s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let mut out = [0u8; 16];
-    for chunk in out.chunks_mut(8) {
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        chunk.copy_from_slice(&z.to_le_bytes());
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+fn fill_os_random(buf: &mut [u8]) -> Result<(), ProtoError> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| ProtoError::Io(format!("failed to open /dev/urandom: {e}")))?;
+        f.read_exact(buf)
+            .map_err(|e| ProtoError::Io(format!("failed to read /dev/urandom: {e}")))?;
+        Ok(())
     }
-    out
+    #[cfg(not(unix))]
+    {
+        use rand::RngCore;
+        rand::rngs::OsRng
+            .try_fill_bytes(buf)
+            .map_err(|e| ProtoError::Io(format!("OS CSPRNG failed: {e}")))
+    }
+}
+
+/// Generate a 16-byte shared secret from the OS CSPRNG.
+pub fn generate_shared_secret() -> Result<[u8; 16], ProtoError> {
+    let mut out = [0u8; 16];
+    fill_os_random(&mut out)?;
+    Ok(out)
 }
 
 /// Encrypt `plaintext` using RSA PKCS#1 v1.5 (Type 2 padding) with an X.509 SPKI DER public key.
@@ -466,14 +474,20 @@ pub fn rsa_pkcs1_v15_encrypt(spki_der: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     let mut em = Vec::with_capacity(k);
     em.push(0x00);
     em.push(0x02);
-    let mut seed = generate_shared_secret();
-    for i in 0..ps_len {
-        let mut b = seed[i % 16].wrapping_add((i as u8).wrapping_mul(37)).wrapping_add(1);
-        if b == 0 {
-            b = 0x5A;
+    // RFC 8017 §7.2.1: PS must consist of independently random non-zero octets.
+    let mut rnd = [0u8; 64];
+    let mut need = ps_len;
+    while need > 0 {
+        fill_os_random(&mut rnd)?;
+        for &b in &rnd {
+            if b != 0 {
+                em.push(b);
+                need -= 1;
+                if need == 0 {
+                    break;
+                }
+            }
         }
-        seed[i % 16] = b.rotate_left(3);
-        em.push(b);
     }
     em.push(0x00);
     em.extend_from_slice(plaintext);

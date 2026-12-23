@@ -129,7 +129,7 @@ impl PlayerState {
         self.prev_eye_height = self.eye_height;
 
         self.in_water = overlaps_water(world, registry, self.pos.x, self.pos.y, self.pos.z);
-        self.sneaking = input.sneak && !self.in_water;
+        self.sneaking = input.sneak;
 
         // Smooth Vanilla crouch eye-height interpolation
         let target_eye = if self.sneaking {
@@ -171,28 +171,74 @@ impl PlayerState {
         self.vel.x += wish_x * accel;
         self.vel.z += wish_z * accel;
 
-        if self.in_water {
+        let feet_blk_name = registry
+            .get(world.get_block(self.pos.x.floor() as i32, self.pos.y.floor() as i32, self.pos.z.floor() as i32))
+            .name
+            .as_ref();
+        let on_climbable = feet_blk_name.contains("ladder") || feet_blk_name.contains("vine");
+        let under_blk_name = registry
+            .get(world.get_block(self.pos.x.floor() as i32, (self.pos.y - 0.05).floor() as i32, self.pos.z.floor() as i32))
+            .name
+            .as_ref();
+        let on_honey = under_blk_name.contains("honey_block");
+        let on_soul_sand = under_blk_name.contains("soul_sand");
+
+        if on_climbable {
+            // Vanilla ladder / vine climbing: climb up at 0.2 blocks/tick, clamp descent, hold on sneak
+            if input.jump || input.forward > 0.1 {
+                self.vel.y = 0.20;
+            } else if self.sneaking {
+                self.vel.y = 0.0;
+            } else {
+                self.vel.y = self.vel.y.max(-0.15);
+            }
+        } else if self.in_water {
             if input.jump {
                 self.vel.y = (self.vel.y + 0.065).min(0.26);
             } else if input.sneak {
                 self.vel.y = (self.vel.y - 0.05).max(-0.22);
             }
         } else if input.jump && self.on_ground {
-            self.vel.y = JUMP_IMPULSE;
+            self.vel.y = if on_honey { JUMP_IMPULSE * 0.5 } else { JUMP_IMPULSE };
+            if input.sprint && !self.sneaking {
+                // Vanilla sprint-jump adds +0.2 blocks/tick along facing direction.
+                self.vel.x += fwd_x * 0.2;
+                self.vel.z += fwd_z * 0.2;
+            }
             self.on_ground = false;
         }
 
-        let posture_h = vanilla_physics::posture_hitbox_height(self.sneaking, self.in_water, false);
+        let desired_h = vanilla_physics::posture_hitbox_height(self.sneaking, self.in_water, false);
+        let posture_h = if desired_h > 1.5 && collides(world, registry, self.pos.x, self.pos.y, self.pos.z, desired_h) {
+            1.5
+        } else {
+            desired_h
+        };
 
         // Sweep Y axis first against solid blocks.
         let next_y = self.pos.y + self.vel.y;
         if collides(world, registry, self.pos.x, next_y, self.pos.z, posture_h) {
-            if self.vel.y < 0.0 {
+            let impact_vy = self.vel.y;
+            let mut bounced = false;
+            if impact_vy < 0.0 {
                 // Snap feet cleanly onto the top face of the supporting block (handles half-slabs too).
                 self.pos.y = supporting_top_y(world, registry, self.pos.x, next_y, self.pos.z);
-                self.on_ground = true;
+                let landed_name = registry
+                    .get(world.get_block(self.pos.x.floor() as i32, (self.pos.y - 0.05).floor() as i32, self.pos.z.floor() as i32))
+                    .name
+                    .as_ref();
+                if landed_name.contains("slime_block") && !self.sneaking && impact_vy < -0.15 {
+                    // Vanilla Slime Block elastic rebound when not sneaking
+                    self.vel.y = -impact_vy * 0.85;
+                    self.on_ground = false;
+                    bounced = true;
+                } else {
+                    self.on_ground = true;
+                }
             }
-            self.vel.y = 0.0;
+            if !bounced {
+                self.vel.y = 0.0;
+            }
         } else {
             self.pos.y = next_y;
             self.on_ground = false;
@@ -274,10 +320,27 @@ impl PlayerState {
             self.vel.x *= DRAG_WATER;
             self.vel.z *= DRAG_WATER;
         } else {
-            self.vel.y = (self.vel.y - GRAVITY_PER_TICK) * DRAG_VERTICAL;
-            let horiz_drag = if self.on_ground { DRAG_GROUND } else { DRAG_AIR };
-            self.vel.x *= horiz_drag;
-            self.vel.z *= horiz_drag;
+            if !on_climbable {
+                self.vel.y = (self.vel.y - GRAVITY_PER_TICK) * DRAG_VERTICAL;
+            }
+            let horiz_drag = if self.on_ground {
+                let ground_name = registry
+                    .get(world.get_block(self.pos.x.floor() as i32, (self.pos.y - 0.05).floor() as i32, self.pos.z.floor() as i32))
+                    .name
+                    .as_ref();
+                if ground_name.contains("blue_ice") {
+                    0.989 * DRAG_AIR
+                } else if ground_name.contains("ice") {
+                    0.98 * DRAG_AIR
+                } else {
+                    DRAG_GROUND
+                }
+            } else {
+                DRAG_AIR
+            };
+            let slow_mult = if self.on_ground && (on_soul_sand || on_honey) { 0.40 } else { 1.0 };
+            self.vel.x *= horiz_drag * slow_mult;
+            self.vel.z *= horiz_drag * slow_mult;
         }
     }
 }
@@ -450,8 +513,9 @@ fn collides(world: &World, registry: &BlockRegistry, x: f64, y: f64, z: f64, hei
             for bx in min_x..=max_x {
                 let blk = world.get_block(bx, by, bz);
                 if registry.is_solid(blk) {
+                    let bottom = by as f64;
                     let top = block_top_y(registry, blk, by);
-                    if y < top - 1e-5 {
+                    if y + height > bottom + 1e-5 && y < top - 1e-5 {
                         return true;
                     }
                 }
@@ -464,7 +528,6 @@ fn collides(world: &World, registry: &BlockRegistry, x: f64, y: f64, z: f64, hei
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rc_world::BlockStateId;
 
     #[test]
     fn player_lands_and_rests_on_solid_floor() {
@@ -472,7 +535,7 @@ mod tests {
         let mut world = World::new();
         for z in -2..=2 {
             for x in -2..=2 {
-                world.set_block(x, 0, z, BlockStateId(1));
+                world.set_block(x, 0, z, rc_world::blocks::STONE);
             }
         }
 
@@ -490,7 +553,7 @@ mod tests {
         let mut world = World::new();
         for z in -10..=10 {
             for x in -10..=10 {
-                world.set_block(x, 0, z, BlockStateId(1));
+                world.set_block(x, 0, z, rc_world::blocks::STONE);
             }
         }
         let mut player = PlayerState::spawn_at(Vec3::new(0.5, 1.0, 0.5));
@@ -513,7 +576,7 @@ mod tests {
         let reg = BlockRegistry::bootstrap_vanilla_subset();
         let mut world = World::new();
         // Single 1x1 pillar at (0, 0, 0)
-        world.set_block(0, 0, 0, BlockStateId(1));
+        world.set_block(0, 0, 0, rc_world::blocks::STONE);
 
         let mut player = PlayerState::spawn_at(Vec3::new(0.5, 1.0, 0.5));
         player.on_ground = true;
@@ -539,7 +602,7 @@ mod tests {
         for y in 0..=8 {
             for z in -1..=1 {
                 for x in -1..=1 {
-                    world.set_block(x, y, z, BlockStateId(7)); // bootstrap WATER = 7
+                    world.set_block(x, y, z, rc_world::blocks::WATER); // bootstrap WATER = 7
                 }
             }
         }
@@ -559,7 +622,7 @@ mod tests {
     fn raycast_finds_block_and_placement_normal() {
         let reg = BlockRegistry::bootstrap_vanilla_subset();
         let mut world = World::new();
-        world.set_block(4, 2, 0, BlockStateId(1));
+        world.set_block(4, 2, 0, rc_world::blocks::STONE);
 
         let hit = raycast_block(
             &world,

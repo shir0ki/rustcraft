@@ -11,7 +11,7 @@ use rc_proto::{
     ServerEdition,
 };
 
-use crate::renderer::HudVertex;
+use crate::renderer::{HudTexVertex, HudVertex, push_tiled_gui_sprite};
 use crate::ui::font::{draw_text_centered, draw_text_left, push_rect};
 use crate::ui::theme::UiTheme;
 
@@ -182,9 +182,11 @@ impl EditionState {
 /// - **Bedrock Edition**: Top-center OreUI Emerald Drop-down Banner + top-left animated Paper Doll.
 pub fn append_edition_feedback_hud(
     bg_out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
     top_out: &mut Vec<HudVertex>,
     aspect: f32,
     state: &EditionState,
+    hud_sprites: &crate::inventory::HudSpriteTiles,
     in_game: bool,
 ) {
     let safe_aspect = aspect.max(0.5);
@@ -193,8 +195,9 @@ pub fn append_edition_feedback_hud(
     match state.edition {
         ServerEdition::Java => {
             // Java Edition: Top-right classic Advancement/System Toast cards sliding in from the right
-            let card_w = (0.68 / safe_aspect).clamp(0.46, 0.72);
             let card_h = 0.115;
+    // Preserve official 160x32 (5:1) toast sprite aspect ratio in screen space
+    let card_w = (card_h * 5.0) / safe_aspect;
             let mut y1 = 0.96;
             for n in &state.notices {
                 let slide = toast_slide_factor(n.elapsed, n.duration);
@@ -203,13 +206,21 @@ pub fn append_edition_feedback_hud(
                 let y0 = y1 - card_h;
 
                 let is_recipe = n.title.to_ascii_lowercase().contains("recipe");
-                if is_recipe {
-                    // Authentic Vanilla Java white-bordered "New Recipes Unlocked!" toast card
+                let toast_spr = if is_recipe {
+                    hud_sprites.toast_recipe.as_ref()
+                } else if n.kind == NoticeKind::Milestone {
+                    hud_sprites.toast_advancement.as_ref()
+                } else {
+                    hud_sprites.toast_system.as_ref().or(hud_sprites.toast_advancement.as_ref())
+                };
+                if let Some(spr) = toast_spr {
+                    // Authentic 1:1 Vanilla 26.4.1 official toast sprite (`toast/advancement.png`, `recipe.png`, `system.png`)
+                    push_tiled_gui_sprite(tex_out, x0, y0, x1, y1, spr, [1.0; 3]);
+                } else if is_recipe {
                     push_rect(bg_out, x0 - 0.006, y0 - 0.006, x1 + 0.006, y1 + 0.006, [0.06, 0.06, 0.07, 0.96]);
                     push_rect(bg_out, x0, y0, x1, y1, [0.96, 0.96, 0.96, 0.98]);
                     push_rect(bg_out, x0 + 0.005, y0 + 0.005, x1 - 0.005, y1 - 0.005, [0.85, 0.85, 0.87, 0.98]);
                 } else {
-                    // Outer black border + crisp light-stone trim + dark charcoal Advancement toast
                     push_rect(bg_out, x0 - 0.006, y0 - 0.006, x1 + 0.006, y1 + 0.006, [0.04, 0.04, 0.05, 0.96]);
                     push_rect(bg_out, x0, y0, x1, y1, [0.46, 0.46, 0.50, 0.96]);
                     push_rect(bg_out, x0 + 0.005, y0 + 0.005, x1 - 0.005, y1 - 0.005, [0.14, 0.14, 0.16, 0.97]);
@@ -220,18 +231,27 @@ pub fn append_edition_feedback_hud(
                     NoticeKind::Network => [0.40, 0.85, 0.98, 1.0],
                     NoticeKind::System => [0.96, 0.96, 0.56, 1.0],
                 };
-                // Left pixel icon block
-                let icon_s = card_h * 0.62;
-                let icon_w = icon_s / safe_aspect;
-                let ix0 = x0 + 0.016;
-                let iy0 = y0 + (card_h - icon_s) * 0.5;
-                push_rect(top_out, ix0, iy0, ix0 + icon_w, iy0 + icon_s, accent);
-
-                let tx = ix0 + icon_w + 0.018;
+                let tx = if toast_spr.is_some() {
+                    x0 + 0.042
+                } else {
+                    let icon_s = card_h * 0.62;
+                    let icon_w = icon_s / safe_aspect;
+                    let ix0 = x0 + 0.016;
+                    let iy0 = y0 + (card_h - icon_s) * 0.5;
+                    push_rect(top_out, ix0, iy0, ix0 + icon_w, iy0 + icon_s, accent);
+                    ix0 + icon_w + 0.016
+                };
+                let max_text_w = (x1 - tx - 0.018).max(0.08);
                 let title_col = if is_recipe { [0.34, 0.08, 0.52, 1.0] } else { accent };
                 let body_col = if is_recipe { [0.12, 0.12, 0.14, 0.98] } else { [0.94, 0.95, 0.98, 0.98] };
-                draw_text_left(top_out, &n.title.to_ascii_uppercase(), tx, y1 - 0.036, 0.0044, safe_aspect, title_col);
-                draw_text_left(top_out, &n.body.to_ascii_uppercase(), tx, y0 + 0.034, 0.0038, safe_aspect, body_col);
+                let fit_scale = |txt: &str, base: f32| -> f32 {
+                    let units: f32 = txt.chars().map(|c| if c.is_ascii() { 1.0 } else { 1.85 }).sum::<f32>().max(1.0);
+                    ((max_text_w * safe_aspect) / (units * 6.2)).clamp(0.0022, base)
+                };
+                let title_scale = fit_scale(&n.title, 0.0040);
+                let body_scale = fit_scale(&n.body, 0.0034);
+                draw_text_left(top_out, &n.title, tx, y1 - 0.030, title_scale, safe_aspect, title_col);
+                draw_text_left(top_out, &n.body, tx, y0 + 0.020, body_scale, safe_aspect, body_col);
                 y1 -= card_h + 0.018;
             }
         }
@@ -268,15 +288,7 @@ pub fn append_edition_feedback_hud(
     // 2. Edition-exclusive In-Game Feedback
     match state.edition {
         ServerEdition::Java => {
-            // Java 1.9+ Attack Cooldown Bar directly beneath the crosshair
-            if state.java_attack_charge < 0.995 {
-                let bw = 0.055 / safe_aspect;
-                let bh = 0.008;
-                let y0 = -0.034;
-                push_rect(top_out, -bw - 0.003 / safe_aspect, y0 - 0.002, bw + 0.003 / safe_aspect, y0 + bh + 0.002, [0.05, 0.05, 0.07, 0.75]);
-                let fill = bw * 2.0 * state.java_attack_charge.clamp(0.0, 1.0);
-                push_rect(top_out, -bw, y0, -bw + fill, y0 + bh, [0.94, 0.96, 1.0, 0.92]);
-            }
+            // Attack cooldown indicator is rendered exclusively by `vanilla_polish::draw_java_attack_cooldown`.
         }
         ServerEdition::Bedrock => {
             // Bedrock Edition Top-Left Animated Paper Doll (shows sneaking/sprinting/walking posture)

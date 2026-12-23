@@ -3,49 +3,7 @@
 
 use rc_world::BlockStateId;
 
-pub const AIR: BlockStateId = BlockStateId(0);
-pub const STONE: BlockStateId = BlockStateId(1);
-pub const DIRT: BlockStateId = BlockStateId(2);
-pub const GRASS: BlockStateId = BlockStateId(3);
-pub const SAND: BlockStateId = BlockStateId(4);
-pub const OAK_LOG: BlockStateId = BlockStateId(5);
-pub const OAK_LEAVES: BlockStateId = BlockStateId(6);
-pub const WATER: BlockStateId = BlockStateId(7);
-pub const OAK_PLANKS: BlockStateId = BlockStateId(8);
-pub const COBBLESTONE: BlockStateId = BlockStateId(9);
-pub const GLASS: BlockStateId = BlockStateId(10);
-pub const BEDROCK: BlockStateId = BlockStateId(11);
-pub const COAL_ORE: BlockStateId = BlockStateId(12);
-pub const IRON_ORE: BlockStateId = BlockStateId(13);
-pub const GOLD_ORE: BlockStateId = BlockStateId(14);
-pub const DIAMOND_ORE: BlockStateId = BlockStateId(15);
-pub const BRICKS: BlockStateId = BlockStateId(16);
-pub const CRAFTING_TABLE: BlockStateId = BlockStateId(17);
-pub const TORCH: BlockStateId = BlockStateId(18);
-pub const FURNACE: BlockStateId = BlockStateId(19);
-pub const CHEST: BlockStateId = BlockStateId(20);
-pub const GLOWSTONE: BlockStateId = BlockStateId(21);
-pub const OAK_SLAB: BlockStateId = BlockStateId(22);
-pub const TALL_GRASS: BlockStateId = BlockStateId(23);
-pub const POPPY: BlockStateId = BlockStateId(24);
-pub const REDSTONE_TORCH: BlockStateId = BlockStateId(25);
-pub const REDSTONE_WIRE: BlockStateId = BlockStateId(26);
-pub const REDSTONE_LAMP_OFF: BlockStateId = BlockStateId(27);
-pub const REDSTONE_LAMP_ON: BlockStateId = BlockStateId(28);
-pub const LEVER_OFF: BlockStateId = BlockStateId(29);
-pub const LEVER_ON: BlockStateId = BlockStateId(30);
-pub const RED_BED: BlockStateId = BlockStateId(31);
-pub const OAK_DOOR_CLOSED: BlockStateId = BlockStateId(32);
-pub const OAK_DOOR_OPEN: BlockStateId = BlockStateId(33);
-pub const OBSIDIAN: BlockStateId = BlockStateId(34);
-pub const NETHER_PORTAL: BlockStateId = BlockStateId(35);
-pub const NETHERRACK: BlockStateId = BlockStateId(36);
-pub const SOUL_SAND: BlockStateId = BlockStateId(37);
-pub const ENCHANTING_TABLE: BlockStateId = BlockStateId(38);
-pub const REDSTONE_REPEATER_OFF: BlockStateId = BlockStateId(39);
-pub const REDSTONE_REPEATER_ON: BlockStateId = BlockStateId(40);
-pub const PISTON_OFF: BlockStateId = BlockStateId(41);
-pub const PISTON_EXTENDED: BlockStateId = BlockStateId(42);
+pub use rc_world::blocks::*;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ToolKind {
@@ -107,11 +65,11 @@ pub fn mining_props(block: BlockStateId) -> BlockMiningProps {
         OAK_SLAB => BlockMiningProps { hardness: 2.0, preferred_tool: ToolKind::Axe, min_tier: ToolTier::None, drop_item_id: Some("oak_slab") },
         CRAFTING_TABLE => BlockMiningProps { hardness: 2.5, preferred_tool: ToolKind::Axe, min_tier: ToolTier::None, drop_item_id: Some("crafting_table") },
         CHEST => BlockMiningProps { hardness: 2.5, preferred_tool: ToolKind::Axe, min_tier: ToolTier::None, drop_item_id: Some("chest") },
-        OAK_LEAVES => BlockMiningProps { hardness: 0.2, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("oak_leaves") },
+        OAK_LEAVES => BlockMiningProps { hardness: 0.2, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: None },
         GLASS => BlockMiningProps { hardness: 0.3, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: None },
         GLOWSTONE => BlockMiningProps { hardness: 0.3, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("glowstone") },
         TORCH => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("torch") },
-        TALL_GRASS => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("wheat") },
+        TALL_GRASS => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: None },
         POPPY => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("poppy") },
         REDSTONE_TORCH => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("redstone_torch") },
         REDSTONE_WIRE => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("redstone") },
@@ -119,11 +77,14 @@ pub fn mining_props(block: BlockStateId) -> BlockMiningProps {
         LEVER_OFF | LEVER_ON => BlockMiningProps { hardness: 0.5, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("lever") },
         RED_BED => BlockMiningProps { hardness: 0.2, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("red_bed") },
         OAK_DOOR_CLOSED | OAK_DOOR_OPEN => BlockMiningProps { hardness: 3.0, preferred_tool: ToolKind::Axe, min_tier: ToolTier::None, drop_item_id: Some("oak_door") },
-        OBSIDIAN => BlockMiningProps { hardness: 12.0, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::Diamond, drop_item_id: Some("obsidian") },
+        OBSIDIAN => BlockMiningProps { hardness: 50.0, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::Diamond, drop_item_id: Some("obsidian") },
         NETHER_PORTAL => BlockMiningProps { hardness: -1.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::Diamond, drop_item_id: None },
         NETHERRACK => BlockMiningProps { hardness: 0.4, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::Wood, drop_item_id: Some("netherrack") },
         SOUL_SAND => BlockMiningProps { hardness: 0.5, preferred_tool: ToolKind::Shovel, min_tier: ToolTier::None, drop_item_id: Some("soul_sand") },
         ENCHANTING_TABLE => BlockMiningProps { hardness: 5.0, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::Wood, drop_item_id: Some("enchanting_table") },
+        REDSTONE_REPEATER_OFF | REDSTONE_REPEATER_ON => BlockMiningProps { hardness: 0.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("redstone_repeater") },
+        PISTON_OFF | PISTON_EXTENDED => BlockMiningProps { hardness: 1.5, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::None, drop_item_id: Some("piston") },
+        END_STONE => BlockMiningProps { hardness: 3.0, preferred_tool: ToolKind::Pickaxe, min_tier: ToolTier::Wood, drop_item_id: Some("end_stone") },
         _ => BlockMiningProps { hardness: 1.0, preferred_tool: ToolKind::Hand, min_tier: ToolTier::None, drop_item_id: Some("stone") },
     }
 }
@@ -166,4 +127,50 @@ pub fn can_harvest_drop(block: BlockStateId, held_tool: ToolKind, held_tier: Too
     let props = mining_props(block);
     props.min_tier == ToolTier::None
         || (held_tool == props.preferred_tool && held_tier >= props.min_tier)
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    use crate::items::{build_vanilla_item_catalog, ItemAction};
+    use rc_world::BlockRegistry;
+
+    #[test]
+    fn items_blocks_and_drops_stay_strictly_synchronized() {
+        let reg = BlockRegistry::bootstrap_vanilla_subset();
+        let catalog = build_vanilla_item_catalog();
+
+        // 1. Every PlaceBlock item points to a valid non-air canonical block in BlockRegistry
+        for item in &catalog {
+            if let ItemAction::PlaceBlock(block_id) = item.action {
+                assert!(
+                    (block_id.0 as usize) < reg.len() && block_id != AIR,
+                    "Item '{}' places invalid block {:?}",
+                    item.id,
+                    block_id
+                );
+                assert_eq!(
+                    reg.canonical_state(block_id),
+                    block_id,
+                    "Item '{}' places non-canonical state {:?}",
+                    item.id,
+                    block_id
+                );
+            }
+        }
+
+        // 2. Every mining_props drop_item_id exists in the item catalog
+        for id in 1u32..(reg.len() as u32) {
+            let props = mining_props(BlockStateId(id));
+            if let Some(drop_id) = props.drop_item_id {
+                assert!(
+                    catalog.iter().any(|it| it.id == drop_id),
+                    "Block {:?} ({}) drops unknown item '{}'",
+                    BlockStateId(id),
+                    reg.get(BlockStateId(id)).name,
+                    drop_id
+                );
+            }
+        }
+    }
 }

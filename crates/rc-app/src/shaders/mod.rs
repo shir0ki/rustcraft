@@ -99,7 +99,7 @@ impl ShaderRegistry {
         let active_idx = packs
             .iter()
             .position(|p| p.id().eq_ignore_ascii_case(preferred_id))
-            .unwrap_or(1); // Default to BSL Shaders (index 1); Vanilla is index 0.
+            .unwrap_or(0); // Default to Pure Vanilla (index 0) for authentic 26.4.1 sky & 3D blocky clouds.
 
         Self { packs, active_idx }
     }

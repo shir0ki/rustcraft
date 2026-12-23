@@ -15,6 +15,15 @@ pub struct ChestAnimState {
     pub yaw: f32,
     /// Open progress `0.0` (closed) .. `1.0` (fully open 90°).
     pub open_progress: f32,
+    /// True for 26.4.1 Copper Chests (regular / exposed / weathered / oxidized / waxed).
+    pub is_copper: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BannerState {
+    pub pos: [i32; 3],
+    pub yaw: f32,
+    pub color: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +49,13 @@ pub enum BlockEntityRenderInfo {
         yaw: f32,
         /// Cubic-eased lid angle in radians (`0.0 .. FRAC_PI_2`).
         lid_angle_rad: f32,
+        is_copper: bool,
+    },
+    Banner {
+        pos: [i32; 3],
+        yaw: f32,
+        color: [f32; 3],
+        sway_angle: f32,
     },
     EnchantingBook {
         pos: [i32; 3],
@@ -57,9 +73,18 @@ pub struct BlockEntityStore {
     pub chests: HashMap<[i32; 3], ChestAnimState>,
     pub enchanting_tables: HashMap<[i32; 3], EnchantingTableState>,
     pub signs: HashMap<[i32; 3], SignState>,
+    pub banners: HashMap<[i32; 3], BannerState>,
+    pub campfires: HashMap<[i32; 3], CampfireState>,
+    pub hoppers: HashMap<[i32; 3], HopperState>,
+    pub beacons: HashMap<[i32; 3], u8>,
+    pub respawn_anchors: HashMap<[i32; 3], rc_world::dimension::RespawnAnchorState>,
+    pub lightning_rods: Vec<[i32; 3]>,
     pub torches: Vec<[i32; 3]>,
     pub lit_furnaces: Vec<[i32; 3]>,
+    pub completed_campfire_drops: Vec<([i32; 3], &'static str)>,
+    pub hopper_transfer_ready: Vec<[i32; 3]>,
     particle_accum: f32,
+    anim_time: f32,
 }
 
 impl BlockEntityStore {
@@ -68,18 +93,37 @@ impl BlockEntityStore {
             chests: HashMap::new(),
             enchanting_tables: HashMap::new(),
             signs: HashMap::new(),
+            banners: HashMap::new(),
+            campfires: HashMap::new(),
+            hoppers: HashMap::new(),
+            beacons: HashMap::new(),
+            respawn_anchors: HashMap::new(),
+            lightning_rods: Vec::new(),
             torches: Vec::new(),
             lit_furnaces: Vec::new(),
+            completed_campfire_drops: Vec::new(),
+            hopper_transfer_ready: Vec::new(),
             particle_accum: 0.0,
+            anim_time: 0.0,
         }
     }
 
     pub fn register_chest(&mut self, pos: [i32; 3], yaw: f32) {
-        self.chests.entry(pos).or_insert(ChestAnimState {
+        self.register_chest_ex(pos, yaw, false);
+    }
+
+    pub fn register_chest_ex(&mut self, pos: [i32; 3], yaw: f32, is_copper: bool) {
+        let entry = self.chests.entry(pos).or_insert(ChestAnimState {
             pos,
             yaw,
             open_progress: 0.0,
+            is_copper,
         });
+        entry.is_copper = entry.is_copper || is_copper;
+    }
+
+    pub fn register_banner(&mut self, pos: [i32; 3], yaw: f32, color: [f32; 3]) {
+        self.banners.insert(pos, BannerState { pos, yaw, color });
     }
 
     pub fn register_enchanting_table(&mut self, pos: [i32; 3]) {
@@ -91,6 +135,7 @@ impl BlockEntityStore {
         });
     }
 
+    #[allow(dead_code)]
     pub fn register_sign(&mut self, pos: [i32; 3], yaw: f32, lines: [&str; 4]) {
         self.signs.insert(
             pos,
@@ -119,15 +164,83 @@ impl BlockEntityStore {
         }
     }
 
-    pub fn remove_at(&mut self, pos: [i32; 3]) {
+    pub fn register_campfire(&mut self, pos: [i32; 3]) {
+        self.campfires.entry(pos).or_insert_with(CampfireState::new);
+    }
+
+    pub fn campfire_add_item(
+        &mut self,
+        pos: [i32; 3],
+        item_id: &'static str,
+        cooked_item_id: &'static str,
+    ) -> bool {
+        self.campfires
+            .entry(pos)
+            .or_insert_with(CampfireState::new)
+            .add_item(item_id, cooked_item_id)
+    }
+
+    pub fn register_hopper(&mut self, pos: [i32; 3]) {
+        self.hoppers.entry(pos).or_insert_with(HopperState::new);
+    }
+
+    pub fn register_beacon(&mut self, pos: [i32; 3], mineral_blocks: u32) -> u8 {
+        let level = beacon_pyramid_level(mineral_blocks);
+        self.beacons.insert(pos, level);
+        level
+    }
+
+    pub fn register_lightning_rod(&mut self, pos: [i32; 3]) {
+        if !self.lightning_rods.contains(&pos) {
+            self.lightning_rods.push(pos);
+        }
+    }
+
+    pub fn register_respawn_anchor(&mut self, pos: [i32; 3]) {
+        self.respawn_anchors
+            .entry(pos)
+            .or_insert_with(|| rc_world::dimension::RespawnAnchorState::new(0));
+    }
+
+    /// Returns the highest active beacon pyramid level whose effect radius covers `player_pos`.
+    pub fn player_in_beacon_range(&self, player_pos: Vec3) -> Option<u8> {
+        let mut best: Option<u8> = None;
+        for (&pos, &level) in &self.beacons {
+            let radius = beacon_effect_radius(level);
+            if radius <= 0.0 {
+                continue;
+            }
+            let dx = (player_pos.x - (pos[0] as f32 + 0.5)).abs();
+            let dz = (player_pos.z - (pos[2] as f32 + 0.5)).abs();
+            if dx <= radius && dz <= radius {
+                best = Some(best.map_or(level, |b| b.max(level)));
+            }
+        }
+        best
+    }
+
+    pub fn remove_at(&mut self, pos: [i32; 3]) -> Vec<&'static str> {
         self.chests.remove(&pos);
         self.enchanting_tables.remove(&pos);
         self.signs.remove(&pos);
+        self.banners.remove(&pos);
+        let mut spilled = Vec::new();
+        if let Some(cf) = self.campfires.remove(&pos) {
+            for slot in cf.slots.into_iter().flatten() {
+                spilled.push(slot.item_id);
+            }
+        }
+        self.hoppers.remove(&pos);
+        self.beacons.remove(&pos);
+        self.respawn_anchors.remove(&pos);
+        self.lightning_rods.retain(|p| *p != pos);
         self.torches.retain(|p| *p != pos);
         self.lit_furnaces.retain(|p| *p != pos);
+        spilled
     }
 
     /// Seed starter cottage block entities (chest hinge, welcome sign, enchanting altar).
+    #[allow(dead_code)]
     pub fn seed_starter_entities(&mut self, chest_pos: [i32; 3], furnace_pos: [i32; 3]) {
         self.register_chest(chest_pos, 0.0);
         self.register_lit_furnace(furnace_pos);
@@ -147,10 +260,8 @@ impl BlockEntityStore {
         open_chest_pos: Option<[i32; 3]>,
         particles: &mut crate::particles::ParticleStore,
     ) {
-        if let Some(pos) = open_chest_pos {
-            self.register_chest(pos, 0.0);
-        }
         // Smooth chest lid opening/closing (Vanilla 0.1/tick -> ~2.0/sec)
+        // Note: Do NOT auto-register `open_chest_pos` here so a chest broken while open cannot respawn a phantom lid.
         for chest in self.chests.values_mut() {
             let target = if open_chest_pos == Some(chest.pos) { 1.0 } else { 0.0 };
             if chest.open_progress < target {
@@ -180,6 +291,7 @@ impl BlockEntityStore {
         }
 
         // Ambient particles at ~6 Hz so particle budget stays lean
+        self.anim_time += dt;
         self.particle_accum += dt;
         if self.particle_accum >= 0.16 {
             self.particle_accum = 0.0;
@@ -202,12 +314,24 @@ impl BlockEntityStore {
                 }
             }
         }
+
+        // Step active campfires (4 slots, 30.0s Vanilla cook timer) & hoppers (0.4s / 8-tick transfer)
+        for (&pos, cf) in &mut self.campfires {
+            for cooked_id in cf.step(dt) {
+                self.completed_campfire_drops.push((pos, cooked_id));
+            }
+        }
+        for (&pos, hopper) in &mut self.hoppers {
+            if hopper.step(dt) {
+                self.hopper_transfer_ready.push(pos);
+            }
+        }
     }
 
     /// Build render snapshots for `GpuRenderer::render`.
     pub fn render_infos(&self) -> Vec<BlockEntityRenderInfo> {
         let mut out = Vec::with_capacity(
-            self.chests.len() + self.enchanting_tables.len() + self.signs.len(),
+            self.chests.len() + self.enchanting_tables.len() + self.signs.len() + self.banners.len(),
         );
         for c in self.chests.values() {
             // Vanilla cubic ease-out: `1 - (1 - t)^3`
@@ -217,6 +341,7 @@ impl BlockEntityStore {
                 pos: c.pos,
                 yaw: c.yaw,
                 lid_angle_rad: eased * std::f32::consts::FRAC_PI_2,
+                is_copper: c.is_copper,
             });
         }
         for t in self.enchanting_tables.values() {
@@ -233,12 +358,135 @@ impl BlockEntityStore {
                 yaw: s.yaw,
             });
         }
+        for b in self.banners.values() {
+            let sway_angle = 0.03 + (self.anim_time * 1.9 + b.pos[0] as f32 * 0.6 + b.pos[2] as f32 * 0.4).sin() * 0.055;
+            out.push(BlockEntityRenderInfo::Banner {
+                pos: b.pos,
+                yaw: b.yaw,
+                color: b.color,
+                sway_angle,
+            });
+        }
         out
     }
 
     /// Check if the player is looking at a registered sign to show its readable text.
     pub fn sign_text_at(&self, pos: [i32; 3]) -> Option<&[String; 4]> {
         self.signs.get(&pos).map(|s| &s.lines)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum FurnaceVariant {
+    #[default]
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+impl FurnaceVariant {
+    pub fn smelt_duration_secs(self) -> f32 {
+        match self {
+            Self::Furnace => 10.0,
+            Self::BlastFurnace | Self::Smoker => 5.0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HopperState {
+    pub cooldown_secs: f32,
+}
+
+impl HopperState {
+    pub const TRANSFER_COOLDOWN_SECS: f32 = 0.4;
+
+    pub fn new() -> Self {
+        Self { cooldown_secs: 0.0 }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        self.cooldown_secs = (self.cooldown_secs - dt).max(0.0);
+        if self.cooldown_secs <= 1e-5 {
+            self.cooldown_secs = Self::TRANSFER_COOLDOWN_SECS;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn beacon_pyramid_level(mineral_blocks: u32) -> u8 {
+    match mineral_blocks {
+        0..=8 => 0,
+        9..=33 => 1,
+        34..=82 => 2,
+        83..=163 => 3,
+        _ => 4,
+    }
+}
+
+pub fn beacon_effect_radius(level: u8) -> f32 {
+    match level {
+        0 => 0.0,
+        1 => 20.0,
+        2 => 30.0,
+        3 => 40.0,
+        _ => 50.0,
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct CampfireSlot {
+    pub item_id: &'static str,
+    pub cooked_item_id: &'static str,
+    pub progress_secs: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CampfireState {
+    pub slots: [Option<CampfireSlot>; 4],
+}
+
+impl CampfireState {
+    pub const COOK_DURATION_SECS: f32 = 30.0;
+
+    pub fn new() -> Self {
+        Self { slots: [None; 4] }
+    }
+
+    pub fn add_item(&mut self, item_id: &'static str, cooked_item_id: &'static str) -> bool {
+        for slot in &mut self.slots {
+            if slot.is_none() {
+                *slot = Some(CampfireSlot {
+                    item_id,
+                    cooked_item_id,
+                    progress_secs: 0.0,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn step(&mut self, dt: f32) -> Vec<&'static str> {
+        let mut finished = Vec::new();
+        if !dt.is_finite() || dt <= 0.0 {
+            return finished;
+        }
+        for slot in &mut self.slots {
+            if let Some(entry) = slot {
+                entry.progress_secs += dt;
+                if entry.progress_secs >= Self::COOK_DURATION_SECS {
+                    finished.push(entry.cooked_item_id);
+                    *slot = None;
+                }
+            }
+        }
+        finished
     }
 }
 
@@ -263,5 +511,82 @@ mod tests {
             store.step(0.05, Vec3::ZERO, None, &mut particles);
         }
         assert!(store.chests[&pos].open_progress < 0.05);
+    }
+
+    #[test]
+    fn furnace_variants_match_vanilla_smelt_durations() {
+        assert_eq!(FurnaceVariant::Furnace.smelt_duration_secs(), 10.0);
+        assert_eq!(FurnaceVariant::BlastFurnace.smelt_duration_secs(), 5.0);
+        assert_eq!(FurnaceVariant::Smoker.smelt_duration_secs(), 5.0);
+    }
+
+    #[test]
+    fn hopper_respects_eight_tick_cooldown() {
+        let mut hopper = HopperState::new();
+        assert!(hopper.step(0.05));
+        for _ in 0..7 {
+            assert!(!hopper.step(0.05));
+        }
+        assert!(hopper.step(0.05));
+    }
+
+    #[test]
+    fn beacon_levels_and_radii_match_vanilla() {
+        assert_eq!(beacon_pyramid_level(0), 0);
+        assert_eq!(beacon_pyramid_level(8), 0);
+        assert_eq!(beacon_pyramid_level(9), 1);
+        assert_eq!(beacon_pyramid_level(34), 2);
+        assert_eq!(beacon_pyramid_level(83), 3);
+        assert_eq!(beacon_pyramid_level(164), 4);
+        assert_eq!(beacon_pyramid_level(250), 4);
+        assert_eq!(beacon_effect_radius(0), 0.0);
+        assert_eq!(beacon_effect_radius(1), 20.0);
+        assert_eq!(beacon_effect_radius(2), 30.0);
+        assert_eq!(beacon_effect_radius(3), 40.0);
+        assert_eq!(beacon_effect_radius(4), 50.0);
+    }
+
+    #[test]
+    fn campfire_holds_four_items_and_cooks_in_30_seconds() {
+        let mut cf = CampfireState::new();
+        assert!(cf.add_item("raw_beef", "cooked_beef"));
+        assert!(cf.add_item("raw_porkchop", "cooked_porkchop"));
+        assert!(cf.add_item("raw_chicken", "cooked_chicken"));
+        assert!(cf.add_item("raw_cod", "cooked_cod"));
+        assert!(!cf.add_item("potato", "baked_potato"));
+        assert!(cf.step(29.0).is_empty());
+        let done = cf.step(1.0);
+        assert_eq!(done, vec!["cooked_beef", "cooked_porkchop", "cooked_chicken", "cooked_cod"]);
+        assert!(cf.slots.iter().all(|s| s.is_none()));
+    }
+
+    #[test]
+    fn block_entity_store_wires_campfire_beacon_hopper_and_spills_on_break() {
+        let mut store = BlockEntityStore::new();
+        let mut particles = crate::particles::ParticleStore::new();
+        store.register_campfire([2, 64, 2]);
+        assert!(store.campfire_add_item([2, 64, 2], "raw_beef", "cooked_beef"));
+        assert!(store.campfire_add_item([2, 64, 2], "potato", "baked_potato"));
+        store.register_hopper([3, 64, 2]);
+        assert_eq!(store.register_beacon([0, 64, 0], 164), 4);
+        assert_eq!(store.player_in_beacon_range(Vec3::new(40.0, 64.0, 0.0)), Some(4));
+        assert_eq!(store.player_in_beacon_range(Vec3::new(60.0, 64.0, 0.0)), None);
+
+        store.step(15.0, Vec3::ZERO, None, &mut particles);
+        assert!(store.completed_campfire_drops.is_empty());
+        assert_eq!(store.hopper_transfer_ready, vec![[3, 64, 2]]);
+        let spilled = store.remove_at([2, 64, 2]);
+        assert_eq!(spilled, vec!["raw_beef", "potato"]);
+    }
+
+    #[test]
+    fn broken_chest_does_not_respawn_phantom_lid_on_step() {
+        let mut store = BlockEntityStore::new();
+        let mut particles = crate::particles::ParticleStore::new();
+        let pos = [4, 64, 4];
+        store.register_chest_ex(pos, 0.0, true);
+        store.remove_at(pos);
+        store.step(0.5, Vec3::ZERO, Some(pos), &mut particles);
+        assert!(!store.chests.contains_key(&pos));
     }
 }

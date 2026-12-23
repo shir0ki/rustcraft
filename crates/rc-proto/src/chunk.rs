@@ -13,6 +13,8 @@ pub struct DecodedSection {
     pub block_count: i16,
     /// Flat array indexed as `(y << 8) | (z << 4) | x`.
     pub states: Vec<u32>,
+    /// Primary (center-voxel) biome registry ID decoded from the section's biome container.
+    pub primary_biome: Option<u32>,
 }
 
 /// Decoded chunk column `(chunk_x, chunk_z)` emitted from `rc-proto` to the engine.
@@ -95,8 +97,8 @@ pub fn decode_block_paletted_container(buf: &[u8], cursor: &mut usize) -> Result
     // Indirect palette (bpe 1..=8) vs Direct global palette (bpe >= 9).
     let palette = if bpe <= 8 {
         let palette_len = read_varint(buf, cursor)?;
-        if palette_len < 0 {
-            return Err(ProtoError::Io(format!("negative palette length: {palette_len}")));
+        if !(0..=4096).contains(&palette_len) {
+            return Err(ProtoError::Io(format!("invalid palette length: {palette_len}")));
         }
         let mut p = Vec::with_capacity(palette_len as usize);
         for _ in 0..palette_len {
@@ -152,24 +154,26 @@ pub fn decode_block_paletted_container(buf: &[u8], cursor: &mut usize) -> Result
     Ok(out)
 }
 
-/// Skip a biome `PalettedContainer` (64 entries = 4x4x4).
-pub fn skip_biome_paletted_container(buf: &[u8], cursor: &mut usize) -> Result<(), ProtoError> {
+/// Decode a biome `PalettedContainer` (64 entries = 4x4x4), returning the center biome registry ID.
+pub fn decode_biome_paletted_container(buf: &[u8], cursor: &mut usize) -> Result<Option<u32>, ProtoError> {
     if *cursor >= buf.len() {
         return Err(ProtoError::UnexpectedEof);
     }
     let bpe = buf[*cursor] as usize;
     *cursor += 1;
     if bpe == 0 {
-        let _biome_id = read_varint(buf, cursor)?;
-        return Ok(());
+        let biome_id = read_varint(buf, cursor)?.max(0) as u32;
+        return Ok(Some(biome_id));
     }
+    let mut palette = Vec::new();
     if bpe <= 3 {
         let palette_len = read_varint(buf, cursor)?;
         if palette_len < 0 || palette_len > 4096 {
             return Err(ProtoError::Io(format!("invalid biome palette length: {palette_len}")));
         }
+        palette.reserve(palette_len as usize);
         for _ in 0..palette_len {
-            let _ = read_varint(buf, cursor)?;
+            palette.push(read_varint(buf, cursor)?.max(0) as u32);
         }
     }
     let long_count_raw = read_varint(buf, cursor)?;
@@ -186,7 +190,35 @@ pub fn skip_biome_paletted_container(buf: &[u8], cursor: &mut usize) -> Result<(
     {
         return Err(ProtoError::UnexpectedEof);
     }
+    let start = *cursor;
     *cursor += byte_len;
+    let mut primary = palette.first().copied();
+    if bpe > 0 && bpe <= 64 && long_count > 0 {
+        let entries_per_long = (64 / bpe).max(1);
+        let sample_idx = 42usize; // center (2, 2, 2) in 4x4x4
+        let long_idx = sample_idx / entries_per_long;
+        let bit_off = (sample_idx % entries_per_long) * bpe;
+        if long_idx < long_count {
+            let off = start + long_idx * 8;
+            let word = u64::from_be_bytes([
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ]);
+            let mask = if bpe == 64 { u64::MAX } else { (1u64 << bpe) - 1 };
+            let raw = ((word >> bit_off) & mask) as u32;
+            primary = if bpe <= 3 {
+                palette.get(raw as usize).copied().or(primary)
+            } else {
+                Some(raw)
+            };
+        }
+    }
+    Ok(primary)
+}
+
+/// Skip a biome `PalettedContainer` (64 entries = 4x4x4).
+pub fn skip_biome_paletted_container(buf: &[u8], cursor: &mut usize) -> Result<(), ProtoError> {
+    let _ = decode_biome_paletted_container(buf, cursor)?;
     Ok(())
 }
 
@@ -197,8 +229,8 @@ pub fn decode_chunk_sections(data: &[u8], section_count: usize) -> Result<Vec<De
     for _ in 0..section_count {
         let block_count = read_i16_be(data, &mut cursor)?;
         let states = decode_block_paletted_container(data, &mut cursor)?;
-        skip_biome_paletted_container(data, &mut cursor)?;
-        sections.push(DecodedSection { block_count, states });
+        let primary_biome = decode_biome_paletted_container(data, &mut cursor)?;
+        sections.push(DecodedSection { block_count, states, primary_biome });
     }
     Ok(sections)
 }
@@ -257,27 +289,30 @@ pub fn decode_block_paletted_container_779(buf: &[u8], cursor: &mut usize) -> Re
     Ok(out)
 }
 
-/// Skip a 26.4.1 (`protocol >= 779`) biome `PalettedContainer` (64 entries, fixed-size long array).
-pub fn skip_biome_paletted_container_779(buf: &[u8], cursor: &mut usize) -> Result<(), ProtoError> {
+/// Decode a 26.4.1 (`protocol >= 779`) biome `PalettedContainer` (4096 entries, fixed-size long array),
+/// returning the center-voxel biome registry ID.
+pub fn decode_biome_paletted_container_779(buf: &[u8], cursor: &mut usize) -> Result<Option<u32>, ProtoError> {
     if *cursor >= buf.len() {
         return Err(ProtoError::UnexpectedEof);
     }
     let bpe = buf[*cursor] as usize;
     *cursor += 1;
     if bpe == 0 {
-        let _ = read_varint(buf, cursor)?;
-        return Ok(());
+        let biome_id = read_varint(buf, cursor)?.max(0) as u32;
+        return Ok(Some(biome_id));
     }
     if bpe > 64 {
         return Err(ProtoError::Io(format!("invalid biome bpe: {bpe}")));
     }
+    let mut palette = Vec::new();
     if bpe <= 3 {
         let palette_len = read_varint(buf, cursor)?;
         if palette_len < 0 || palette_len > 4096 {
             return Err(ProtoError::Io(format!("invalid biome palette length: {palette_len}")));
         }
+        palette.reserve(palette_len as usize);
         for _ in 0..palette_len {
-            let _ = read_varint(buf, cursor)?;
+            palette.push(read_varint(buf, cursor)?.max(0) as u32);
         }
     }
     let entries_per_long = 64 / bpe;
@@ -287,7 +322,34 @@ pub fn skip_biome_paletted_container_779(buf: &[u8], cursor: &mut usize) -> Resu
     if *cursor + byte_len > buf.len() {
         return Err(ProtoError::UnexpectedEof);
     }
+    let start = *cursor;
     *cursor += byte_len;
+    let mut primary = palette.first().copied();
+    if long_count > 0 {
+        let sample_idx = (8 << 8) | (8 << 4) | 8; // center (8, 8, 8)
+        let long_idx = sample_idx / entries_per_long;
+        let bit_off = (sample_idx % entries_per_long) * bpe;
+        if long_idx < long_count {
+            let off = start + long_idx * 8;
+            let word = u64::from_be_bytes([
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ]);
+            let mask = if bpe == 64 { u64::MAX } else { (1u64 << bpe) - 1 };
+            let raw = ((word >> bit_off) & mask) as u32;
+            primary = if bpe <= 3 {
+                palette.get(raw as usize).copied().or(primary)
+            } else {
+                Some(raw)
+            };
+        }
+    }
+    Ok(primary)
+}
+
+/// Skip a 26.4.1 (`protocol >= 779`) biome `PalettedContainer`.
+pub fn skip_biome_paletted_container_779(buf: &[u8], cursor: &mut usize) -> Result<(), ProtoError> {
+    let _ = decode_biome_paletted_container_779(buf, cursor)?;
     Ok(())
 }
 
@@ -302,8 +364,8 @@ pub fn decode_chunk_sections_779(data: &[u8], section_count: usize) -> Result<Ve
         let block_count = read_i16_be(data, &mut cursor)?;
         let _fluid_count = read_i16_be(data, &mut cursor)?;
         let states = decode_block_paletted_container_779(data, &mut cursor)?;
-        skip_biome_paletted_container_779(data, &mut cursor)?;
-        sections.push(DecodedSection { block_count, states });
+        let primary_biome = decode_biome_paletted_container_779(data, &mut cursor)?;
+        sections.push(DecodedSection { block_count, states, primary_biome });
     }
     Ok(sections)
 }
@@ -322,6 +384,29 @@ mod tests {
         assert_eq!(states.len(), SECTION_VOLUME);
         assert!(states.iter().all(|&id| id == 42));
         assert_eq!(cursor, buf.len());
+    }
+
+    #[test]
+    fn biome_paletted_container_779_decodes_single_and_indirect() {
+        let mut single = vec![0u8];
+        write_varint(&mut single, 47);
+        let mut c = 0;
+        assert_eq!(decode_biome_paletted_container_779(&single, &mut c).unwrap(), Some(47));
+
+        let mut indirect = vec![2u8]; // bpe=2 -> 32 entries/long -> 128 longs
+        write_varint(&mut indirect, 3);
+        write_varint(&mut indirect, 10);
+        write_varint(&mut indirect, 25);
+        write_varint(&mut indirect, 41);
+        let sample_idx = (8 << 8) | (8 << 4) | 8; // 2184
+        let long_idx = sample_idx / 32;
+        let bit_off = (sample_idx % 32) * 2;
+        for i in 0..128usize {
+            let w: u64 = if i == long_idx { 2u64 << bit_off } else { 0 };
+            indirect.extend_from_slice(&w.to_be_bytes());
+        }
+        let mut c2 = 0;
+        assert_eq!(decode_biome_paletted_container_779(&indirect, &mut c2).unwrap(), Some(41));
     }
 
     #[test]

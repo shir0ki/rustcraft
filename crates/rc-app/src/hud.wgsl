@@ -10,17 +10,12 @@ struct Globals {
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     sun_dir_time: vec4<f32>,
-    core_tiles_a: vec4<u32>,
-    core_tiles_b: vec4<u32>,
-    core_tiles_c: vec4<u32>,
-    core_tiles_d: vec4<u32>,
-    core_tiles_e: vec4<u32>,
-    core_tiles_f: vec4<u32>,
-    core_tiles_g: vec4<u32>,
-    core_tiles_h: vec4<u32>,
+    render_meta: vec4<u32>,
     bsl_params: vec4<f32>,
     weather_params: vec4<f32>,
     break_block: vec4<f32>,
+    biome_sky_color: vec4<f32>,
+    biome_fog_color: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -43,7 +38,7 @@ fn line_vs(input: LineIn) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn line_fs() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, 0.40);
+    return vec4<f32>(0.0, 0.0, 0.0, 0.58);
 }
 
 struct EntityIn {
@@ -220,10 +215,10 @@ fn sample_entity_skin_64(arch: u32, uv: vec2<f32>) -> vec4<f32> {
 
     // Default 0 / 1 = Classic Steve / Alex 64x64 Player Skin Layout
     let is_alex = arch == 1u;
-    let skin = select(vec3<f32>(0.84, 0.65, 0.50), vec3<f32>(0.92, 0.76, 0.62), is_alex) * grain;
-    let hair = select(vec3<f32>(0.24, 0.15, 0.08), vec3<f32>(0.76, 0.40, 0.16), is_alex) * grain;
-    let shirt = select(vec3<f32>(0.12, 0.62, 0.68), vec3<f32>(0.38, 0.62, 0.26), is_alex) * grain;
-    let pants = select(vec3<f32>(0.20, 0.22, 0.54), vec3<f32>(0.34, 0.26, 0.18), is_alex) * grain;
+    let skin = select(vec3<f32>(0.68, 0.46, 0.34), vec3<f32>(0.88, 0.70, 0.56), is_alex) * grain;
+    let hair = select(vec3<f32>(0.20, 0.13, 0.06), vec3<f32>(0.76, 0.40, 0.16), is_alex) * grain;
+    let shirt = select(vec3<f32>(0.02, 0.64, 0.64), vec3<f32>(0.38, 0.62, 0.26), is_alex) * grain;
+    let pants = select(vec3<f32>(0.26, 0.22, 0.62), vec3<f32>(0.34, 0.26, 0.18), is_alex) * grain;
     let shoe = vec3<f32>(0.34, 0.34, 0.36) * grain;
 
     var col = skin;
@@ -279,7 +274,7 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
     let sun_dir = normalize(globals.sun_dir_time.xyz);
     let day = smoothstep(-0.18, 0.25, sun_dir.y);
     let n = normalize(input.normal);
-    let dim = globals.core_tiles_h.y;
+    let dim = globals.render_meta.y & 0xFFu;
 
     let base_mode = input.tex_mode & 0x0Fu;
     let enchanted = (input.tex_mode & 0x10u) != 0u;
@@ -287,7 +282,7 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
     var emissive = 0.0;
     if (base_mode == 1u) {
         // Real 16x16 Vanilla Atlas Tile (first-person held blocks & alpha-cutout 3D tools/items)
-        let cols = globals.core_tiles_c.y;
+        let cols = globals.render_meta.x;
         let col = input.tex_id % cols;
         let row = input.tex_id / cols;
         let px = min(u32(clamp(input.uv.x, 0.0, 0.999) * 16.0), 15u);
@@ -299,11 +294,37 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
         base_col = texel.rgb * input.color;
     } else if (base_mode == 2u) {
         // 64x64 Mojang UV Entity / Player Skin sheet
-        let skin_s = sample_entity_skin_64(input.tex_id, input.uv);
-        base_col = skin_s.rgb * input.color;
-        emissive = skin_s.a;
+        if (input.tex_id == 0u && globals.render_meta.z > 0u) {
+            // Bit-exact official Mojang 64x64 `steve.png` packed as 4x4 16x16 sRGB tiles in atlas_tex
+            let cols = globals.render_meta.x;
+            let sx = clamp(u32(floor(input.uv.x * 64.0)), 0u, 63u);
+            let sy = clamp(u32(floor(input.uv.y * 64.0)), 0u, 63u);
+            let t_idx = globals.render_meta.z + (sy / 16u) * 4u + (sx / 16u);
+            let col = t_idx % cols;
+            let row = t_idx / cols;
+            let texel = textureLoad(atlas_tex, vec2<i32>(i32(col * 16u + (sx % 16u)), i32(row * 16u + (sy % 16u))), 0);
+            base_col = texel.rgb * input.color;
+        } else {
+            let skin_s = sample_entity_skin_64(input.tex_id, input.uv);
+            let skin_lin = pow(max(skin_s.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+            base_col = skin_lin * input.color;
+            emissive = skin_s.a;
+        }
     } else if (base_mode == 4u) {
         // 64x64 Mojang Player Second Layer (Hat 32..64,0..16 & Jacket 16..40,32..48) with alpha cutout
+        if (input.tex_id == 0u && globals.render_meta.z > 0u) {
+            let cols = globals.render_meta.x;
+            let sx = clamp(u32(floor(input.uv.x * 64.0)), 0u, 63u);
+            let sy = clamp(u32(floor(input.uv.y * 64.0)), 0u, 63u);
+            let t_idx = globals.render_meta.z + (sy / 16u) * 4u + (sx / 16u);
+            let col = t_idx % cols;
+            let row = t_idx / cols;
+            let texel = textureLoad(atlas_tex, vec2<i32>(i32(col * 16u + (sx % 16u)), i32(row * 16u + (sy % 16u))), 0);
+            if (texel.a < 0.25) {
+                discard;
+            }
+            base_col = texel.rgb * input.color;
+        } else {
         let px = clamp(i32(floor(input.uv.x * 64.0)), 0, 63);
         let py = clamp(i32(floor(input.uv.y * 64.0)), 0, 63);
         let is_alex = input.tex_id == 1u;
@@ -327,7 +348,8 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
         if (!keep) {
             discard;
         }
-        base_col = ov_col * input.color;
+        base_col = pow(max(ov_col, vec3<f32>(0.0)), vec3<f32>(2.2)) * input.color;
+        }
     }
 
     var shaded = vec3<f32>(0.0);
@@ -346,9 +368,9 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
         } else if (dim == 2u) {
             lum = vec3<f32>(0.64, 0.58, 0.76);
         } else {
-            let sky_scale = mix(0.28, 1.0, day) * (1.0 - rain * 0.24);
-            let sky_tint = mix(vec3<f32>(0.68, 0.76, 1.0), vec3<f32>(1.0, 1.0, 1.0), day);
-            lum = clamp(sky_tint * sky_scale + vec3<f32>(night_vision * 0.65 + thunder * 0.5), vec3<f32>(0.16), vec3<f32>(1.0));
+            let sky_scale = mix(0.10, 1.0, day) * (1.0 - rain * 0.24);
+            let sky_tint = mix(vec3<f32>(0.50, 0.62, 0.96), vec3<f32>(1.0, 1.0, 1.0), day);
+            lum = clamp(sky_tint * sky_scale + vec3<f32>(night_vision * 0.65 + thunder * 0.5), vec3<f32>(0.06), vec3<f32>(1.0));
         }
         shaded = base_col * dir_shade * lum;
     } else {
@@ -376,7 +398,7 @@ fn entity_fs(input: EntityOut) -> @location(0) vec4<f32> {
     let fog_start = select(select(76.0, 22.0, dim == 1u), 36.0, dim == 2u);
     let fog_end = select(select(164.0, 88.0, dim == 1u), 116.0, dim == 2u);
     let fog_amt = clamp(smoothstep(fog_start, fog_end, cyl_dist) + rain * smoothstep(14.0, 82.0, dist) * 0.46, 0.0, 1.0);
-    var fog_col = mix(vec3<f32>(0.016, 0.026, 0.068), vec3<f32>(0.53, 0.70, 0.98), day);
+    var fog_col = mix(vec3<f32>(0.0065, 0.010, 0.028), vec3<f32>(0.50, 0.67, 1.00), day);
     fog_col = mix(fog_col, mix(vec3<f32>(0.025, 0.035, 0.055), vec3<f32>(0.24, 0.28, 0.34), day), rain * 0.80);
     if (dim == 1u) {
         fog_col = vec3<f32>(0.20, 0.032, 0.028);
@@ -445,7 +467,7 @@ fn hud_tex_vs(input: HudTexIn) -> HudTexOut {
 fn hud_tex_fs(input: HudTexOut) -> @location(0) vec4<f32> {
     let enchanted = (input.tile_idx & 0x80000000u) != 0u;
     let raw_tile = input.tile_idx & 0x7FFFFFFFu;
-    let cols = globals.core_tiles_c.y;
+    let cols = globals.render_meta.x;
     let col = raw_tile % cols;
     let row = raw_tile / cols;
     let px = min(u32(clamp(input.uv.x, 0.0, 0.999) * 16.0), 15u);

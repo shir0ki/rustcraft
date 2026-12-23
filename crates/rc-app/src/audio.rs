@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use rodio::{Decoder, OutputStream, Sink};
+use rodio::{Decoder, OutputStream, Sink, SpatialSink};
+use crate::settings::{AudioSettings, SoundCategory};
 
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -37,8 +38,42 @@ pub enum SoundEvent {
     Hurt,
 }
 
+impl SoundEvent {
+    pub fn category(self) -> SoundCategory {
+        match self {
+            SoundEvent::BreakStone
+            | SoundEvent::BreakWood
+            | SoundEvent::BreakGrass
+            | SoundEvent::BreakSand
+            | SoundEvent::BreakGlass
+            | SoundEvent::PlaceBlock
+            | SoundEvent::ChestOpen
+            | SoundEvent::ChestClose => SoundCategory::Blocks,
+            SoundEvent::StepStone
+            | SoundEvent::StepWood
+            | SoundEvent::StepGrass
+            | SoundEvent::StepSand
+            | SoundEvent::LevelUp
+            | SoundEvent::Eat
+            | SoundEvent::Drink
+            | SoundEvent::Splash
+            | SoundEvent::Hurt => SoundCategory::Players,
+            SoundEvent::UiClick => SoundCategory::Ui,
+        }
+    }
+}
+
 enum AudioCmd {
     PlaySfx(PathBuf, f32, f32),
+    PlaySfx3D {
+        path: PathBuf,
+        vol: f32,
+        pitch: f32,
+        emitter: [f32; 3],
+        left_ear: [f32; 3],
+        right_ear: [f32; 3],
+    },
+    SetMusicVolume(f32),
     ToggleMusic,
 }
 
@@ -48,6 +83,9 @@ pub struct SoundEngine {
     pub music_tracks: Vec<PathBuf>,
     pub sfx_count: usize,
     pub music_enabled: bool,
+    pub settings: AudioSettings,
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
     rng: u64,
 }
 
@@ -65,7 +103,10 @@ impl SoundEngine {
                 let Ok((_stream, stream_handle)) = OutputStream::try_default() else {
                     return;
                 };
+                const MAX_ACTIVE_VOICES: usize = 24;
                 let music_sink = Sink::try_new(&stream_handle).ok();
+                let mut active_sinks: Vec<Sink> = Vec::with_capacity(MAX_ACTIVE_VOICES);
+                let mut active_spatial: Vec<SpatialSink> = Vec::with_capacity(MAX_ACTIVE_VOICES);
                 let mut music_on = true;
                 let mut track_idx = 0usize;
 
@@ -76,13 +117,40 @@ impl SoundEngine {
                 }
 
                 loop {
+                    active_sinks.retain(|s| !s.empty());
+                    active_spatial.retain(|s| !s.empty());
                     match rx.recv_timeout(std::time::Duration::from_secs(2)) {
                         Ok(AudioCmd::PlaySfx(path, vol, pitch)) => {
-                            if let Ok(sink) = Sink::try_new(&stream_handle) {
-                                sink.set_volume(vol);
-                                sink.set_speed(pitch);
-                                enqueue_file(&sink, &path);
-                                sink.detach();
+                            let vol = vol.clamp(0.0, 1.0);
+                            if vol > 0.001 && active_sinks.len() + active_spatial.len() < MAX_ACTIVE_VOICES {
+                                if let Ok(sink) = Sink::try_new(&stream_handle) {
+                                    sink.set_volume(vol);
+                                    sink.set_speed(pitch);
+                                    enqueue_file(&sink, &path);
+                                    if !sink.empty() {
+                                        active_sinks.push(sink);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(AudioCmd::PlaySfx3D { path, vol, pitch, emitter, left_ear, right_ear }) => {
+                            let vol = vol.clamp(0.0, 1.0);
+                            if vol > 0.001 && active_sinks.len() + active_spatial.len() < MAX_ACTIVE_VOICES {
+                                if let Ok(file) = File::open(&path) {
+                                    if let Ok(source) = Decoder::new(BufReader::new(file)) {
+                                        if let Ok(sink) = SpatialSink::try_new(&stream_handle, emitter, left_ear, right_ear) {
+                                            sink.set_volume(vol);
+                                            sink.set_speed(pitch);
+                                            sink.append(source);
+                                            active_spatial.push(sink);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(AudioCmd::SetMusicVolume(vol)) => {
+                            if let Some(sink) = &music_sink {
+                                sink.set_volume(vol.clamp(0.0, 1.0));
                             }
                         }
                         Ok(AudioCmd::ToggleMusic) => {
@@ -118,11 +186,33 @@ impl SoundEngine {
             music_tracks,
             sfx_count,
             music_enabled: true,
+            settings: AudioSettings::default(),
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
             rng: 0x517C_C1B7_2722_0A95,
         }
     }
 
+    /// Update live 3D audio listener transform from the player camera each frame.
+    pub fn set_listener(&mut self, pos: [f32; 3], right: [f32; 3]) {
+        self.listener_pos = pos;
+        self.listener_right = right;
+    }
+
+    /// Apply updated Vanilla Music & Sounds + 3D Directional Audio settings live.
+    pub fn apply_settings(&mut self, cfg: &AudioSettings) {
+        self.settings = cfg.clone();
+        let music_vol = 0.28 * self.settings.category_gain(SoundCategory::Music);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(AudioCmd::SetMusicVolume(music_vol));
+        }
+    }
+
     pub fn play(&mut self, event: SoundEvent) {
+        let gain = self.settings.category_gain(event.category());
+        if gain <= 0.001 {
+            return;
+        }
         let Some(tx) = &self.tx else { return };
         let Some(list) = self.sfx_map.get(&event) else { return };
         if list.is_empty() {
@@ -133,7 +223,7 @@ impl SoundEngine {
         self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
         let r = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
 
-        let (vol, pitch) = match event {
+        let (base_vol, pitch) = match event {
             SoundEvent::StepStone | SoundEvent::StepWood | SoundEvent::StepGrass | SoundEvent::StepSand => {
                 (0.24, 0.90 + r * 0.20)
             }
@@ -141,14 +231,79 @@ impl SoundEngine {
             SoundEvent::ChestOpen | SoundEvent::ChestClose => (0.48, 0.94 + r * 0.12),
             _ => (0.55, 0.88 + r * 0.24),
         };
-        let _ = tx.send(AudioCmd::PlaySfx(list[idx].clone(), vol, pitch));
+        let _ = tx.send(AudioCmd::PlaySfx(list[idx].clone(), base_vol * gain, pitch));
+    }
+
+    /// Play a world-space sound using real 3D Spatial Audio (rodio::SpatialSink) when
+    /// `directional_audio` is enabled, or distance-attenuated stereo when disabled.
+    pub fn play_at(&mut self, event: SoundEvent, emitter: [f32; 3]) {
+        let gain = self.settings.category_gain(event.category());
+        if gain <= 0.001 {
+            return;
+        }
+        let dx = emitter[0] - self.listener_pos[0];
+        let dy = emitter[1] - self.listener_pos[1];
+        let dz = emitter[2] - self.listener_pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        // Vanilla Minecraft 16-block rolloff radius
+        let atten = (1.0 - dist / 16.0).clamp(0.0, 1.0);
+        if atten <= 0.005 {
+            return;
+        }
+        let Some(tx) = &self.tx else { return };
+        let Some(list) = self.sfx_map.get(&event) else { return };
+        if list.is_empty() {
+            return;
+        }
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let idx = ((self.rng >> 32) as usize) % list.len();
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let r = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+
+        let (base_vol, pitch) = match event {
+            SoundEvent::StepStone | SoundEvent::StepWood | SoundEvent::StepGrass | SoundEvent::StepSand => {
+                (0.24, 0.90 + r * 0.20)
+            }
+            SoundEvent::ChestOpen | SoundEvent::ChestClose => (0.48, 0.94 + r * 0.12),
+            _ => (0.55, 0.88 + r * 0.24),
+        };
+        if self.settings.directional_audio {
+            // Stereo ear separation scaled for crisp headphone/speaker 3D panning
+            let ear_half = if self.settings.audio_device_idx == 1 { 0.35 } else { 0.22 };
+            let rlen = (self.listener_right[0] * self.listener_right[0]
+                + self.listener_right[1] * self.listener_right[1]
+                + self.listener_right[2] * self.listener_right[2])
+                .sqrt()
+                .max(1e-4);
+            let rx = (self.listener_right[0] / rlen) * ear_half;
+            let ry = (self.listener_right[1] / rlen) * ear_half;
+            let rz = (self.listener_right[2] / rlen) * ear_half;
+            let left_ear = [self.listener_pos[0] - rx, self.listener_pos[1] - ry, self.listener_pos[2] - rz];
+            let right_ear = [self.listener_pos[0] + rx, self.listener_pos[1] + ry, self.listener_pos[2] + rz];
+            // rodio::SpatialSink applies its own distance attenuation; avoid double-attenuating.
+            let vol = (base_vol * gain).clamp(0.0, 1.0);
+            let _ = tx.send(AudioCmd::PlaySfx3D {
+                path: list[idx].clone(),
+                vol,
+                pitch,
+                emitter,
+                left_ear,
+                right_ear,
+            });
+        } else {
+            let vol = (base_vol * gain * atten).clamp(0.0, 1.0);
+            let _ = tx.send(AudioCmd::PlaySfx(list[idx].clone(), vol, pitch));
+        }
     }
 
     pub fn toggle_music(&mut self) -> bool {
-        self.music_enabled = !self.music_enabled;
         if let Some(tx) = &self.tx {
-            let _ = tx.send(AudioCmd::ToggleMusic);
+            if tx.send(AudioCmd::ToggleMusic).is_err() {
+                self.tx = None;
+                return self.music_enabled;
+            }
         }
+        self.music_enabled = !self.music_enabled;
         self.music_enabled
     }
 }

@@ -92,8 +92,13 @@ pub fn discover_blocks_json(cli_override: Option<&Path>) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let unified = crate::game_assets::unified_assets_root();
     let mut candidates = vec![
+        unified.join("blocks.json"),
+        unified.join("reports").join("blocks.json"),
+        unified.join("server").join("generated").join("reports").join("blocks.json"),
         PathBuf::from("assets/blocks.json"),
+        PathBuf::from("assets/reports/blocks.json"),
         PathBuf::from("reports/blocks.json"),
         PathBuf::from("blocks.json"),
     ];

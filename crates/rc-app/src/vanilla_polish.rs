@@ -56,10 +56,16 @@ pub struct ScreenFilterState {
     pub portal_distortion: f32,  // 0.0..=1.0
     pub wearing_pumpkin: bool,
     pub view_bobbing_enabled: bool,
+    pub darkness_pulse: f32, // 1.19 Warden Darkness effect pulsing strength (0..=1)
+    pub spyglass_zoom: f32,  // 1.17 Spyglass scope zoom strength (0..=1)
 }
 
 impl ScreenFilterState {
     pub fn append_overlays(&self, verts: &mut Vec<HudVertex>) {
+        self.append_overlays_with_scale(verts, 1.0);
+    }
+
+    pub fn append_overlays_with_scale(&self, verts: &mut Vec<HudVertex>, darkness_scale: f32) {
         // 1. Powder Snow icy vignette around screen edges
         if self.powder_snow_freeze > 0.02 {
             let a = (self.powder_snow_freeze * 0.62).clamp(0.0, 0.65);
@@ -74,6 +80,12 @@ impl ScreenFilterState {
             let a = (self.portal_distortion * 0.48).clamp(0.0, 0.55);
             push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.56, 0.14, 0.86, a]);
         }
+        // 2.5. 1.19 Warden Darkness pulsing vignette (deep sculk-black edge & atmospheric dim)
+        let eff_dark = self.darkness_pulse * darkness_scale.clamp(0.0, 1.0);
+        if eff_dark > 0.02 {
+            let a = (eff_dark * 0.78).clamp(0.0, 0.85);
+            push_rect(verts, -1.0, -1.0, 1.0, 1.0, [0.01, 0.03, 0.04, a]);
+        }
         // 3. Carved Pumpkin helmet vision mask (classic black border with eye/mouth cutouts)
         if self.wearing_pumpkin {
             let blk = [0.02, 0.02, 0.02, 0.96];
@@ -82,6 +94,24 @@ impl ScreenFilterState {
             push_rect(verts, -1.0, -0.48, -0.68, 0.48, blk);
             push_rect(verts, 0.68, -0.48, 1.0, 0.48, blk);
             push_rect(verts, -0.10, -0.05, 0.10, 0.48, blk); // nose bridge
+        }
+        // 4. 1.17 Spyglass scope overlay (black outer mask + square copper/brass viewport rim)
+        if self.spyglass_zoom > 0.08 {
+            let a = (self.spyglass_zoom * 0.98).clamp(0.0, 0.98);
+            let blk = [0.01, 0.01, 0.015, a];
+            let rim = [0.48, 0.30, 0.16, a];
+            let half_x = 0.36;
+            let half_y = 0.62;
+            let b = 0.018;
+            push_rect(verts, -1.0, half_y, 1.0, 1.0, blk);
+            push_rect(verts, -1.0, -1.0, 1.0, -half_y, blk);
+            push_rect(verts, -1.0, -half_y, -half_x, half_y, blk);
+            push_rect(verts, half_x, -half_y, 1.0, half_y, blk);
+            // Inner copper spyglass bezel
+            push_rect(verts, -half_x, half_y - b, half_x, half_y, rim);
+            push_rect(verts, -half_x, -half_y, half_x, -half_y + b, rim);
+            push_rect(verts, -half_x, -half_y, -half_x + b * 0.7, half_y, rim);
+            push_rect(verts, half_x - b * 0.7, -half_y, half_x, half_y, rim);
         }
     }
 }
@@ -195,14 +225,41 @@ pub fn draw_f3_f4_gamemode_wheel(
 
 /// Draw Java 1.9+ Crosshair Attack Cooldown Indicator bar right below the center crosshair.
 pub fn draw_java_attack_cooldown(verts: &mut Vec<HudVertex>, charge_frac: f32) {
-    if charge_frac >= 0.995 {
+    draw_java_attack_cooldown_mode(verts, charge_frac, 1, 16.0 / 9.0, false);
+}
+
+/// Draw Java 1.9+ Attack Cooldown Indicator respecting `attack_indicator` (`0=Off, 1=Crosshair, 2=Hotbar`).
+pub fn draw_java_attack_cooldown_mode(
+    verts: &mut Vec<HudVertex>,
+    charge_frac: f32,
+    mode: u8,
+    aspect: f32,
+    main_hand_left: bool,
+) {
+    if mode == 0 || charge_frac >= 0.995 {
+        return;
+    }
+    let frac = charge_frac.clamp(0.0, 1.0);
+    if mode == 2 {
+        // Hotbar mode: compact vertical sword-charge meter beside hotbar (opposite offhand)
+        let safe_aspect = aspect.max(0.5);
+        let py = crate::ui::theme::VANILLA_GUI_PX;
+        let px = py / safe_aspect;
+        let bar_half = 91.0 * px;
+        let x0 = if main_hand_left { -bar_half - 22.0 * px } else { bar_half + 6.0 * px };
+        let x1 = x0 + 16.0 * px;
+        let y0 = -1.0 + 3.0 * py;
+        let y1 = y0 + 18.0 * py;
+        push_rect(verts, x0, y0, x1, y1, [0.08, 0.08, 0.08, 0.72]);
+        let fill_y1 = y0 + (y1 - y0) * frac;
+        push_rect(verts, x0 + 2.0 * px, y0 + 2.0 * py, x1 - 2.0 * px, fill_y1.max(y0 + 2.0 * py), [0.95, 0.96, 0.98, 0.94]);
         return;
     }
     let w = 0.055;
     let y0 = -0.052;
     let y1 = -0.042;
     push_rect(verts, -w, y0, w, y1, [0.08, 0.08, 0.08, 0.75]);
-    push_rect(verts, -w, y0, -w + (2.0 * w) * charge_frac.clamp(0.0, 1.0), y1, [0.95, 0.96, 0.98, 0.92]);
+    push_rect(verts, -w, y0, -w + (2.0 * w) * frac, y1, [0.95, 0.96, 0.98, 0.92]);
 }
 
 /// Draw active OS IME composition preedit preview bar near the bottom chat line.
@@ -214,9 +271,42 @@ pub fn draw_ime_preedit_bar(verts: &mut Vec<HudVertex>, preedit: &str, aspect: f
     draw_text_left(verts, &format!("IME: {preedit}"), -0.94, -0.83, 0.0038, aspect, [0.55, 0.92, 1.0, 1.0]);
 }
 
+/// 1.21.9 Text input double-click word selection: returns `(start_byte, end_byte)` of the word at `cursor`.
+pub fn select_word_at(text: &str, cursor: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let idx = cursor.min(text.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = idx;
+    for (bi, ch) in text[..idx].char_indices().rev() {
+        if is_word(ch) {
+            start = bi;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    for (off, ch) in text[idx..].char_indices() {
+        if is_word(ch) {
+            end = idx + off + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_selects_word_at_cursor_1_21_9() {
+        let s = "/give @s diamond_sword 1";
+        let (a, b) = select_word_at(s, 14);
+        assert_eq!(&s[a..b], "diamond_sword");
+    }
 
     #[test]
     fn f3_c_formats_vanilla_tp_command() {
@@ -230,5 +320,37 @@ mod tests {
         dt.cycle_wheel(); // 2 = adventure
         assert_eq!(dt.confirm_wheel(), "/gamemode adventure");
         assert_eq!(dt.toggle_f3_n(), "/gamemode spectator");
+    }
+}
+
+#[cfg(test)]
+mod v68_polish_tests {
+    use super::*;
+
+    #[test]
+    fn attack_indicator_modes_respect_off_crosshair_hotbar() {
+        let mut v_off = Vec::new();
+        draw_java_attack_cooldown_mode(&mut v_off, 0.5, 0, 16.0 / 9.0, false);
+        assert!(v_off.is_empty());
+
+        let mut v_cross = Vec::new();
+        draw_java_attack_cooldown_mode(&mut v_cross, 0.5, 1, 16.0 / 9.0, false);
+        assert!(!v_cross.is_empty());
+
+        let mut v_hotbar = Vec::new();
+        draw_java_attack_cooldown_mode(&mut v_hotbar, 0.5, 2, 16.0 / 9.0, true);
+        assert!(!v_hotbar.is_empty());
+    }
+
+    #[test]
+    fn darkness_pulsing_scale_zero_suppresses_overlay() {
+        let f = ScreenFilterState { darkness_pulse: 0.8, ..Default::default() };
+        let mut v_zero = Vec::new();
+        f.append_overlays_with_scale(&mut v_zero, 0.0);
+        assert!(v_zero.is_empty());
+
+        let mut v_full = Vec::new();
+        f.append_overlays_with_scale(&mut v_full, 1.0);
+        assert!(!v_full.is_empty());
     }
 }

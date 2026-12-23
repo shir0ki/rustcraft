@@ -21,8 +21,8 @@ pub struct SkinPalette {
 #[derive(Debug)]
 pub enum CacheEvent {
     SkinReady { uuid: [u8; 16], palette: SkinPalette },
-    ResourcePackReady { path: PathBuf, sha1_ok: bool },
-    ResourcePackFailed { url: String, reason: String },
+    ResourcePackReady { uuid: [u8; 16], url: String, path: PathBuf, sha1_ok: bool },
+    ResourcePackFailed { uuid: [u8; 16], url: String, reason: String },
 }
 
 pub struct NetAssetCache {
@@ -77,7 +77,7 @@ impl NetAssetCache {
     }
 
     /// Queue an asynchronous download + SHA-1 verification of a server Resource Pack ZIP.
-    pub fn request_resource_pack(&mut self, url: String, expected_sha1: String) {
+    pub fn request_resource_pack(&mut self, uuid: [u8; 16], url: String, expected_sha1: String) {
         if url.is_empty() || !self.pending_packs.insert(url.clone()) {
             return;
         }
@@ -96,7 +96,7 @@ impl NetAssetCache {
             let path = dir.join(format!("{safe_name}.zip"));
             if !path.exists() {
                 if let Err(reason) = download_url_to_file(&url, &path) {
-                    let _ = tx.send(CacheEvent::ResourcePackFailed { url, reason });
+                    let _ = tx.send(CacheEvent::ResourcePackFailed { uuid, url, reason });
                     return;
                 }
             }
@@ -112,7 +112,7 @@ impl NetAssetCache {
             } else {
                 true
             };
-            let _ = tx.send(CacheEvent::ResourcePackReady { path, sha1_ok });
+            let _ = tx.send(CacheEvent::ResourcePackReady { uuid, url, path, sha1_ok });
         });
     }
 
@@ -125,7 +125,8 @@ impl NetAssetCache {
                     self.skins.insert(*uuid, *palette);
                     self.pending_skins.remove(uuid);
                 }
-                CacheEvent::ResourcePackReady { path, sha1_ok } => {
+                CacheEvent::ResourcePackReady { url, path, sha1_ok, .. } => {
+                    self.pending_packs.remove(url);
                     if *sha1_ok {
                         self.active_server_pack = Some(path.clone());
                     }
@@ -198,4 +199,113 @@ pub fn sample_skin_png(path: &Path) -> Option<SkinPalette> {
         head_rgb: avg_rect(8, 8, 16, 16),
         body_rgb: avg_rect(20, 20, 28, 32),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn wait_event(cache: &mut NetAssetCache) -> CacheEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let evs = cache.poll();
+            if let Some(ev) = evs.into_iter().next() {
+                return ev;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for CacheEvent");
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn resource_pack_http_download_sha1_and_repoll_work() {
+        let payload = b"PK\x03\x04fake-pack-bytes";
+        let digest = rc_proto::crypto::sha1_digest(payload);
+        let good_sha1: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let bad_sha1 = "0".repeat(40);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = [0u8; 512];
+                let n = sock.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                if head.contains("GET /missing.zip") {
+                    let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(payload);
+                }
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("rc_net_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let mut cache = NetAssetCache::new(&tmp_dir);
+
+        // 1. Valid SHA-1 download
+        let u1 = [1u8; 16];
+        let good_url = format!("http://127.0.0.1:{port}/good.zip");
+        cache.request_resource_pack(u1, good_url.clone(), good_sha1.clone());
+        match wait_event(&mut cache) {
+            CacheEvent::ResourcePackReady { uuid, url, path, sha1_ok } => {
+                assert_eq!(uuid, u1);
+                assert_eq!(url, good_url);
+                assert!(sha1_ok);
+                assert_eq!(cache.active_server_pack.as_deref(), Some(path.as_path()));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. Mismatched SHA-1 does not replace active_server_pack
+        let saved_active = cache.active_server_pack.clone();
+        let u2 = [2u8; 16];
+        let bad_url = format!("http://127.0.0.1:{port}/bad.zip");
+        cache.request_resource_pack(u2, bad_url.clone(), bad_sha1);
+        match wait_event(&mut cache) {
+            CacheEvent::ResourcePackReady { uuid, url, sha1_ok, .. } => {
+                assert_eq!(uuid, u2);
+                assert_eq!(url, bad_url);
+                assert!(!sha1_ok);
+                assert_eq!(cache.active_server_pack, saved_active);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. 404 returns ResourcePackFailed with matching UUID & clears pending_packs
+        let u3 = [3u8; 16];
+        let miss_url = format!("http://127.0.0.1:{port}/missing.zip");
+        cache.request_resource_pack(u3, miss_url.clone(), "f".repeat(40));
+        match wait_event(&mut cache) {
+            CacheEvent::ResourcePackFailed { uuid, url, .. } => {
+                assert_eq!(uuid, u3);
+                assert_eq!(url, miss_url);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. Re-requesting good_url after completion succeeds (pending_packs was cleaned up)
+        let u4 = [4u8; 16];
+        cache.request_resource_pack(u4, good_url.clone(), good_sha1);
+        match wait_event(&mut cache) {
+            CacheEvent::ResourcePackReady { uuid, sha1_ok, .. } => {
+                assert_eq!(uuid, u4);
+                assert!(sha1_ok);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

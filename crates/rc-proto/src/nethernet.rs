@@ -55,7 +55,7 @@ fn gen_network_id() -> u64 {
     ns ^ 0x5255_5354_4352_4146
 }
 
-/// Remove `a=identity:...` lines from an SDP document before passing it to `webrtc-rs`.
+// Remove `a=identity:...` lines from an SDP document before passing it to `webrtc-rs`.
 
 /// Build and inject a self-signed ES384 `a=identity:` attribute (RFC 8827 §5 / Mojang NetherNet)
 /// into the client's SDP offer so `online-mode=false` BDS 1.26.60+ accepts the signaling handshake.
@@ -184,10 +184,15 @@ pub async fn http_post_nethernet_sdp(
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
         let mut raw = Vec::with_capacity(4096);
+        const MAX_HTTP_BODY_BYTES: u64 = 4 * 1024 * 1024;
         stream
+            .take(MAX_HTTP_BODY_BYTES + 1)
             .read_to_end(&mut raw)
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
+        if (raw.len() as u64) > MAX_HTTP_BODY_BYTES {
+            return Err(ProtoError::Io("NetherNet HTTP response exceeded size cap".to_owned()));
+        }
         let sep_pos = raw.windows(4).position(|w| w == b"\r\n\r\n");
         let (header_bytes, raw_body) = match sep_pos {
             Some(pos) => (&raw[..pos], &raw[pos + 4..]),
@@ -288,7 +293,6 @@ impl NetherNetClientConn {
         reliable.on_open(Box::new(move || {
             let reliable_for_open = reliable_for_open.clone();
             let open_tx = open_tx.clone();
-            let tx = tx.clone();
             Box::pin(async move {
                 match reliable_for_open.detach().await {
                     Ok(raw_dc) => {
@@ -348,7 +352,7 @@ impl NetherNetClientConn {
             )));
         }
 
-        let mut clean_answer = strip_sdp_identity_lines(&answer_body).replace("10.127.0.1", "127.0.0.1");
+        let mut clean_answer = strip_sdp_identity_lines(&answer_body);
         if !clean_answer.contains("a=candidate:") {
             clean_answer.push_str(&format!(
                 "a=candidate:1 1 udp 2130706431 {host} {port} typ host\r\n"
@@ -535,9 +539,10 @@ impl NetherNetClientConn {
             let algo = body[0];
             let data = &body[1..];
             if algo == 0x00 {
-                let mut dec = DeflateDecoder::new(data);
+                const MAX_DECOMPRESSED_LEN: usize = 16 * 1024 * 1024;
+                let mut dec = DeflateDecoder::new(data).take((MAX_DECOMPRESSED_LEN + 1) as u64);
                 let mut decompressed = Vec::new();
-                if dec.read_to_end(&mut decompressed).is_err() {
+                if dec.read_to_end(&mut decompressed).is_err() || decompressed.len() > MAX_DECOMPRESSED_LEN {
                     return Ok(Vec::new());
                 }
                 decompressed
@@ -1623,6 +1628,7 @@ pub fn parse_sub_chunk_response(body: &[u8]) -> Option<(i32, [i32; 3], Vec<([i8;
             for _ in 0..16 {
                 let row_len = read_uvarint(body, &mut c).ok()? as usize;
                 c = c.checked_add(row_len)?;
+                if c > body.len() { return None; }
             }
         }
         // RenderHeightMapType (u8) + Optional RenderHeightMap
@@ -1634,6 +1640,7 @@ pub fn parse_sub_chunk_response(body: &[u8]) -> Option<(i32, [i32; 3], Vec<([i8;
             for _ in 0..16 {
                 let row_len = read_uvarint(body, &mut c).ok()? as usize;
                 c = c.checked_add(row_len)?;
+                if c > body.len() { return None; }
             }
         }
         // Optional BlobHash (u64)
@@ -1770,7 +1777,7 @@ pub fn parse_player_enchant_options(body: &[u8]) -> Option<Vec<(u8, String, u32)
         c = c.checked_add(4)?; // ItemEnchantments.Slot (i32 LE)
         for _ in 0..3 {
             let ec = read_uvarint(body, &mut c).ok()? as usize;
-            c = c.checked_add(ec * 2)?; // each EnchantmentInstance = Type(u8) + Level(u8)
+            c = ec.checked_mul(2).and_then(|n| c.checked_add(n))?; // each EnchantmentInstance = Type(u8) + Level(u8)
         }
         let name = read_mcbe_string(body, &mut c)?;
         let recipe_id = read_uvarint(body, &mut c).ok()?;

@@ -53,8 +53,10 @@ pub fn filter_languages(query: &str) -> Vec<(usize, &'static LanguageInfo)> {
 /// Global active localization store so every UI screen can call `i18n::t("key")` cleanly.
 static ACTIVE_I18N: OnceLock<RwLock<VanillaI18n>> = OnceLock::new();
 
+const DEFAULT_LANG: &str = "zh_cn";
+
 fn global_store() -> &'static RwLock<VanillaI18n> {
-    ACTIVE_I18N.get_or_init(|| RwLock::new(VanillaI18n::for_language("zh_cn")))
+    ACTIVE_I18N.get_or_init(|| RwLock::new(VanillaI18n::for_language(DEFAULT_LANG)))
 }
 
 /// Translates `key` using the currently active language.
@@ -70,7 +72,7 @@ pub fn active_lang_code() -> String {
     global_store()
         .read()
         .map(|g| g.lang_code.clone())
-        .unwrap_or_else(|_| "en_us".to_owned())
+        .unwrap_or_else(|_| DEFAULT_LANG.to_owned())
 }
 
 /// Returns the native display name of the active language (e.g. `"简体中文"`).
@@ -104,6 +106,103 @@ pub fn cycle_language() -> &'static str {
 
 
 /// Localizes common Minecraft item/block display names into the active language.
+
+/// Recursively resolve Mojang translation-key chat strings formatted as `key (arg1, arg2)`
+/// (emitted by `rc_proto::text::decode_text_component_lossy`) against the active `minecraft.jar`
+/// language table (`zh_cn.json` / `en_us.json`), substituting `%s` and `%1$s`..`%4$s`.
+pub fn localize_server_chat(raw: &str) -> String {
+    fn split_top_level_args(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = s[start..].trim();
+        if !tail.is_empty() || !out.is_empty() {
+            out.push(tail);
+        }
+        out
+    }
+
+    fn format_template(tmpl: &str, args: &[String]) -> String {
+        let mut out = String::with_capacity(tmpl.len() + 16);
+        let bytes = tmpl.as_bytes();
+        let mut i = 0usize;
+        let mut next_arg = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'%' {
+                    out.push('%');
+                    i += 2;
+                    continue;
+                }
+                if bytes[i + 1] == b's' {
+                    if let Some(a) = args.get(next_arg) {
+                        out.push_str(a);
+                    }
+                    next_arg += 1;
+                    i += 2;
+                    continue;
+                }
+                if i + 3 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2] == b'$'
+                    && bytes[i + 3] == b's'
+                {
+                    let idx = (bytes[i + 1] - b'1') as usize;
+                    if let Some(a) = args.get(idx) {
+                        out.push_str(a);
+                    }
+                    i += 4;
+                    continue;
+                }
+            }
+            let ch = tmpl[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (key, raw_args) = if let Some(open) = trimmed.find(" (") {
+        if trimmed.ends_with(')') {
+            (&trimmed[..open], Some(&trimmed[open + 2..trimmed.len() - 1]))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+    let looks_like_key = key.contains('.') && !key.contains(' ');
+    if !looks_like_key {
+        return trimmed.to_owned();
+    }
+    let translated = t(key);
+    let args: Vec<String> = raw_args
+        .map(|a| split_top_level_args(a).into_iter().map(localize_server_chat).collect())
+        .unwrap_or_default();
+    if translated != key {
+        format_template(&translated, &args)
+    } else if !args.is_empty() {
+        format!("{key} ({})", args.join(", "))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub fn localize_item_name(en_name: &str) -> String {
     let code = active_lang_code();
     if code == "en_us" {
@@ -666,16 +765,62 @@ impl VanillaI18n {
         let Ok(mut archive) = zip::ZipArchive::new(file) else {
             return 0;
         };
-        let entry_name = format!("assets/minecraft/lang/{lang_code}.json");
-        let Ok(mut f) = archive.by_name(&entry_name) else {
-            return 0;
-        };
-        let mut buf = String::new();
-        if f.read_to_string(&mut buf).is_ok() {
-            self.load_json_str(lang_code, &buf)
-        } else {
-            0
+        const MAX_LANG_BYTES: u64 = 8 * 1024 * 1024;
+        let mut loaded = 0usize;
+        // 1. Backfill missing Vanilla keys from en_us.json (bundled inside minecraft.jar) without clobbering active lang
+        if lang_code != "en_us" {
+            if let Ok(f) = archive.by_name("assets/minecraft/lang/en_us.json") {
+                let mut buf = String::new();
+                if f.take(MAX_LANG_BYTES + 1).read_to_string(&mut buf).is_ok()
+                    && (buf.len() as u64) <= MAX_LANG_BYTES
+                {
+                    for (k, v) in parse_flat_json_strings(&buf) {
+                        self.entries.entry(k).or_insert(v);
+                        loaded += 1;
+                    }
+                }
+            }
         }
+        // 2. Overlay exact active language file if present in archive
+        let entry_name = format!("assets/minecraft/lang/{lang_code}.json");
+        if let Ok(f) = archive.by_name(&entry_name) {
+            let mut buf = String::new();
+            if f.take(MAX_LANG_BYTES + 1).read_to_string(&mut buf).is_ok()
+                && (buf.len() as u64) <= MAX_LANG_BYTES
+            {
+                loaded += self.load_json_str(lang_code, &buf);
+            }
+        }
+        loaded
+    }
+
+    /// Reset language entries back to built-in defaults and reload `assets/minecraft/lang/<lang_code>.json`
+    /// from local Vanilla asset data (client JAR or extracted lang file), dropping any server pack overrides.
+    pub fn reload_vanilla_base(&mut self, assets_root: &Path, lang_code: &str) -> usize {
+        *self = Self::for_language(lang_code);
+        let code = self.lang_code.clone();
+        let jar_candidates = [
+            assets_root.join("client").join("client.jar"),
+            assets_root.join("versions").join("26.4.1").join("26.4.1.jar"),
+            assets_root.join("client.jar"),
+        ];
+        for jar in &jar_candidates {
+            if jar.is_file() {
+                let n = self.load_from_zip(jar, &code);
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        let json_path = assets_root
+            .join("assets")
+            .join("minecraft")
+            .join("lang")
+            .join(format!("{code}.json"));
+        if let Ok(text) = std::fs::read_to_string(&json_path) {
+            return self.load_json_str(&code, &text);
+        }
+        0
     }
 
     /// Translate a Vanilla key, falling back to `key` if absent.
@@ -692,9 +837,13 @@ impl VanillaI18n {
 pub fn read_pack_mcmeta(zip_path: &Path) -> Option<PackMeta> {
     let file = std::fs::File::open(zip_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let mut f = archive.by_name("pack.mcmeta").ok()?;
+    let f = archive.by_name("pack.mcmeta").ok()?;
+    const MAX_META_BYTES: u64 = 256 * 1024;
     let mut text = String::new();
-    f.read_to_string(&mut text).ok()?;
+    f.take(MAX_META_BYTES + 1).read_to_string(&mut text).ok()?;
+    if (text.len() as u64) > MAX_META_BYTES {
+        return None;
+    }
     let map = parse_flat_json_strings(&text);
     let description = map
         .get("description")
@@ -768,7 +917,7 @@ fn read_json_string(s: &str, start_quote: usize) -> Option<(String, usize)> {
                     '\\' => out.push('\\'),
                     'n' => out.push('\n'),
                     't' => out.push('\t'),
-                    'u' if i + 4 <= s.len() => {
+                    'u' if i + 4 <= s.len() && s.is_char_boundary(i + 4) => {
                         if let Ok(cp) = u32::from_str_radix(&s[i..i + 4], 16) {
                             if let Some(uc) = char::from_u32(cp) {
                                 out.push(uc);
@@ -812,5 +961,34 @@ mod tests {
         assert_eq!(ko.tr("menu.singleplayer"), "싱글플레이");
         let de = VanillaI18n::for_language("de_de");
         assert_eq!(de.tr("menu.singleplayer"), "Einzelspieler");
+    }
+
+    #[test]
+    fn localize_server_chat_expands_nested_translation_keys() {
+        let mut g = global_store().write().unwrap();
+        g.entries.insert("chat.type.admin".to_owned(), "[%s: %s]".to_owned());
+        g.entries.insert("commands.weather.set.clear".to_owned(), "Set the weather to clear".to_owned());
+        drop(g);
+        let msg = localize_server_chat("chat.type.admin (Server, commands.weather.set.clear)");
+        assert_eq!(msg, "[Server: Set the weather to clear]");
+    }
+
+    #[test]
+    fn reload_vanilla_base_clears_server_pack_overrides() {
+        let mut i18n = VanillaI18n::for_language("zh_cn");
+        let orig = i18n.tr("gui.done").to_owned();
+        i18n.load_json_str("zh_cn", r#"{"gui.done":"ServerOverride"}"#);
+        assert_eq!(i18n.tr("gui.done"), "ServerOverride");
+
+        let tmp = std::env::temp_dir().join(format!("rc_i18n_base_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lang_dir = tmp.join("assets").join("minecraft").join("lang");
+        std::fs::create_dir_all(&lang_dir).unwrap();
+        std::fs::write(lang_dir.join("zh_cn.json"), format!(r#"{{"gui.done":"{orig}"}}"#)).unwrap();
+
+        let loaded = i18n.reload_vanilla_base(&tmp, "zh_cn");
+        assert!(loaded >= 1);
+        assert_eq!(i18n.tr("gui.done"), orig);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

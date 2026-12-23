@@ -1,6 +1,7 @@
 //! Pure-Rust Vanilla `models/block/*.json` Parser, Translucent Quad Depth Sorter,
 //! and Multi-Threaded Background Chunk Meshing Worker Pool (`AsyncMeshPool`).
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -91,20 +92,20 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Multi-threaded background chunk meshing worker pool eliminating main-thread hitching.
 pub struct AsyncMeshPool {
-    job_tx: Sender<(SectionPos, World, BlockRegistry)>,
+    job_tx: Sender<(SectionPos, World, Arc<BlockRegistry>)>,
     result_rx: Receiver<(SectionPos, SectionMesh)>,
 }
 
 impl AsyncMeshPool {
     /// Spawn a dedicated background meshing thread (`rc-mesher`).
     pub fn spawn() -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<(SectionPos, World, BlockRegistry)>();
+        let (job_tx, job_rx) = mpsc::channel::<(SectionPos, World, Arc<BlockRegistry>)>();
         let (result_tx, result_rx) = mpsc::channel::<(SectionPos, SectionMesh)>();
         let _ = thread::Builder::new()
             .name("rc-mesher".to_owned())
             .spawn(move || {
-                while let Ok((pos, world, registry)) = job_rx.recv() {
-                    let mesh = mesh_section(&world, &registry, pos);
+                while let Ok((pos, world_slice, registry)) = job_rx.recv() {
+                    let mesh = mesh_section(&world_slice, &registry, pos);
                     if result_tx.send((pos, mesh)).is_err() {
                         break;
                     }
@@ -113,8 +114,10 @@ impl AsyncMeshPool {
         Self { job_tx, result_rx }
     }
 
-    pub fn submit(&self, pos: SectionPos, world: World, registry: BlockRegistry) {
-        let _ = self.job_tx.send((pos, world, registry));
+    /// Snapshot only `pos` + its 26 neighbor sections (via `Arc` clone) and submit with a shared `Arc<BlockRegistry>`.
+    pub fn submit(&self, pos: SectionPos, world: &World, registry: Arc<BlockRegistry>) {
+        let window = world.section_window(pos);
+        let _ = self.job_tx.send((pos, window, registry));
     }
 
     pub fn try_recv(&self) -> Option<(SectionPos, SectionMesh)> {

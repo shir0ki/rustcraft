@@ -18,6 +18,7 @@ impl ChestStore {
     }
 
     /// Pre-populate the starter cottage chest with survival essentials.
+    #[allow(dead_code)]
     pub fn seed_starter_chest(&mut self, pos: [i32; 3], inv: &PlayerInventory) {
         let mut slots: [Option<ItemStack>; 27] = std::array::from_fn(|_| None);
         let starter_loot = [
@@ -56,6 +57,17 @@ impl ChestStore {
     pub fn open(&mut self, pos: [i32; 3]) {
         self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
         self.active_pos = Some(pos);
+    }
+
+    /// Remove a chest at `pos` (when broken) and return all stored stacks to spill as drops.
+    pub fn remove_at(&mut self, pos: [i32; 3]) -> Vec<ItemStack> {
+        if self.active_pos == Some(pos) {
+            self.active_pos = None;
+        }
+        let Some(slots) = self.chests.remove(&pos) else {
+            return Vec::new();
+        };
+        slots.into_iter().flatten().collect()
     }
 
     pub fn active_slots(&self) -> Option<&[Option<ItemStack>; 27]> {

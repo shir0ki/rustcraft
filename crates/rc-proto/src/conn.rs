@@ -9,13 +9,14 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::chunk::{DecodedChunk, decode_chunk_sections, read_f32_be, read_f64_be, read_i32_be, read_i64_be};
+use crate::chunk::{read_i32_be, read_i64_be};
 use crate::crypto::{Aes128Cfb8, generate_shared_secret, mojang_server_hash, rsa_pkcs1_v15_encrypt};
+use crate::nbt::{parse_biome_nbt_compound, read_uuid, skip_nbt_payload};
 use crate::text::decode_text_component_lossy;
 use crate::{
-    BossBarAction, HandshakeIntent, HandshakePacket, PlayerListDelta, ProtoError, WorldEvent,
+    HandshakeIntent, HandshakePacket, ProtoError, WorldEvent,
     decode_compressed, frame_compressed, frame_uncompressed, read_string, read_varint,
-    read_varint_async, read_varlong, write_string, write_varint,
+    read_varint_async, write_string, write_varint,
 };
 
 /// Unpack a Minecraft packed 64-bit block position `(x: 26b, z: 26b, y: 12b)`.
@@ -44,121 +45,6 @@ pub fn unpack_section_pos(packed: i64) -> (i32, i32, i32) {
     (sx, sy, sz)
 }
 
-fn read_i16_be(buf: &[u8], cursor: &mut usize) -> Result<i16, ProtoError> {
-    if *cursor + 2 > buf.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let v = i16::from_be_bytes([buf[*cursor], buf[*cursor + 1]]);
-    *cursor += 2;
-    Ok(v)
-}
-
-fn read_uuid(buf: &[u8], cursor: &mut usize) -> Result<[u8; 16], ProtoError> {
-    if *cursor + 16 > buf.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&buf[*cursor..*cursor + 16]);
-    *cursor += 16;
-    Ok(out)
-}
-
-fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) -> Result<(), ProtoError> {
-    if depth > 24 {
-        return Err(ProtoError::Io("NBT skip depth exceeded".to_owned()));
-    }
-    let advance = |buf: &[u8], c: &mut usize, n: usize| -> Result<(), ProtoError> {
-        if (*c).checked_add(n).map_or(true, |end| end > buf.len()) {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        *c += n;
-        Ok(())
-    };
-    let read_u8 = |buf: &[u8], c: &mut usize| -> Result<u8, ProtoError> {
-        if *c >= buf.len() {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        let v = buf[*c];
-        *c += 1;
-        Ok(v)
-    };
-    let read_u16_be = |buf: &[u8], c: &mut usize| -> Result<u16, ProtoError> {
-        if *c + 2 > buf.len() {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        let v = u16::from_be_bytes([buf[*c], buf[*c + 1]]);
-        *c += 2;
-        Ok(v)
-    };
-    match tag {
-        0 => Ok(()),
-        1 => advance(buf, c, 1),
-        2 => advance(buf, c, 2),
-        3 | 5 => advance(buf, c, 4),
-        4 | 6 => advance(buf, c, 8),
-        7 => {
-            let n = read_i32_be(buf, c)?;
-            if n < 0 {
-                return Err(ProtoError::Io(format!("negative NBT byte array len: {n}")));
-            }
-            advance(buf, c, n as usize)
-        }
-        8 => {
-            let n = read_u16_be(buf, c)? as usize;
-            advance(buf, c, n)
-        }
-        9 => {
-            let elem_tag = read_u8(buf, c)?;
-            let n = read_i32_be(buf, c)?;
-            if n < 0 {
-                return Err(ProtoError::Io(format!("negative NBT list len: {n}")));
-            }
-            for _ in 0..(n as usize).min(4096) {
-                skip_nbt_payload(buf, c, elem_tag, depth + 1)?;
-            }
-            Ok(())
-        }
-        10 => loop {
-            let t = read_u8(buf, c)?;
-            if t == 0 {
-                return Ok(());
-            }
-            let name_len = read_u16_be(buf, c)? as usize;
-            advance(buf, c, name_len)?;
-            skip_nbt_payload(buf, c, t, depth + 1)?;
-        },
-        11 => {
-            let n = read_i32_be(buf, c)?;
-            if n < 0 {
-                return Err(ProtoError::Io(format!("negative NBT int array len: {n}")));
-            }
-            let bytes = (n as usize)
-                .checked_mul(4)
-                .ok_or_else(|| ProtoError::Io("NBT int array overflow".to_owned()))?;
-            advance(buf, c, bytes)
-        }
-        12 => {
-            let n = read_i32_be(buf, c)?;
-            if n < 0 {
-                return Err(ProtoError::Io(format!("negative NBT long array len: {n}")));
-            }
-            let bytes = (n as usize)
-                .checked_mul(8)
-                .ok_or_else(|| ProtoError::Io("NBT long array overflow".to_owned()))?;
-            advance(buf, c, bytes)
-        }
-        other => Err(ProtoError::Io(format!("unknown NBT tag: {other}"))),
-    }
-}
-
-fn skip_anonymous_nbt(buf: &[u8], c: &mut usize) -> Result<(), ProtoError> {
-    if *c >= buf.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let tag = buf[*c];
-    *c += 1;
-    skip_nbt_payload(buf, c, tag, 0)
-}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ConnState {
@@ -167,16 +53,75 @@ pub enum ConnState {
     Play,
 }
 
-/// Deterministic offline-mode UUID v3-shaped placeholder for local vanilla testing.
-pub fn offline_uuid_bytes(username: &str) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in format!("OfflinePlayer:{username}").as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+/// Pure-Rust MD5 (RFC 1321) used exclusively for Vanilla Minecraft offline-mode UUID v3.
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
     }
-    out[0..8].copy_from_slice(&h.to_be_bytes());
-    out[8..16].copy_from_slice(&h.rotate_left(17).to_be_bytes());
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// Vanilla Minecraft Java Edition offline-mode UUID v3: `UUID.nameUUIDFromBytes("OfflinePlayer:" + username)`.
+pub fn offline_uuid_bytes(username: &str) -> [u8; 16] {
+    let mut out = md5_digest(format!("OfflinePlayer:{username}").as_bytes());
     // Mark UUID version 3 / RFC 4122 variant bits.
     out[6] = (out[6] & 0x0F) | 0x30;
     out[8] = (out[8] & 0x3F) | 0x80;
@@ -186,12 +131,15 @@ pub fn offline_uuid_bytes(username: &str) -> [u8; 16] {
 /// Active async TCP connection to a Minecraft Java Edition backend.
 pub struct VanillaClientConn {
     stream: TcpStream,
-    state: ConnState,
+    pub(crate) state: ConnState,
     compression_threshold: Option<usize>,
     pending_compression_threshold: Option<usize>,
-    protocol_version: i32,
+    pub(crate) protocol_version: i32,
     cipher_tx: Option<Aes128Cfb8>,
     cipher_rx: Option<Aes128Cfb8>,
+    registry: crate::java_registry::VanillaRegistryStore,
+    config_resource_packs: Vec<WorldEvent>,
+    pub(crate) brand_sent: bool,
 }
 
 impl VanillaClientConn {
@@ -217,6 +165,9 @@ impl VanillaClientConn {
             protocol_version,
             cipher_tx: None,
             cipher_rx: None,
+            registry: crate::java_registry::VanillaRegistryStore::default(),
+            config_resource_packs: Vec::new(),
+            brand_sent: false,
         };
 
         // 1. Handshake (Login intent)
@@ -249,6 +200,165 @@ impl VanillaClientConn {
         self.protocol_version
     }
 
+    pub fn registry(&self) -> &crate::java_registry::VanillaRegistryStore {
+        &self.registry
+    }
+
+    pub fn set_initial_cookies(&mut self, cookies: std::collections::HashMap<String, Vec<u8>>) {
+        self.registry.cookies.extend(cookies);
+    }
+
+    pub fn store_cookie(&mut self, key: String, payload: Vec<u8>) {
+        self.registry.store_cookie(key, payload);
+    }
+
+    pub fn take_config_resource_packs(&mut self) -> Vec<WorldEvent> {
+        std::mem::take(&mut self.config_resource_packs)
+    }
+
+    /// Decode Java `CookieRequest` (`0x00` Config / `0x16` Play).
+    pub fn parse_cookie_request_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0;
+        let key = read_string(body, &mut c, 32767)?;
+        Ok(WorldEvent::CookieRequest { key })
+    }
+
+    /// Decode Java `StoreCookie` (`0x0A` Config / `0x76` Play); enforces Vanilla 5 KiB cookie limit.
+    pub fn parse_store_cookie_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0;
+        let key = read_string(body, &mut c, 32767)?;
+        let len = read_varint(body, &mut c)?;
+        if !(0..=5120).contains(&len) {
+            return Err(ProtoError::Io(format!("invalid StoreCookie length: {len}")));
+        }
+        let end = c.checked_add(len as usize).ok_or(ProtoError::UnexpectedEof)?;
+        if end > body.len() {
+            return Err(ProtoError::UnexpectedEof);
+        }
+        let payload = body[c..end].to_vec();
+        Ok(WorldEvent::StoreCookie { key, payload })
+    }
+
+    /// Decode Java `CustomPayload` (`0x01` Config / `0x19` Play) into `WorldEvent::CustomPayload`.
+    pub fn parse_custom_payload_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0;
+        let channel = read_string(body, &mut c, 32767)?;
+        let max_len = 1_048_576usize;
+        let remaining = body.len().saturating_sub(c);
+        if remaining > max_len {
+            return Err(ProtoError::Io(format!("CustomPayload too large: {remaining}")));
+        }
+        let data = body[c..].to_vec();
+        Ok(WorldEvent::CustomPayload { channel, data })
+    }
+
+    /// Decode Java 1.21.2+/26.4.1 `UpdateRecipes` summary counts (`property_set_count`, `stonecutter_count`).
+    pub fn parse_update_recipes_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0;
+        let property_set_count = read_varint(body, &mut c)?.max(0) as usize;
+        // Skip property set entries safely; fall back to 0 stonecutter recipes if variable entries terminate early.
+        let mut stonecutter_count = 0usize;
+        for _ in 0..property_set_count.min(256) {
+            if read_string(body, &mut c, 256).is_err() {
+                return Ok(WorldEvent::UpdateRecipes { property_set_count, stonecutter_count: 0 });
+            }
+            let Ok(item_count) = read_varint(body, &mut c) else {
+                return Ok(WorldEvent::UpdateRecipes { property_set_count, stonecutter_count: 0 });
+            };
+            if !(0..=65_536).contains(&item_count) {
+                return Ok(WorldEvent::UpdateRecipes { property_set_count, stonecutter_count: 0 });
+            }
+            for _ in 0..(item_count as usize) {
+                if read_varint(body, &mut c).is_err() {
+                    return Ok(WorldEvent::UpdateRecipes { property_set_count, stonecutter_count: 0 });
+                }
+            }
+        }
+        if let Ok(sc) = read_varint(body, &mut c) {
+            stonecutter_count = sc.max(0) as usize;
+        }
+        Ok(WorldEvent::UpdateRecipes { property_set_count, stonecutter_count })
+    }
+
+    /// Parse Configuration `RegistryData (0x07)` entries into `VanillaRegistryStore`.
+    pub fn parse_registry_data_packet(
+        body: &[u8],
+        store: &mut crate::java_registry::VanillaRegistryStore,
+    ) -> Result<(), ProtoError> {
+        let mut c = 0;
+        let registry_id = read_string(body, &mut c, 256)?;
+        let entry_count = read_varint(body, &mut c)?;
+        if !(0..=65_536).contains(&entry_count) {
+            return Err(ProtoError::Io(format!("invalid RegistryData entry_count: {entry_count}")));
+        }
+        let mut entries = Vec::with_capacity((entry_count as usize).min(4096));
+        let is_biome_reg = registry_id == "minecraft:worldgen/biome"
+            || registry_id.ends_with("/biome");
+        for _ in 0..(entry_count as usize) {
+            let entry_id = read_string(body, &mut c, 256)?;
+            if c >= body.len() {
+                break;
+            }
+            let has_data = body[c] != 0;
+            c += 1;
+            if has_data && c < body.len() {
+                let tag = body[c];
+                c += 1;
+                if is_biome_reg && tag == 10 {
+                    match parse_biome_nbt_compound(body, &mut c, &entry_id) {
+                        Ok(atmo) => store.register_biome(entry_id.clone(), atmo),
+                        Err(_) => {
+                            entries.push(entry_id);
+                            break;
+                        }
+                    }
+                } else if skip_nbt_payload(body, &mut c, tag, 0).is_err() {
+                    entries.push(entry_id);
+                    break;
+                }
+            }
+            entries.push(entry_id);
+        }
+        store.register_registry_entries(registry_id, entries);
+        Ok(())
+    }
+
+    /// Parse Configuration `UpdateTags (0x0D)` registries and tag ID lists into `VanillaRegistryStore`.
+    pub fn parse_update_tags_packet(
+        body: &[u8],
+        store: &mut crate::java_registry::VanillaRegistryStore,
+    ) -> Result<(), ProtoError> {
+        let mut c = 0;
+        let registry_count = read_varint(body, &mut c)?;
+        if !(0..=4_096).contains(&registry_count) {
+            return Err(ProtoError::Io(format!("invalid UpdateTags registry_count: {registry_count}")));
+        }
+        for _ in 0..(registry_count as usize) {
+            let _registry_id = read_string(body, &mut c, 256)?;
+            let tag_count = read_varint(body, &mut c)?;
+            if !(0..=65_536).contains(&tag_count) {
+                break;
+            }
+            for _ in 0..(tag_count as usize) {
+                let tag_name = read_string(body, &mut c, 256)?;
+                let id_count = read_varint(body, &mut c)?;
+                if !(0..=65_536).contains(&id_count) {
+                    break;
+                }
+                let mut ids = Vec::with_capacity((id_count as usize).min(4096));
+                for _ in 0..(id_count as usize) {
+                    if let Ok(id) = read_varint(body, &mut c) {
+                        ids.push(id);
+                    } else {
+                        break;
+                    }
+                }
+                store.register_tag(tag_name, ids);
+            }
+        }
+        Ok(())
+    }
+
     /// Read a single VarInt from the TCP stream (transparently AES-128/CFB8 decrypted if active).
     async fn read_varint_stream(&mut self) -> Result<i32, ProtoError> {
         if self.cipher_rx.is_none() {
@@ -266,11 +376,11 @@ impl VanillaClientConn {
                 dec.decrypt_in_place(&mut b);
             }
             let byte = b[0];
-            result |= ((byte & 0x7F) as u32) << (7 * num_read);
-            num_read += 1;
-            if num_read > 5 {
+            if num_read >= 5 {
                 return Err(ProtoError::VarIntTooLong);
             }
+            result |= ((byte & 0x7F) as u32) << (7 * num_read);
+            num_read += 1;
             if (byte & 0x80) == 0 {
                 break;
             }
@@ -365,7 +475,7 @@ impl VanillaClientConn {
                             c += vt_len;
                             let should_auth = c >= body.len() || body[c] != 0;
 
-                            let shared_secret = generate_shared_secret();
+                            let shared_secret = generate_shared_secret()?;
                             let server_hash = mojang_server_hash(&server_id, &shared_secret, public_key);
                             if should_auth {
                                 let session = crate::mojang_auth::MojangSessionConfig::load(None)
@@ -452,14 +562,21 @@ impl VanillaClientConn {
                             self.state = ConnState::Play;
                             return Ok(());
                         }
+                        0x01 => {
+                            // Configuration CustomPayload: respond to minecraft:brand with client brand.
+                            if let Ok(WorldEvent::CustomPayload { channel, .. }) =
+                                Self::parse_custom_payload_packet(&body[c..])
+                            {
+                                if channel == "minecraft:brand" {
+                                    let _ = self.send_client_brand("rustcraft").await;
+                                }
+                            }
+                        }
                         0x00 => {
-                            // Configuration CookieRequest: key (Identifier) -> CookieResponse (0x01 C2S, has_payload=false)
+                            // Configuration CookieRequest: key (Identifier) -> CookieResponse (0x01 C2S)
                             if let Ok(key) = read_string(&body, &mut c, 256) {
-                                let mut resp = Vec::with_capacity(key.len() + 6);
-                                write_varint(&mut resp, 0x01);
-                                write_string(&mut resp, &key);
-                                resp.push(0); // no stored cookie payload
-                                self.send_raw(&resp).await?;
+                                let stored = self.registry.get_cookie(&key).map(|v| v.to_vec());
+                                self.send_cookie_response(&key, stored.as_deref()).await?;
                             }
                         }
                         0x04 => {
@@ -479,20 +596,56 @@ impl VanillaClientConn {
                             self.send_raw(&pong).await?;
                         }
                         0x07 => {
-                            // Configuration RegistryData: registry_id (Identifier), entry_count (VarInt)
-                            let _ = read_string(&body, &mut c, 256);
-                            let _ = read_varint(&body, &mut c);
+                            // Configuration RegistryData -> parse into VanillaRegistryStore
+                            let _ = Self::parse_registry_data_packet(&body[c..], &mut self.registry);
                         }
-                        0x0D => {
-                            // Configuration UpdateTags: registry_count (VarInt)
-                            let _ = read_varint(&body, &mut c);
+                        x if x == if self.protocol_version >= 779 { 0x0B } else { 0x0A } => {
+                            // Configuration StoreCookie -> persist cookie in VanillaRegistryStore
+                            if let Ok(WorldEvent::StoreCookie { key, payload }) =
+                                Self::parse_store_cookie_packet(&body[c..])
+                            {
+                                self.registry.store_cookie(key, payload);
+                            }
+                        }
+                        x if x == if self.protocol_version >= 779 { 0x0E } else { 0x0D } => {
+                            // Configuration UpdateTags -> parse into VanillaRegistryStore
+                            let _ = Self::parse_update_tags_packet(&body[c..], &mut self.registry);
                         }
                         0x09 => {
                             // Configuration AddResourcePack: uuid (16B), url, hash, forced, [prompt]
-                            if body.len() >= c + 16 {
-                                let mut uuid = [0u8; 16];
-                                uuid.copy_from_slice(&body[c..c + 16]);
-                                // Acknowledge ACCEPTED (3) then SUCCESSFULLY_LOADED (0) so forced packs don't kick.
+                            if let Ok(uuid) = read_uuid(&body, &mut c) {
+                                let url = read_string(&body, &mut c, 32767).unwrap_or_default();
+                                let hash = read_string(&body, &mut c, 40).unwrap_or_default();
+                                let forced = if c < body.len() {
+                                    let v = body[c] != 0;
+                                    c += 1;
+                                    v
+                                } else {
+                                    false
+                                };
+                                let prompt = if c < body.len() {
+                                    let has_prompt = body[c] != 0;
+                                    c += 1;
+                                    if has_prompt {
+                                        crate::text::read_nbt_text_component(&body, &mut c).ok()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if !url.is_empty() {
+                                    self.config_resource_packs.push(WorldEvent::ResourcePackPush {
+                                        uuid,
+                                        url,
+                                        hash,
+                                        forced,
+                                        prompt,
+                                    });
+                                }
+                                // Acknowledge ACCEPTED (3) then SUCCESSFULLY_LOADED (0) during Configuration
+                                // so servers requiring a pack before FinishConfiguration don't stall;
+                                // Play entry immediately downloads and applies queued packs via NetCache.
                                 for status in [3i32, 0i32] {
                                     let mut ack = Vec::with_capacity(20);
                                     write_varint(&mut ack, 0x06);
@@ -520,1759 +673,12 @@ impl VanillaClientConn {
         .map_err(|_| ProtoError::Io("timed out waiting to enter Play state".to_owned()))?
     }
 
-    /// Protocol-aware Play packet decoder supporting both Java `26.4.1` (779) and `1.21.4` (769).
-    pub fn parse_play_packet(&self, packet_id: i32, body: &[u8]) -> Result<Option<WorldEvent>, ProtoError> {
-        if self.protocol_version >= 779 {
-            Self::parse_play_event_779(packet_id, body)
-        } else {
-            Self::parse_play_event(packet_id, body)
-        }
-    }
-
-    /// Official Mojang Java `26.4.1` (protocol 779) clientbound Play packet decoder.
-    pub fn parse_play_event_779(packet_id: i32, body: &[u8]) -> Result<Option<WorldEvent>, ProtoError> {
-        let mut c = 0;
-        match packet_id {
-            0x01 => Self::parse_play_event(0x01, body), // add_entity
-            0x09 => {
-                // block_update: packed pos (i64), block_state (VarInt)
-                let (x, y, z) = unpack_block_pos(read_i64_be(body, &mut c)?);
-                let state_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::BlockChanged { x, y, z, state_id: state_id as u32 }))
-            }
-            0x0A => Self::parse_play_event(0x0A, body), // boss_event
-            0x0C => {
-                let batch_size = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ChunkBatchFinished { batch_size }))
-            }
-            0x21 => {
-                // disconnect (text component NBT or string)
-                let reason = crate::text::read_nbt_text_component(body, &mut c)
-                    .unwrap_or_else(|_| {
-                        c = 0;
-                        decode_text_component_lossy(body, &mut c)
-                    });
-                Ok(Some(WorldEvent::Disconnect { reason }))
-            }
-            0x24 => {
-                // entity_position_sync (26.4.1): entity_id (VarInt), PositionPath (type VarInt: 0=Linear(x,y,z), 1=Stepped(count, [x,y,z,ticks]...))
-                let id = read_varint(body, &mut c)?;
-                let path_type = read_varint(body, &mut c)?;
-                let (x, y, z) = if path_type == 0 {
-                    (read_f64_be(body, &mut c)?, read_f64_be(body, &mut c)?, read_f64_be(body, &mut c)?)
-                } else {
-                    let count = read_varint(body, &mut c)?.clamp(0, 128) as usize;
-                    let mut last = None;
-                    for _ in 0..count {
-                        let sx = read_f64_be(body, &mut c)?;
-                        let sy = read_f64_be(body, &mut c)?;
-                        let sz = read_f64_be(body, &mut c)?;
-                        let _ticks = read_varint(body, &mut c)?;
-                        last = Some((sx, sy, sz));
-                    }
-                    match last {
-                        Some(p) => p,
-                        None => return Ok(None),
-                    }
-                };
-                if !x.is_finite() || !y.is_finite() || !z.is_finite()
-                    || x.abs() > 30_000_000.0 || y.abs() > 10_000.0 || z.abs() > 30_000_000.0
-                {
-                    return Ok(None);
-                }
-                Ok(Some(WorldEvent::EntityMove { id, x, y, z }))
-            }
-            0x2E => {
-                // keep_alive (i64)
-                let id = read_i64_be(body, &mut c)?;
-                Ok(Some(WorldEvent::KeepAlive { id }))
-            }
-            0x2F => {
-                // level_chunk_with_light (raw chunk bytes parsed via parse_chunk_data)
-                Ok(None)
-            }
-            0x37 | 0x38 => {
-                // move_entity_pos / pos_rot (26.4.1): entity_id (VarInt), properties (VarInt: bit0=onGround, >>1=stepCount), VecDelta
-                let id = read_varint(body, &mut c)?;
-                let props = read_varint(body, &mut c)?;
-                let step_count = ((props as u32) >> 1) as usize;
-                let (mut dx, mut dy, mut dz) = (0.0f64, 0.0f64, 0.0f64);
-                if step_count == 0 {
-                    dx = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                    dy = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                    dz = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                } else {
-                    if c >= body.len() {
-                        return Err(ProtoError::UnexpectedEof);
-                    }
-                    c += 1; // startImmediately bool
-                    for _ in 0..step_count.min(64) {
-                        let _ticks = read_varint(body, &mut c)?;
-                        dx += read_i16_be(body, &mut c)? as f64 / 4096.0;
-                        dy += read_i16_be(body, &mut c)? as f64 / 4096.0;
-                        dz += read_i16_be(body, &mut c)? as f64 / 4096.0;
-                    }
-                }
-                Ok(Some(WorldEvent::EntityMoveDelta { id, dx, dy, dz }))
-            }
-            0x4A => {
-                // player_position: teleport_id (VarInt), x,y,z (f64), vx,vy,vz (f64), yaw,pitch (f32), relatives (i32)
-                let teleport_id = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                let _vx = read_f64_be(body, &mut c)?;
-                let _vy = read_f64_be(body, &mut c)?;
-                let _vz = read_f64_be(body, &mut c)?;
-                let yaw = read_f32_be(body, &mut c)?;
-                let pitch = read_f32_be(body, &mut c)?;
-                let _relatives = if c + 4 <= body.len() {
-                    read_i32_be(body, &mut c)?
-                } else {
-                    0
-                };
-                Ok(Some(WorldEvent::Teleport {
-                    x,
-                    y,
-                    z,
-                    yaw,
-                    pitch,
-                    teleport_id,
-                }))
-            }
-            0x4F => {
-                // remove_entities: count (VarInt), ids...
-                let count = read_varint(body, &mut c)?.clamp(0, 1024) as usize;
-                let mut ids = Vec::with_capacity(count);
-                for _ in 0..count {
-                    ids.push(read_varint(body, &mut c)?);
-                }
-                Ok(Some(WorldEvent::EntityRemove { ids }))
-            }
-            0x6B => {
-                // set_health: health (f32), food (VarInt), saturation (f32)
-                let health = read_f32_be(body, &mut c)?;
-                let food = read_varint(body, &mut c)?;
-                let saturation = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::HealthUpdate { health, food, saturation }))
-            }
-            0x7D => {
-                // system_chat: NBT text component + overlay bool
-                let msg = crate::text::read_nbt_text_component(body, &mut c)
-                    .unwrap_or_else(|_| {
-                        c = 0;
-                        decode_text_component_lossy(body, &mut c)
-                    });
-                let overlay = c < body.len() && body[c] != 0;
-                if overlay {
-                    Ok(Some(WorldEvent::ActionBarText { text: msg }))
-                } else {
-                    Ok(Some(WorldEvent::Chat { message: msg }))
-                }
-            }
-            0x06 => Self::parse_play_event(0x06, body), // block_destruction
-            0x12 => {
-                // container_close (26.4.1): window_id (VarInt)
-                let window_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ContainerClose { window_id }))
-            }
-            0x13 => {
-                // container_set_content (26.4.1): window_id (VarInt), state_id (VarInt), count (VarInt), slots...
-                let window_id = read_varint(body, &mut c)?;
-                let state_id = read_varint(body, &mut c)?;
-                let count = read_varint(body, &mut c)?.clamp(0, 128) as usize;
-                let mut slots = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let item_count = match read_varint(body, &mut c) {
-                        Ok(v) => v,
-                        Err(_) => break,
-                    };
-                    if item_count <= 0 {
-                        slots.push((0, 0));
-                    } else {
-                        let item_id = read_varint(body, &mut c).unwrap_or(0);
-                        let added = read_varint(body, &mut c).unwrap_or(0);
-                        let removed = read_varint(body, &mut c).unwrap_or(0);
-                        slots.push((item_count, item_id));
-                        // Skip common 1.21.4+ / 26.4.1 survival data components
-                        let mut skip_ok = true;
-                        for _ in 0..added.clamp(0, 32) {
-                            let Ok(comp_id) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                            match comp_id {
-                                0 => {
-                                    // custom_data -> anonymous NBT compound/tag
-                                    if skip_anonymous_nbt(body, &mut c).is_err() {
-                                        skip_ok = false;
-                                        break;
-                                    }
-                                }
-                                1 | 2 | 3 | 12 | 19 => {
-                                    // max_stack_size, max_damage, damage, rarity, repair_cost -> VarInt
-                                    if read_varint(body, &mut c).is_err() { skip_ok = false; break; }
-                                }
-                                4 => {} // unbreakable -> 0 bytes
-                                5 | 8 => {
-                                    // custom_name / item_name -> Network NBT text component
-                                    if skip_anonymous_nbt(body, &mut c).is_err() {
-                                        skip_ok = false;
-                                        break;
-                                    }
-                                }
-                                9 => {
-                                    // lore -> VarInt count of Network NBT text components
-                                    let Ok(lcnt) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    if lcnt < 0 { skip_ok = false; break; }
-                                    for _ in 0..(lcnt as usize).min(256) {
-                                        if skip_anonymous_nbt(body, &mut c).is_err() {
-                                            skip_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if !skip_ok { break; }
-                                }
-                                13 | 46 => {
-                                    // enchantments / stored_enchantments -> VarInt count, [VarInt id, VarInt level]
-                                    let Ok(ecnt) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    if ecnt < 0 { skip_ok = false; break; }
-                                    for _ in 0..(ecnt as usize).min(64) {
-                                        if read_varint(body, &mut c).is_err() || read_varint(body, &mut c).is_err() {
-                                            skip_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if !skip_ok { break; }
-                                }
-                                15 => {
-                                    // attribute_modifiers -> VarInt count, [VarInt attr_id, Identifier id, f64 amount, VarInt op, VarInt slot_group]
-                                    let Ok(acnt) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    if acnt < 0 { skip_ok = false; break; }
-                                    for _ in 0..(acnt as usize).min(64) {
-                                        if read_varint(body, &mut c).is_err()
-                                            || read_string(body, &mut c, 256).is_err()
-                                            || read_f64_be(body, &mut c).is_err()
-                                            || read_varint(body, &mut c).is_err()
-                                            || read_varint(body, &mut c).is_err()
-                                        {
-                                            skip_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if !skip_ok { break; }
-                                }
-                                21 => {
-                                    // enchantment_glint_override -> bool
-                                    if c >= body.len() { skip_ok = false; break; }
-                                    c += 1;
-                                }
-                                36 => {
-                                    // potion_contents -> opt VarInt potion, opt i32 custom_color, VarInt custom_effects (bail on non-empty), opt string custom_name
-                                    if c >= body.len() { skip_ok = false; break; }
-                                    let has_potion = body[c] != 0; c += 1;
-                                    if has_potion && read_varint(body, &mut c).is_err() { skip_ok = false; break; }
-                                    if c >= body.len() { skip_ok = false; break; }
-                                    let has_color = body[c] != 0; c += 1;
-                                    if has_color && read_i32_be(body, &mut c).is_err() { skip_ok = false; break; }
-                                    let Ok(eff_cnt) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    if eff_cnt != 0 { skip_ok = false; break; }
-                                    if c < body.len() {
-                                        let has_name = body[c] != 0; c += 1;
-                                        if has_name && read_string(body, &mut c, 256).is_err() { skip_ok = false; break; }
-                                    }
-                                }
-                                40 => {
-                                    // dyed_color -> i32 RGB
-                                    if read_i32_be(body, &mut c).is_err() { skip_ok = false; break; }
-                                }
-                                59 => {
-                                    // minecraft:trim (26.4.1): Holder<TrimMaterial> (VarInt>0) + Holder<TrimPattern> (VarInt>0)
-                                    let Ok(mat) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    let Ok(pat) = read_varint(body, &mut c) else { skip_ok = false; break; };
-                                    if mat == 0 || pat == 0 {
-                                        skip_ok = false;
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    skip_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if skip_ok {
-                            for _ in 0..removed.clamp(0, 32) {
-                                if read_varint(body, &mut c).is_err() { skip_ok = false; break; }
-                            }
-                        }
-                        if !skip_ok {
-                            break;
-                        }
-                    }
-                }
-                Ok(Some(WorldEvent::ContainerSetContent { window_id, state_id, slots }))
-            }
-            0x14 => {
-                // container_set_data (26.4.1): window_id (VarInt), property (i16), value (i16)
-                let window_id = read_varint(body, &mut c)?;
-                let property = read_i16_be(body, &mut c)?;
-                let value = read_i16_be(body, &mut c)?;
-                Ok(Some(WorldEvent::ContainerSetData { window_id, property, value }))
-            }
-            0x15 => {
-                // container_set_slot (26.4.1): window_id (VarInt), state_id (VarInt), slot (i16), count (VarInt), [item_id]
-                let window_id = read_varint(body, &mut c)?;
-                let state_id = read_varint(body, &mut c)?;
-                let slot = read_i16_be(body, &mut c)?;
-                let item_count = read_varint(body, &mut c).unwrap_or(0);
-                let item_id = if item_count > 0 {
-                    read_varint(body, &mut c).unwrap_or(0)
-                } else {
-                    0
-                };
-                Ok(Some(WorldEvent::ContainerSetSlot { window_id, state_id, slot, item_count, item_id }))
-            }
-            0x27 => {
-                // forget_level_chunk (26.4.1): chunk_z (i32), chunk_x (i32)
-                let chunk_z = read_i32_be(body, &mut c)?;
-                let chunk_x = read_i32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::ChunkUnload { chunk_x, chunk_z }))
-            }
-            0x28 => {
-                // game_event (26.4.1): event (u8), value (f32)
-                if c >= body.len() { return Err(ProtoError::UnexpectedEof); }
-                let event = body[c];
-                c += 1;
-                let value = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::GameEvent { event, value }))
-            }
-            0x2C => {
-                // hurt_animation (26.4.1): entity_id (VarInt), yaw (f32)
-                let id = read_varint(body, &mut c)?;
-                let yaw = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::HurtAnimation { id, yaw }))
-            }
-            0x36 => {
-                // merchant_offers (26.4.1): window_id (VarInt), size (VarInt)
-                let window_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::MerchantOffers { window_id, offers: Vec::new() }))
-            }
-            0x3D => {
-                // open_screen (26.4.1): window_id (VarInt), window_type (VarInt), title (NBT text)
-                let window_id = read_varint(body, &mut c)?;
-                let window_type = read_varint(body, &mut c)?;
-                let title = crate::text::read_nbt_text_component(body, &mut c).unwrap_or_default();
-                Ok(Some(WorldEvent::ContainerOpen { window_id, window_type, title }))
-            }
-            0x50 => {
-                // remove_mob_effect (26.4.1): entity_id (VarInt), effect_id (VarInt)
-                let entity_id = read_varint(body, &mut c)?;
-                let effect_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::RemoveMobEffect { entity_id, effect_id }))
-            }
-            0x55 => {
-                // respawn (26.4.1): dimension_type (VarInt), dimension_name (String)
-                let _dim_type = read_varint(body, &mut c)?;
-                let dimension_name = read_string(body, &mut c, 256).unwrap_or_else(|_| "minecraft:overworld".to_owned());
-                Ok(Some(WorldEvent::DimensionRespawn { dimension_name }))
-            }
-            0x6A => {
-                // set_experience (26.4.1): progress (f32), level (VarInt), total_xp (VarInt)
-                let progress = read_f32_be(body, &mut c)?;
-                let level = read_varint(body, &mut c)?;
-                let total_xp = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ExperienceUpdate { progress, level, total_xp }))
-            }
-            0x6C => {
-                // set_held_slot (26.4.1): slot (VarInt)
-                let slot = read_varint(body, &mut c)?.clamp(0, 8) as u8;
-                Ok(Some(WorldEvent::HeldSlotUpdate { slot }))
-            }
-            0x74 => {
-                // set_time (26.4.1): gameTime (i64), clockUpdates (VarInt count, [clock_id VarInt, total_ticks VarLong, partial_tick f32, rate f32])
-                let world_age = read_i64_be(body, &mut c)?;
-                let mut time_of_day = world_age % 24_000;
-                if let Ok(map_len) = read_varint(body, &mut c) {
-                    if map_len > 0 {
-                        let _clock_id = read_varint(body, &mut c).unwrap_or(0);
-                        if let Ok(ticks) = read_varlong(body, &mut c) {
-                            time_of_day = ticks;
-                        }
-                    }
-                }
-                Ok(Some(WorldEvent::TimeUpdate { world_age, time_of_day }))
-            }
-            0x81 => {
-                // teleport_entity: entity_id (VarInt), x,y,z (f64), vx,vy,vz (f64), yaw,pitch (f32), relatives (i32), on_ground (bool)
-                let id = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                if !x.is_finite() || !y.is_finite() || !z.is_finite()
-                    || x.abs() > 30_000_000.0 || y.abs() > 10_000.0 || z.abs() > 30_000_000.0
-                {
-                    return Ok(None);
-                }
-                Ok(Some(WorldEvent::EntityMove { id, x, y, z }))
-            }
-            0x88 => {
-                // update_mob_effect (26.4.1): entity_id, effect_id, amplifier, duration, flags
-                let entity_id = read_varint(body, &mut c)?;
-                let effect_id = read_varint(body, &mut c)?;
-                let amplifier = read_varint(body, &mut c)?;
-                let duration = read_varint(body, &mut c)?;
-                let flags = body.get(c).copied().unwrap_or(0);
-                Ok(Some(WorldEvent::UpdateMobEffect { entity_id, effect_id, amplifier, duration, flags }))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Decode a common Play packet into our version-agnostic `WorldEvent`.
-    pub fn parse_play_event(packet_id: i32, body: &[u8]) -> Result<Option<WorldEvent>, ProtoError> {
-        let mut c = 0;
-        match packet_id {
-            0x01 => {
-                // AddEntity: entity_id (VarInt), uuid (16B), type (VarInt), x,y,z (f64)
-                let id = read_varint(body, &mut c)?;
-                if c + 16 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                c += 16;
-                let entity_type = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                Ok(Some(WorldEvent::EntitySpawn { id, entity_type, x, y, z }))
-            }
-            0x02 => {
-                // EntityAnimation: entity_id (VarInt), animation (u8)
-                let id = read_varint(body, &mut c)?;
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let animation = body[c];
-                Ok(Some(WorldEvent::EntityAnimation { id, animation }))
-            }
-            0x06 => {
-                // BlockDestruction (1.21.4): entity_id (VarInt), packed pos (i64), destroy_stage (u8)
-                let entity_id = read_varint(body, &mut c)?;
-                let (x, y, z) = unpack_block_pos(read_i64_be(body, &mut c)?);
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let stage = body[c];
-                Ok(Some(WorldEvent::BlockDestruction { entity_id, x, y, z, stage }))
-            }
-            0x07 => {
-                // BlockEntityData: packed pos (i64), type (VarInt)
-                let (x, y, z) = unpack_block_pos(read_i64_be(body, &mut c)?);
-                let kind = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::BlockEntityData { x, y, z, kind }))
-            }
-            0x0A => {
-                // BossEvent (1.21.4): uuid (16B), action (VarInt)
-                let uuid = read_uuid(body, &mut c)?;
-                let action_id = read_varint(body, &mut c)?;
-                let action = match action_id {
-                    0 => {
-                        let title = decode_text_component_lossy(body, &mut c);
-                        let health = read_f32_be(body, &mut c)?;
-                        let color = read_varint(body, &mut c)? as u8;
-                        let division = read_varint(body, &mut c)? as u8;
-                        BossBarAction::Add { title, health, color, division }
-                    }
-                    1 => BossBarAction::Remove,
-                    2 => {
-                        let health = read_f32_be(body, &mut c)?;
-                        BossBarAction::UpdateHealth { health }
-                    }
-                    3 => {
-                        let title = decode_text_component_lossy(body, &mut c);
-                        BossBarAction::UpdateTitle { title }
-                    }
-                    4 => {
-                        let color = read_varint(body, &mut c)? as u8;
-                        let division = read_varint(body, &mut c)? as u8;
-                        BossBarAction::UpdateStyle { color, division }
-                    }
-                    _ => return Ok(None),
-                };
-                Ok(Some(WorldEvent::BossBar { uuid, action }))
-            }
-            0x08 => {
-                // BlockEvent (Java Play S2C): pos (i64 packed), action_id (u8), action_param (u8), block_type (VarInt)
-                let packed = read_i64_be(body, &mut c)?;
-                let (x, y, z) = unpack_block_pos(packed);
-                if c + 2 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let action_id = body[c];
-                let action_param = body[c + 1];
-                c += 2;
-                let block_type = read_varint(body, &mut c).unwrap_or(0);
-                Ok(Some(WorldEvent::BlockEvent { x, y, z, action_id, action_param, block_type }))
-            }
-            0x5C => {
-                // SetEntityData (Java Play S2C): entity_id (VarInt), metadata entries (index u8, type VarInt, value)
-                let entity_id = read_varint(body, &mut c)?;
-                let mut flags_opt: Option<u8> = None;
-                while c < body.len() {
-                    let idx = body[c];
-                    c += 1;
-                    if idx == 0xFF {
-                        break;
-                    }
-                    let Ok(val_type) = read_varint(body, &mut c) else { break };
-                    if idx == 0 && val_type == 0 && c < body.len() {
-                        flags_opt = Some(body[c]);
-                        break;
-                    } else {
-                        // Stop cleanly if earlier non-byte metadata precedes index 0
-                        break;
-                    }
-                }
-                Ok(flags_opt.map(|flags| WorldEvent::EntityMetadataFlags { entity_id, flags }))
-            }
-            0x5F => {
-                // SetEquipment (Java Play S2C): entity_id (VarInt), repeated [slot u8 (bit 0x80 = more), item_count VarInt, ?item_id VarInt]
-                let entity_id = read_varint(body, &mut c)?;
-                let mut slots = Vec::new();
-                for _ in 0..8 {
-                    if c >= body.len() {
-                        break;
-                    }
-                    let raw_slot = body[c];
-                    c += 1;
-                    let slot = raw_slot & 0x7F;
-                    let has_more = (raw_slot & 0x80) != 0;
-                    let item_count = read_varint(body, &mut c).unwrap_or(0);
-                    let item_id = if item_count > 0 {
-                        let id = read_varint(body, &mut c).unwrap_or(0);
-                        let added = read_varint(body, &mut c).unwrap_or(0);
-                        let removed = read_varint(body, &mut c).unwrap_or(0);
-                        slots.push((slot, id));
-                        if added != 0 || removed != 0 {
-                            break;
-                        }
-                        id
-                    } else {
-                        slots.push((slot, 0));
-                        0
-                    };
-                    let _ = item_id;
-                    if !has_more {
-                        break;
-                    }
-                }
-                Ok(Some(WorldEvent::EntityEquipment { entity_id, slots }))
-            }
-            0x73 => {
-                // TabList (Java Play S2C): header (Network NBT), footer (Network NBT)
-                let header = decode_text_component_lossy(body, &mut c);
-                let footer = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::TabListHeaderFooter { header, footer }))
-            }
-            0x3B => {
-                // Java PlayerChat (signed player chat): extract readable UTF-8 text segment safely
-                if body.len() > 24 {
-                    // Skip sender UUID (16B) + index (VarInt) + optional signature
-                    let mut c = 16usize;
-                    let _ = read_varint(body, &mut c);
-                    if c < body.len() {
-                        let has_sig = body[c] != 0;
-                        c += 1;
-                        if has_sig && c + 256 <= body.len() {
-                            c += 256;
-                        }
-                    }
-                    if let Ok(msg) = read_string(body, &mut c, 512) {
-                        if !msg.is_empty() {
-                            return Ok(Some(WorldEvent::Chat { message: crate::text::strip_legacy_codes(&msg) }));
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            0x6F => {
-                // SoundEntity: sound_id (VarInt), category (VarInt), entity_id (VarInt), volume (f32), pitch (f32)
-                let mut c = 0usize;
-                let sound_id = read_varint(body, &mut c)?;
-                let _cat = read_varint(body, &mut c).unwrap_or(0);
-                let _eid = read_varint(body, &mut c).unwrap_or(0);
-                Ok(Some(WorldEvent::SoundEffect {
-                    sound_id,
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                    volume: 1.0,
-                    pitch: 1.0,
-                }))
-            }
-            0x7D => {
-                // ServerLinks: count (VarInt), repeated (is_builtin bool, label/builtin_id, url string)
-                let mut c = 0usize;
-                let count = read_varint(body, &mut c)?.clamp(0, 16) as usize;
-                let mut links = Vec::with_capacity(count);
-                for _ in 0..count {
-                    if c >= body.len() { break; }
-                    let is_builtin = body[c] != 0;
-                    c += 1;
-                    let label = if is_builtin {
-                        match read_varint(body, &mut c).unwrap_or(0) {
-                            0 => "Bug Report".to_owned(),
-                            1 => "Community Guidelines".to_owned(),
-                            2 => "Support".to_owned(),
-                            3 => "Status".to_owned(),
-                            4 => "Feedback".to_owned(),
-                            5 => "Community".to_owned(),
-                            6 => "Website".to_owned(),
-                            _ => "Server Link".to_owned(),
-                        }
-                    } else {
-                        crate::text::decode_text_component_lossy(body, &mut c)
-                    };
-                    let url = read_string(body, &mut c, 512).unwrap_or_default();
-                    if !url.is_empty() {
-                        links.push((label, url));
-                    }
-                }
-                Ok(Some(WorldEvent::ServerLinks { links }))
-            }
-            0x7B => {
-                // UpdateAdvancements (Java Play S2C): reset (bool), mapping_count (VarInt), [id, ...]
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let _reset = body[c] != 0;
-                c += 1;
-                let count = read_varint(body, &mut c).unwrap_or(0);
-                if count > 0 {
-                    if let Ok(id) = read_string(body, &mut c, 256) {
-                        let nice = id
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&id)
-                            .replace('_', " ")
-                            .to_ascii_uppercase();
-                        return Ok(Some(WorldEvent::AdvancementUnlocked { id, title: nice }));
-                    }
-                }
-                Ok(None)
-            }
-            0x0C => {
-                // ChunkBatchFinished: batch_size (VarInt)
-                let batch_size = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ChunkBatchFinished { batch_size }))
-            }
-            0x10 => {
-                // CommandSuggestions (Java Play S2C): id, start, length, count, [match, has_tooltip, ?tooltip]
-                let id = read_varint(body, &mut c)?;
-                let start = read_varint(body, &mut c)?;
-                let length = read_varint(body, &mut c)?;
-                let count = read_varint(body, &mut c)?.clamp(0, 64) as usize;
-                let mut matches = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let Ok(entry) = read_string(body, &mut c, 32767) else { break };
-                    matches.push(entry);
-                    if c < body.len() {
-                        let has_tooltip = body[c] != 0;
-                        c += 1;
-                        if has_tooltip {
-                            let _ = decode_text_component_lossy(body, &mut c);
-                        }
-                    }
-                }
-                Ok(Some(WorldEvent::CommandSuggestions { id, start, length, matches }))
-            }
-            0x12 => {
-                // ContainerClose (Java): window_id (VarInt)
-                let window_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ContainerClose { window_id }))
-            }
-            0x13 => {
-                // ContainerSetContent (Java Play S2C): window_id, state_id, slot_count, [item_count, ?item_id, ?comps]
-                let window_id = read_varint(body, &mut c)?;
-                let state_id = read_varint(body, &mut c)?;
-                let slot_count = read_varint(body, &mut c)?.clamp(0, 128) as usize;
-                let mut slots = Vec::with_capacity(slot_count);
-                for _ in 0..slot_count {
-                    let Ok(item_count) = read_varint(body, &mut c) else { break };
-                    if item_count <= 0 {
-                        slots.push((0, 0));
-                    } else {
-                        let item_id = read_varint(body, &mut c).unwrap_or(0);
-                        // Skip data-component prefix counts if present (0/0 for plain items).
-                        let added = read_varint(body, &mut c).unwrap_or(0);
-                        let removed = read_varint(body, &mut c).unwrap_or(0);
-                        slots.push((item_count, item_id));
-                        if added != 0 || removed != 0 {
-                            // Structured NBT components vary by type; stop safely after capturing prefix slots.
-                            break;
-                        }
-                    }
-                }
-                Ok(Some(WorldEvent::ContainerSetContent { window_id, state_id, slots }))
-            }
-            0x48 => {
-                // RemoveResourcePack (Java Play S2C): has_uuid (bool), [uuid (16B)]
-                let has_uuid = c < body.len() && body[c] != 0;
-                if c < body.len() {
-                    c += 1;
-                }
-                let uuid = if has_uuid && c + 16 <= body.len() {
-                    let mut u = [0u8; 16];
-                    u.copy_from_slice(&body[c..c + 16]);
-                    Some(u)
-                } else {
-                    None
-                };
-                Ok(Some(WorldEvent::ResourcePackPop { uuid }))
-            }
-            0x4A => {
-                // AddResourcePack (Java Play S2C): uuid (16B), url, hash, forced, has_prompt, [prompt]
-                if c + 16 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let mut uuid = [0u8; 16];
-                uuid.copy_from_slice(&body[c..c + 16]);
-                c += 16;
-                let url = read_string(body, &mut c, 32767).unwrap_or_default();
-                let hash = read_string(body, &mut c, 64).unwrap_or_default();
-                let forced = c < body.len() && body[c] != 0;
-                if c < body.len() {
-                    c += 1;
-                }
-                let has_prompt = c < body.len() && body[c] != 0;
-                if c < body.len() {
-                    c += 1;
-                }
-                let prompt = if has_prompt {
-                    Some(decode_text_component_lossy(body, &mut c))
-                } else {
-                    None
-                };
-                Ok(Some(WorldEvent::ResourcePackPush { uuid, url, hash, forced, prompt }))
-            }
-            0x15 => {
-                // ContainerSetSlot (Java): window_id (VarInt), state_id (VarInt), slot (i16), item_count (VarInt), [item_id (VarInt)]
-                let window_id = read_varint(body, &mut c)?;
-                let state_id = read_varint(body, &mut c)?;
-                let slot = read_i16_be(body, &mut c)?;
-                let item_count = read_varint(body, &mut c).unwrap_or(0);
-                let item_id = if item_count > 0 {
-                    read_varint(body, &mut c).unwrap_or(0)
-                } else {
-                    0
-                };
-                Ok(Some(WorldEvent::ContainerSetSlot {
-                    window_id,
-                    state_id,
-                    slot,
-                    item_count,
-                    item_id,
-                }))
-            }
-            0x34 => {
-                // OpenScreen (Java): window_id (VarInt), window_type (VarInt), title (Network NBT)
-                let window_id = read_varint(body, &mut c)?;
-                let window_type = read_varint(body, &mut c)?;
-                let title = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::ContainerOpen {
-                    window_id,
-                    window_type,
-                    title,
-                }))
-            }
-            0x1D => {
-                let reason = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::Disconnect { reason }))
-            }
-            0x1E => {
-                // EntityEvent (1.21.4): entity_id (i32), status (u8)
-                let id = read_i32_be(body, &mut c)?;
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let status = body[c];
-                Ok(Some(WorldEvent::EntityEvent { id, status }))
-            }
-            0x29 => {
-                // LevelEvent (1.21.4): event (i32), packed pos (i64), data (i32)
-                let event = read_i32_be(body, &mut c)?;
-                let (x, y, z) = unpack_block_pos(read_i64_be(body, &mut c)?);
-                let data = read_i32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::LevelEvent { event, x, y, z, data }))
-            }
-            0x20 | 0x74 => {
-                // TeleportEntity / EntityPositionSync: entity_id (VarInt), x, y, z (f64)
-                let id = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                Ok(Some(WorldEvent::EntityMove { id, x, y, z }))
-            }
-            0x21 => {
-                // ForgetLevelChunk (1.21.4): packed ChunkPos long -> chunk_z (i32) then chunk_x (i32)
-                let chunk_z = read_i32_be(body, &mut c)?;
-                let chunk_x = read_i32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::ChunkUnload { chunk_x, chunk_z }))
-            }
-            0x24 => {
-                // HurtAnimation (1.21.4): entity_id (VarInt), yaw (f32)
-                let id = read_varint(body, &mut c)?;
-                let yaw = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::HurtAnimation { id, yaw }))
-            }
-            0x2C => {
-                // Login (Play, 1.21.4): entity_id (i32) at byte 0
-                let entity_id = read_i32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::Login { entity_id }))
-            }
-            0x27 => Ok(Some(WorldEvent::KeepAlive {
-                id: read_i64_be(body, &mut c)?,
-            })),
-            0x2E | 0x2F => {
-                // MoveEntityPos (0x2E) / MoveEntityPosRot (0x2F):
-                // entity_id (VarInt), dx/dy/dz (i16 fixed-point / 4096.0)
-                let id = read_varint(body, &mut c)?;
-                let dx = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                let dy = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                let dz = read_i16_be(body, &mut c)? as f64 / 4096.0;
-                Ok(Some(WorldEvent::EntityMoveDelta { id, dx, dy, dz }))
-            }
-            0x41 => {
-                let teleport_id = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                let _vx = read_f64_be(body, &mut c)?;
-                let _vy = read_f64_be(body, &mut c)?;
-                let _vz = read_f64_be(body, &mut c)?;
-                let yaw = read_f32_be(body, &mut c)?;
-                let pitch = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::Teleport {
-                    x,
-                    y,
-                    z,
-                    yaw,
-                    pitch,
-                    teleport_id,
-                }))
-            }
-            0x42 => {
-                // RemoveEntities: count (VarInt) + ids (VarInt[])
-                let count = read_varint(body, &mut c)?.max(0) as usize;
-                let mut ids = Vec::with_capacity(count.min(4096));
-                for _ in 0..count {
-                    ids.push(read_varint(body, &mut c)?);
-                }
-                Ok(Some(WorldEvent::EntityRemove { ids }))
-            }
-            0x4D => {
-                // SectionBlocksUpdate: packed section_pos (i64) + count (VarInt) + VarLong[]
-                let packed_sp = read_i64_be(body, &mut c)?;
-                let (sx, sy, sz) = unpack_section_pos(packed_sp);
-                let count = read_varint(body, &mut c)?.max(0) as usize;
-                let mut changes = Vec::with_capacity(count.min(4096));
-                for _ in 0..count {
-                    let entry = read_varlong(body, &mut c)? as u64;
-                    let state_id = (entry >> 12) as u32;
-                    let lx = ((entry >> 8) & 0xF) as i32;
-                    let lz = ((entry >> 4) & 0xF) as i32;
-                    let ly = (entry & 0xF) as i32;
-                    changes.push((sx * 16 + lx, sy * 16 + ly, sz * 16 + lz, state_id));
-                }
-                Ok(Some(WorldEvent::MultiBlockChanged(changes)))
-            }
-            0x22 => {
-                // GameEvent (1.21.4): event (u8), value (f32) — rain/thunder/gamemode
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let event = body[c];
-                c += 1;
-                let value = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::GameEvent { event, value }))
-            }
-            0x5E => {
-                // SetEntityVelocity (1.21.4): entity_id (VarInt), vx/vy/vz (i16 / 8000.0)
-                let id = read_varint(body, &mut c)?;
-                let vx = read_i16_be(body, &mut c)? as f32 / 8000.0;
-                let vy = read_i16_be(body, &mut c)? as f32 / 8000.0;
-                let vz = read_i16_be(body, &mut c)? as f32 / 8000.0;
-                Ok(Some(WorldEvent::EntityVelocity { id, vx, vy, vz }))
-            }
-            0x6A => {
-                // SetTime (1.21.4): world_age (i64), time_of_day (i64)
-                let world_age = read_i64_be(body, &mut c)?;
-                let time_of_day = read_i64_be(body, &mut c)?;
-                Ok(Some(WorldEvent::TimeUpdate { world_age, time_of_day }))
-            }
-            0x3F => {
-                // PlayerInfoRemove (1.21.4): count (VarInt) + uuid[]
-                let count = read_varint(body, &mut c)?.max(0) as usize;
-                let mut uuids = Vec::with_capacity(count.min(256));
-                for _ in 0..count.min(256) {
-                    uuids.push(read_uuid(body, &mut c)?);
-                }
-                Ok(Some(WorldEvent::PlayerInfoRemove { uuids }))
-            }
-            0x40 => {
-                // PlayerInfoUpdate (1.21.4): actions bitmask (u8) + count (VarInt) + entries
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let actions = body[c];
-                c += 1;
-                let count = read_varint(body, &mut c)?.max(0) as usize;
-                let mut entries = Vec::with_capacity(count.min(256));
-                for _ in 0..count.min(256) {
-                    let uuid = read_uuid(body, &mut c)?;
-                    let mut delta = PlayerListDelta {
-                        uuid,
-                        name: None,
-                        gamemode: None,
-                        ping_ms: None,
-                        listed: None,
-                        skin_url: None,
-                    };
-                    if (actions & 0x01) != 0 {
-                        // AddPlayer: name + properties[]
-                        let name = read_string(body, &mut c, 64)?;
-                        delta.name = Some(name);
-                        let prop_count = read_varint(body, &mut c)?.max(0) as usize;
-                        for _ in 0..prop_count.min(32) {
-                            let pname = read_string(body, &mut c, 32767)?;
-                            let pval = read_string(body, &mut c, 32767)?;
-                            if pname == "textures" {
-                                if let Some(url) = crate::mojang_auth::extract_skin_url_from_textures_b64(&pval) {
-                                    delta.skin_url = Some(url);
-                                }
-                            }
-                            if c >= body.len() {
-                                return Err(ProtoError::UnexpectedEof);
-                            }
-                            let is_signed = body[c] != 0;
-                            c += 1;
-                            if is_signed {
-                                let _sig = read_string(body, &mut c, 32767)?;
-                            }
-                        }
-                    }
-                    if (actions & 0x02) != 0 {
-                        // InitializeChat: has_sig (bool) -> skip if present
-                        if c < body.len() {
-                            let has_sig = body[c] != 0;
-                            c += 1;
-                            if has_sig {
-                                // Complex chat session payload: bail cleanly on remaining actions for this packet
-                                entries.push(delta);
-                                break;
-                            }
-                        }
-                    }
-                    if (actions & 0x04) != 0 {
-                        delta.gamemode = Some(read_varint(body, &mut c)?);
-                    }
-                    if (actions & 0x08) != 0 {
-                        if c >= body.len() {
-                            return Err(ProtoError::UnexpectedEof);
-                        }
-                        delta.listed = Some(body[c] != 0);
-                        c += 1;
-                    }
-                    if (actions & 0x10) != 0 {
-                        delta.ping_ms = Some(read_varint(body, &mut c)?);
-                    }
-                    if (actions & 0x20) != 0 {
-                        if c < body.len() {
-                            let has_display = body[c] != 0;
-                            c += 1;
-                            if has_display {
-                                let _ = decode_text_component_lossy(body, &mut c);
-                            }
-                        }
-                    }
-                    entries.push(delta);
-                }
-                Ok(Some(WorldEvent::PlayerInfoUpdate { entries }))
-            }
-            0x49 => {
-                // ResetScore (1.21.4+): owner (String), has_objective (bool), [objective (String)]
-                let owner = read_string(body, &mut c, 32767)?;
-                let objective = if c < body.len() && body[c] != 0 {
-                    c += 1;
-                    Some(read_string(body, &mut c, 256)?)
-                } else {
-                    None
-                };
-                Ok(Some(WorldEvent::ScoreboardReset { owner, objective }))
-            }
-            0x5D => {
-                // SetDisplayObjective: position (VarInt: 0=List, 1=Sidebar, 2=BelowName), name (String)
-                let position = read_varint(body, &mut c)?;
-                let name = read_string(body, &mut c, 256)?;
-                Ok(Some(WorldEvent::ScoreboardDisplay { position, name }))
-            }
-            0x63 => {
-                // SetObjective: name (String), mode (u8: 0=Create, 1=Remove, 2=Update), [display_name]
-                let name = read_string(body, &mut c, 256)?;
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let mode = body[c];
-                c += 1;
-                let display_name = if mode != 1 {
-                    decode_text_component_lossy(body, &mut c)
-                } else {
-                    String::new()
-                };
-                Ok(Some(WorldEvent::ScoreboardObjective { name, mode, display_name }))
-            }
-            0x66 => {
-                // SetScore: owner (String), objective (String), score (VarInt), has_display (bool), [display]
-                let owner = read_string(body, &mut c, 32767)?;
-                let objective = read_string(body, &mut c, 256)?;
-                let score = read_varint(body, &mut c)?;
-                let display_name = if c < body.len() && body[c] != 0 {
-                    c += 1;
-                    Some(decode_text_component_lossy(body, &mut c))
-                } else {
-                    None
-                };
-                Ok(Some(WorldEvent::ScoreboardScore { owner, objective, score, display_name }))
-            }
-            0x25 => {
-                // InitializeBorder (Java Play S2C): x,z,old_d,new_d (f64), speed(VarLong), portal_bound(VarInt), warn_blocks(VarInt), warn_time(VarInt)
-                if c + 32 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let x = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                let old_diameter = read_f64_be(body, &mut c)?;
-                let new_diameter = read_f64_be(body, &mut c)?;
-                let speed_ms = read_varlong(body, &mut c).unwrap_or(0);
-                let _portal = read_varint(body, &mut c).unwrap_or(29_999_984);
-                let warning_blocks = read_varint(body, &mut c).unwrap_or(5);
-                Ok(Some(WorldEvent::WorldBorderInit { x, z, old_diameter, new_diameter, speed_ms, warning_blocks }))
-            }
-            0x2B => {
-                // UpdateLight (Java Play S2C): chunk_x, chunk_z (VarInt), sky_mask (BitSet), block_mask (BitSet)
-                let chunk_x = read_varint(body, &mut c)?;
-                let chunk_z = read_varint(body, &mut c)?;
-                let sky_len = read_varint(body, &mut c).unwrap_or(0).clamp(0, 4) as usize;
-                let mut sky_mask = 0u64;
-                for i in 0..sky_len {
-                    let v = read_i64_be(body, &mut c).unwrap_or(0) as u64;
-                    if i == 0 { sky_mask = v; }
-                }
-                let block_len = read_varint(body, &mut c).unwrap_or(0).clamp(0, 4) as usize;
-                let mut block_mask = 0u64;
-                for i in 0..block_len {
-                    let v = read_i64_be(body, &mut c).unwrap_or(0) as u64;
-                    if i == 0 { block_mask = v; }
-                }
-                Ok(Some(WorldEvent::ChunkLightUpdate { chunk_x, chunk_z, sky_mask, block_mask }))
-            }
-            0x33 => {
-                // OpenBook (Java Play S2C): hand (VarInt)
-                let hand = read_varint(body, &mut c).unwrap_or(0);
-                Ok(Some(WorldEvent::OpenBook { hand }))
-            }
-            0x35 => {
-                // OpenSignEditor (Java Play S2C): pos (i64 packed), is_front (bool)
-                let packed = read_i64_be(body, &mut c)?;
-                let (x, y, z) = unpack_block_pos(packed);
-                let is_front = c < body.len() && body[c] != 0;
-                Ok(Some(WorldEvent::OpenSignEditor { x, y, z, is_front }))
-            }
-            0x51 => {
-                // SetBorderSize (Java Play S2C): diameter (f64)
-                let diameter = read_f64_be(body, &mut c)?;
-                Ok(Some(WorldEvent::WorldBorderSize { diameter }))
-            }
-            0x64 => {
-                // SetPassengers (Java Play S2C): vehicle_id (VarInt), count (VarInt), passenger_ids[]
-                let vehicle_id = read_varint(body, &mut c)?;
-                let count = read_varint(body, &mut c)?.clamp(0, 16) as usize;
-                let mut passenger_ids = Vec::with_capacity(count);
-                for _ in 0..count {
-                    if let Ok(pid) = read_varint(body, &mut c) {
-                        passenger_ids.push(pid);
-                    }
-                }
-                Ok(Some(WorldEvent::SetPassengers { vehicle_id, passenger_ids }))
-            }
-            0x65 => {
-                // SetPlayerTeam (Java Play S2C): name(String), mode(u8), [meta], [entities]
-                let name = read_string(body, &mut c, 64)?;
-                if c >= body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let mode = body[c];
-                c += 1;
-                let mut prefix = String::new();
-                let mut suffix = String::new();
-                let mut color = 15i32;
-                let mut entities = Vec::new();
-                if mode == 0 || mode == 2 {
-                    let _display = decode_text_component_lossy(body, &mut c);
-                    if c < body.len() { c += 1; } // friendly flags
-                    let _nametag_vis = read_string(body, &mut c, 40).unwrap_or_default();
-                    let _collision = read_string(body, &mut c, 40).unwrap_or_default();
-                    color = read_varint(body, &mut c).unwrap_or(15);
-                    prefix = decode_text_component_lossy(body, &mut c);
-                    suffix = decode_text_component_lossy(body, &mut c);
-                }
-                if mode == 0 || mode == 3 || mode == 4 {
-                    let count = read_varint(body, &mut c).unwrap_or(0).clamp(0, 128) as usize;
-                    for _ in 0..count {
-                        if let Ok(ent) = read_string(body, &mut c, 64) {
-                            entities.push(ent);
-                        }
-                    }
-                }
-                Ok(Some(WorldEvent::TeamUpdate { name, mode, prefix, suffix, color, entities }))
-            }
-            0x2A => {
-                // LevelParticles (Java Play S2C): long_distance(bool), always_visible(bool), x,y,z(f64), ox,oy,oz(f32), speed(f32), count(i32), particle_id(VarInt)
-                if c + 2 + 24 + 16 + 4 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                c += 2; // long_distance + always_visible
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                let ox = read_f32_be(body, &mut c)?;
-                let oy = read_f32_be(body, &mut c)?;
-                let oz = read_f32_be(body, &mut c)?;
-                let speed = read_f32_be(body, &mut c)?;
-                let count = read_i32_be(body, &mut c)?;
-                let particle_id = read_varint(body, &mut c).unwrap_or(0);
-                Ok(Some(WorldEvent::LevelParticles { particle_id, x, y, z, ox, oy, oz, speed, count }))
-            }
-            0x39 => {
-                // PlayerAbilities (Java Play S2C): flags(u8), fly_speed(f32), fov_modifier(f32)
-                if c + 9 > body.len() {
-                    return Err(ProtoError::UnexpectedEof);
-                }
-                let flags = body[c];
-                c += 1;
-                let fly_speed = read_f32_be(body, &mut c)?;
-                let fov_modifier = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::PlayerAbilities { flags, fly_speed, fov_modifier }))
-            }
-            0x43 => {
-                // RemoveMobEffect (Java Play S2C): entity_id(VarInt), effect_id(VarInt)
-                let entity_id = read_varint(body, &mut c)?;
-                let effect_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::RemoveMobEffect { entity_id, effect_id }))
-            }
-            0x4E => {
-                // SectionBlocksUpdate (Java Play S2C): packed section pos (i64), count (VarInt), VarLong[]
-                let packed = read_i64_be(body, &mut c)?;
-                let sec_x = (packed >> 42) as i32;
-                let sec_z = ((packed << 22) >> 42) as i32;
-                let sec_y = ((packed << 44) >> 44) as i32;
-                let count = read_varint(body, &mut c)?.clamp(0, 4096) as usize;
-                let mut changes = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let Ok(entry) = read_varlong(body, &mut c) else { break };
-                    let state_id = (entry >> 12) as u32;
-                    let local = (entry & 0xFFF) as i32;
-                    let lx = (local >> 8) & 0xF;
-                    let lz = (local >> 4) & 0xF;
-                    let ly = local & 0xF;
-                    changes.push((sec_x * 16 + lx, sec_y * 16 + ly, sec_z * 16 + lz, state_id));
-                }
-                Ok(Some(WorldEvent::MultiBlockChanged(changes)))
-            }
-            0x6E => {
-                // SoundEffect (Java Play S2C): sound_id (VarInt+1 or 0=inline), category (VarInt), x,y,z (i32 * 8), volume (f32), pitch (f32)
-                let id_plus_one = read_varint(body, &mut c)?;
-                let sound_id = if id_plus_one == 0 {
-                    let _ = read_string(body, &mut c, 256);
-                    if c < body.len() && body[c] != 0 {
-                        c += 1;
-                        let _ = read_f32_be(body, &mut c);
-                    } else if c < body.len() {
-                        c += 1;
-                    }
-                    0
-                } else {
-                    id_plus_one - 1
-                };
-                let _category = read_varint(body, &mut c).unwrap_or(0);
-                let x = read_i32_be(body, &mut c).unwrap_or(0) as f64 / 8.0;
-                let y = read_i32_be(body, &mut c).unwrap_or(0) as f64 / 8.0;
-                let z = read_i32_be(body, &mut c).unwrap_or(0) as f64 / 8.0;
-                let volume = read_f32_be(body, &mut c).unwrap_or(1.0);
-                let pitch = read_f32_be(body, &mut c).unwrap_or(1.0);
-                Ok(Some(WorldEvent::SoundEffect { sound_id, x, y, z, volume, pitch }))
-            }
-            0x7A => {
-                // Transfer (Java 1.20.5-26.4.1 Play S2C): host(String), port(VarInt)
-                let host = read_string(body, &mut c, 256)?;
-                let port = read_varint(body, &mut c)?.clamp(1, 65535) as u16;
-                Ok(Some(WorldEvent::TransferServer { host, port }))
-            }
-            0x7C => {
-                // UpdateMobEffect (Java Play S2C): entity_id, effect_id, amplifier, duration, flags(u8)
-                let entity_id = read_varint(body, &mut c)?;
-                let effect_id = read_varint(body, &mut c)?;
-                let amplifier = read_varint(body, &mut c)?;
-                let duration = read_varint(body, &mut c)?;
-                let flags = if c < body.len() { body[c] } else { 0 };
-                Ok(Some(WorldEvent::UpdateMobEffect { entity_id, effect_id, amplifier, duration, flags }))
-            }
-            0x4B => {
-                // Respawn (1.21.4): dimension_type (VarInt), dimension_name (String)
-                let _dim_type = read_varint(body, &mut c)?;
-                let dimension_name = read_string(body, &mut c, 256)?;
-                Ok(Some(WorldEvent::DimensionRespawn { dimension_name }))
-            }
-            0x50 => {
-                // SetActionBarText (1.21.4)
-                let text = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::ActionBarText { text }))
-            }
-            0x60 => {
-                // SetExperience (1.21.4): progress (f32), level (VarInt), total_xp (VarInt)
-                let progress = read_f32_be(body, &mut c)?;
-                let level = read_varint(body, &mut c)?;
-                let total_xp = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::ExperienceUpdate { progress, level, total_xp }))
-            }
-            0x61 => {
-                // SetHealth (1.21.4): health (f32), food (VarInt), food_saturation (f32)
-                let health = read_f32_be(body, &mut c)?;
-                let food = read_varint(body, &mut c)?;
-                let saturation = read_f32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::HealthUpdate { health, food, saturation }))
-            }
-            0x62 => {
-                // SetHeldSlot (1.21.4): slot (VarInt 0..=8)
-                let slot = read_varint(body, &mut c)?.clamp(0, 8) as u8;
-                Ok(Some(WorldEvent::HeldSlotUpdate { slot }))
-            }
-            0x69 => {
-                // SetSubtitleText (1.21.4)
-                let text = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::SubtitleText { text }))
-            }
-            0x6B => {
-                // SetTitleText (1.21.4)
-                let text = decode_text_component_lossy(body, &mut c);
-                Ok(Some(WorldEvent::TitleText { text }))
-            }
-            0x6C => {
-                // SetTitlesAnimation (1.21.4): fade_in, stay, fade_out (i32 ticks)
-                let fade_in = read_i32_be(body, &mut c)?;
-                let stay = read_i32_be(body, &mut c)?;
-                let fade_out = read_i32_be(body, &mut c)?;
-                Ok(Some(WorldEvent::TitlesAnimation { fade_in, stay, fade_out }))
-            }
-            0x72 => {
-                // SystemChat (1.21.4): Network NBT text component + overlay (bool)
-                let message = decode_text_component_lossy(body, &mut c);
-                let overlay = c < body.len() && body[c] != 0;
-                if overlay {
-                    Ok(Some(WorldEvent::ActionBarText { text: message }))
-                } else {
-                    Ok(Some(WorldEvent::Chat { message }))
-                }
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Send `ChunkBatchReceived` (`0x09` in Play) so the vanilla server keeps streaming chunks.
-    pub async fn send_chunk_batch_received(&mut self, chunks_per_tick: f32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(5);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x0B } else { 0x09 });
-        pkt.extend_from_slice(&chunks_per_tick.to_be_bytes());
-        self.send_raw(&pkt).await
-    }
-
-    /// Send a plain chat message (`0x07` in Play).
-    pub async fn send_chat_message(&mut self, msg: &str) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(msg.len() + 32);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x09 } else { 0x07 });
-        write_string(&mut pkt, msg);
-        // timestamp + salt + has_signature=false + message_count=0 + ack_bitset(3 bytes)
-        pkt.extend_from_slice(&0i64.to_be_bytes());
-        pkt.extend_from_slice(&0i64.to_be_bytes());
-        pkt.push(0);
-        write_varint(&mut pkt, 0);
-        pkt.extend_from_slice(&[0u8; 3]);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send a slash command without leading `/` (`0x05` in Play).
-    pub async fn send_chat_command(&mut self, cmd: &str) -> Result<(), ProtoError> {
-        let clean = cmd.strip_prefix('/').unwrap_or(cmd);
-        let mut pkt = Vec::with_capacity(clean.len() + 8);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x07 } else { 0x05 });
-        write_string(&mut pkt, clean);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `ConfirmTeleportation` (`0x00` in Play).
-    /// On Java `26.4.1` (protocol >= 779), includes `(teleport_id, x, y, z, yaw, pitch)`.
-    pub async fn send_confirm_teleport_pos(
-        &mut self,
-        teleport_id: i32,
-        x: f64,
-        y: f64,
-        z: f64,
-        yaw: f32,
-        pitch: f32,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(40);
-        write_varint(&mut pkt, 0x00);
-        write_varint(&mut pkt, teleport_id);
-        if self.protocol_version >= 779 {
-            pkt.extend_from_slice(&x.to_be_bytes());
-            pkt.extend_from_slice(&y.to_be_bytes());
-            pkt.extend_from_slice(&z.to_be_bytes());
-            pkt.extend_from_slice(&yaw.to_be_bytes());
-            pkt.extend_from_slice(&pitch.to_be_bytes());
-        }
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `ConfirmTeleportation` (`0x00` in Play) with zeroed position fallback.
-    pub async fn send_confirm_teleport(&mut self, teleport_id: i32) -> Result<(), ProtoError> {
-        self.send_confirm_teleport_pos(teleport_id, 0.0, 0.0, 0.0, 0.0, 0.0).await
-    }
-
-    /// Send Play `KeepAlive` acknowledgment (`0x1A`).
-    pub async fn send_keep_alive(&mut self, id: i64) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(9);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x1C } else { 0x1A });
-        pkt.extend_from_slice(&id.to_be_bytes());
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `SetPlayerPositionAndRotation` (`0x1D` in Play).
-    pub async fn send_player_move_look(
-        &mut self,
-        x: f64,
-        y: f64,
-        z: f64,
-        yaw: f32,
-        pitch: f32,
-        on_ground: bool,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(34);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x1F } else { 0x1D });
-        pkt.extend_from_slice(&x.to_be_bytes());
-        pkt.extend_from_slice(&y.to_be_bytes());
-        pkt.extend_from_slice(&z.to_be_bytes());
-        pkt.extend_from_slice(&yaw.to_be_bytes());
-        pkt.extend_from_slice(&pitch.to_be_bytes());
-        // Flags bit 0 = on_ground
-        pkt.push(if on_ground { 0x01 } else { 0x00 });
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `PlayerAction` (digging start=0, finish=2) (`0x25` in Play).
-    pub async fn send_player_dig(
-        &mut self,
-        status: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        face: u8,
-        sequence: i32,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(18);
-        let wire_status = if self.protocol_version >= 779 {
-            // 26.4.1 Action enum: 0=START, 1=CHANGE_DIR, 2=ABORT, 3=STOP
-            match status {
-                1 => 2,
-                2 => 3,
-                other => other,
-            }
-        } else {
-            status
-        };
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x29 } else { 0x25 });
-        write_varint(&mut pkt, wire_status);
-        pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
-        pkt.push(face);
-        write_varint(&mut pkt, sequence);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `ClientCommand` (`0x0A` in Play): `0` = Perform Respawn, `1` = Request Stats.
-    pub async fn send_client_command(&mut self, action_id: i32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(4);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x0C } else { 0x0A });
-        write_varint(&mut pkt, action_id);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `Interact` (`0x16` in Play): attack (`attack=true`, type=1) or interact (type=0).
-    pub async fn send_interact_entity(
-        &mut self,
-        entity_id: i32,
-        attack: bool,
-        sneaking: bool,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(12);
-        if self.protocol_version >= 779 && attack {
-            // Java 26.4.1 (protocol 779): dedicated `minecraft:attack` (0x01, VarInt entity_id)
-            write_varint(&mut pkt, 0x01);
-            write_varint(&mut pkt, entity_id);
-        } else {
-            write_varint(&mut pkt, if self.protocol_version >= 779 { 0x1A } else { 0x16 });
-            write_varint(&mut pkt, entity_id);
-            write_varint(&mut pkt, if attack { 1 } else { 0 });
-            if !attack {
-                write_varint(&mut pkt, 0); // main hand
-            }
-            pkt.push(u8::from(sneaking));
-        }
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `PlayerCommand` (`0x26` on 1.21.4, `0x2A` on 26.4.1+): 0=StartSneak, 1=StopSneak, 3=StartSprint, 4=StopSprint.
-    pub async fn send_player_command(
-        &mut self,
-        entity_id: i32,
-        action_id: i32,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(12);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x2A } else { 0x26 });
-        write_varint(&mut pkt, entity_id);
-        write_varint(&mut pkt, action_id);
-        write_varint(&mut pkt, 0); // jump boost
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `SetCarriedItem` (`0x2F` in Play): sync active hotbar slot `0..=8`.
-    pub async fn send_set_carried_item(&mut self, slot: u16) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(4);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x36 } else { 0x2F });
-        pkt.extend_from_slice(&(slot.min(8) as i16).to_be_bytes());
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `Swing` (`0x36` in Play): arm swing animation (0=main hand, 1=off hand).
-    pub async fn send_player_loaded(&mut self) -> Result<(), ProtoError> {
-        if self.protocol_version >= 779 {
-            self.send_raw(&[0x2C]).await?;
-        }
-        Ok(())
-    }
-
-    /// Send Java `PlayerAction` status=5 (`ReleaseUseItem`) for bow release, eating stop, shield lower.
-    pub async fn send_release_use_item(&mut self) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(14);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x29 } else { 0x28 });
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 6 } else { 5 });
-        pkt.extend_from_slice(&0i64.to_be_bytes());
-        pkt.push(0);
-        write_varint(&mut pkt, 0);
-        self.send_raw(&pkt).await
-    }
-
-    pub async fn send_swing(&mut self, main_hand: bool) -> Result<(), ProtoError> {
-        if self.protocol_version >= 779 {
-            return Ok(()); // 26.4.1 folds arm swing into attack/use_item; 0x36 is set_carried_item!
-        }
-        let mut pkt = Vec::with_capacity(4);
-        write_varint(&mut pkt, 0x36);
-        write_varint(&mut pkt, if main_hand { 0 } else { 1 });
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PlayerAction` status=6 (`SwapItemWithOffhand`, `F` key) (`0x25` in Play).
-    pub async fn send_swap_offhand(&mut self) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(14);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x29 } else { 0x25 });
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 8 } else { 6 }); // SwapItemWithOffhand
-        pkt.extend_from_slice(&0i64.to_be_bytes());
-        pkt.push(0); // face
-        write_varint(&mut pkt, 0); // sequence
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `ContainerClick` (`0x0F` in Play) for server chests & custom plugin GUIs.
-    pub async fn send_container_click(
-        &mut self,
-        window_id: i32,
-        state_id: i32,
-        slot: i16,
-        button: i8,
-        mode: i32,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(20);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x12 } else { 0x0F });
-        write_varint(&mut pkt, window_id);
-        write_varint(&mut pkt, state_id);
-        pkt.extend_from_slice(&slot.to_be_bytes());
-        pkt.push(button as u8);
-        write_varint(&mut pkt, mode);
-        write_varint(&mut pkt, 0); // changed_slots = 0
-        write_varint(&mut pkt, 0); // carried_item count = 0 (empty)
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `ContainerClose` (`0x10` in Play).
-    pub async fn send_container_close(&mut self, window_id: i32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(6);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x13 } else { 0x10 });
-        write_varint(&mut pkt, window_id);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `CommandSuggestionRequest` (`0x0B` in Play) for Tab completion.
-    pub async fn send_command_suggestion_request(&mut self, id: i32, text: &str) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(12 + text.len());
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x0F } else { 0x0B });
-        write_varint(&mut pkt, id);
-        write_string(&mut pkt, text);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `ResourcePackResponse` (`0x2D` in Play): 0=Loaded, 1=Declined, 2=Failed, 3=Accepted.
-    pub async fn send_resource_pack_response(&mut self, uuid: [u8; 16], result: i32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(20);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x32 } else { 0x2D });
-        pkt.extend_from_slice(&uuid);
-        write_varint(&mut pkt, result);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PlayerAbilities` (`0x27` in Play): flags bit 0x02 = is_flying.
-    pub async fn send_player_abilities(&mut self, flying: bool) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(3);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x28 } else { 0x27 });
-        pkt.push(if flying { 0x02 } else { 0x00 });
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `UseItem` (`0x3D` in Play) for eating, bow draw, shield raise, ender pearl.
-    pub async fn send_use_item(&mut self, hand: i32, seq: i32, yaw: f32, pitch: f32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(16);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x43 } else { 0x3D });
-        write_varint(&mut pkt, hand);
-        write_varint(&mut pkt, seq);
-        pkt.extend_from_slice(&yaw.to_be_bytes());
-        pkt.extend_from_slice(&pitch.to_be_bytes());
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PlayerAction` (`0x28` in Play) drop item: status 3 = whole stack (`Ctrl+Q`), 4 = single (`Q`).
-    pub async fn send_drop_item(&mut self, entire_stack: bool) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(16);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x29 } else { 0x28 });
-        let drop_action = if self.protocol_version >= 779 {
-            if entire_stack { 4 } else { 5 }
-        } else {
-            if entire_stack { 3 } else { 4 }
-        };
-        write_varint(&mut pkt, drop_action);
-        pkt.extend_from_slice(&0i64.to_be_bytes());
-        pkt.push(0);
-        write_varint(&mut pkt, 0);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `SignUpdate` (`0x35` in Play) with 4 edited sign lines.
-    pub async fn send_sign_update(&mut self, x: i32, y: i32, z: i32, is_front: bool, lines: [&str; 4]) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(64);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x3E } else { 0x35 });
-        pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
-        pkt.push(if is_front { 1 } else { 0 });
-        for line in lines {
-            write_string(&mut pkt, line);
-        }
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `RenameItem` (`0x29` in Play) for Anvil item renaming.
-    pub async fn send_rename_item(&mut self, name: &str) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(8 + name.len());
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x31 } else { 0x29 });
-        write_string(&mut pkt, name);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `MoveVehicle` (`0x1E` in Play) when riding a boat/minecart/mount.
-    pub async fn send_move_vehicle(&mut self, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(36);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x22 } else { 0x1E });
-        pkt.extend_from_slice(&x.to_be_bytes());
-        pkt.extend_from_slice(&y.to_be_bytes());
-        pkt.extend_from_slice(&z.to_be_bytes());
-        pkt.extend_from_slice(&yaw.to_be_bytes());
-        pkt.extend_from_slice(&pitch.to_be_bytes());
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PaddleBoat` (`0x25` in Play).
-    pub async fn send_paddle_boat(&mut self, left: bool, right: bool) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(4);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x23 } else { 0x25 });
-        pkt.push(u8::from(left));
-        pkt.push(u8::from(right));
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PlayerInput` (`0x26` in Play): bitflags (0x01=fwd, 0x02=back, 0x04=left, 0x08=right, 0x10=jump, 0x20=sneak, 0x40=sprint).
-    pub async fn send_player_input(&mut self, flags: u8) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(3);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x2B } else { 0x26 });
-        pkt.push(flags);
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PickItemFromBlock` (`0x20` in Play) on middle-click.
-    pub async fn send_pick_item_from_block(&mut self, x: i32, y: i32, z: i32, include_data: bool) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(12);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x24 } else { 0x20 });
-        pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
-        pkt.push(u8::from(include_data));
-        self.send_raw(&pkt).await
-    }
-
-    /// Send Java `PlaceRecipe` (`0x24` in Play) from our Bedrock-style Recipe Book.
-    /// Send `EnchantItem (0x0E)` when clicking one of the 3 enchanting table tiers (button 0..=2).
-    pub async fn send_enchant_item(&mut self, window_id: i32, button_id: u8) -> Result<(), ProtoError> {
-        let mut p = Vec::with_capacity(8);
-        write_varint(&mut p, if self.protocol_version >= 779 { 0x11 } else { 0x0E });
-        write_varint(&mut p, window_id);
-        p.push(button_id);
-        self.send_raw(&p).await
-    }
-
-    /// Send `SelectTrade (0x2E)` when picking a villager trade offer index.
-    pub async fn send_select_trade(&mut self, slot: i32) -> Result<(), ProtoError> {
-        let mut p = Vec::with_capacity(8);
-        write_varint(&mut p, if self.protocol_version >= 779 { 0x34 } else { 0x2E });
-        write_varint(&mut p, slot);
-        self.send_raw(&p).await
-    }
-
-    pub async fn send_place_recipe(&mut self, window_id: i32, recipe_id: i32, make_all: bool) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(12);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x27 } else { 0x24 });
-        write_varint(&mut pkt, window_id);
-        write_varint(&mut pkt, recipe_id);
-        pkt.push(u8::from(make_all));
-        self.send_raw(&pkt).await
-    }
-
-    /// Send `UseItemOn` block placement (`0x38` in Play).
-    pub async fn send_use_item_on(
-        &mut self,
-        x: i32,
-        y: i32,
-        z: i32,
-        face: i32,
-        sequence: i32,
-    ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(28);
-        write_varint(&mut pkt, if self.protocol_version >= 779 { 0x42 } else { 0x38 });
-        write_varint(&mut pkt, 0); // main hand
-        pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
-        write_varint(&mut pkt, face);
-        // Cursor hit offset inside face (center)
-        pkt.extend_from_slice(&0.5f32.to_be_bytes());
-        pkt.extend_from_slice(&0.5f32.to_be_bytes());
-        pkt.extend_from_slice(&0.5f32.to_be_bytes());
-        pkt.push(0); // inside_block = false
-        pkt.push(0); // world_border_hit = false
-        write_varint(&mut pkt, sequence);
-        self.send_raw(&pkt).await
-    }
-
-    /// Decode a `BlockUpdate` packet (`0x09` in Play).
-    pub fn parse_block_update(body: &[u8]) -> Result<WorldEvent, ProtoError> {
-        let mut c = 0;
-        let packed_pos = read_i64_be(body, &mut c)?;
-        let (x, y, z) = unpack_block_pos(packed_pos);
-        let state_id = read_varint(body, &mut c)? as u32;
-        Ok(WorldEvent::BlockChanged { x, y, z, state_id })
-    }
-
-    /// Decode a `LevelChunkWithLight` packet body (overworld default = 24 sections).
-    /// Protocol-aware chunk packet decoder supporting both Java `26.4.1` (779) and `1.21.4` (769).
-    pub fn parse_chunk_packet(&self, body: &[u8], section_count: usize) -> Result<DecodedChunk, ProtoError> {
-        if self.protocol_version >= 779 {
-            Self::parse_chunk_data_779(body, section_count)
-        } else {
-            Self::parse_chunk_data(body, section_count)
-        }
-    }
-
-    pub fn parse_chunk_data_779(body: &[u8], section_count: usize) -> Result<DecodedChunk, ProtoError> {
-        let mut c = 0;
-        let chunk_x = read_i32_be(body, &mut c)?;
-        let chunk_z = read_i32_be(body, &mut c)?;
-        let hm_count = read_varint(body, &mut c)?;
-        if hm_count < 0 {
-            return Err(ProtoError::Io(format!("negative heightmap count: {hm_count}")));
-        }
-        for _ in 0..hm_count {
-            let _hm_type = read_varint(body, &mut c)?;
-            let longs_raw = read_varint(body, &mut c)?;
-            if longs_raw < 0 {
-                return Err(ProtoError::Io(format!("negative heightmap long_count: {longs_raw}")));
-            }
-            let bytes = (longs_raw as usize)
-                .checked_mul(8)
-                .ok_or_else(|| ProtoError::Io("heightmap byte length overflow".to_owned()))?;
-            if c.checked_add(bytes).map_or(true, |end| end > body.len()) {
-                return Err(ProtoError::UnexpectedEof);
-            }
-            c += bytes;
-        }
-        let data_len_raw = read_varint(body, &mut c)?;
-        if data_len_raw < 0 {
-            return Err(ProtoError::Io(format!("negative chunk data_len: {data_len_raw}")));
-        }
-        let data_len = data_len_raw as usize;
-        if c.checked_add(data_len).map_or(true, |end| end > body.len()) {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        let sections = crate::chunk::decode_chunk_sections_779(&body[c..c + data_len], section_count)?;
-        Ok(DecodedChunk { chunk_x, chunk_z, sections })
-    }
-
-    pub fn parse_chunk_data(body: &[u8], section_count: usize) -> Result<DecodedChunk, ProtoError> {
-        let mut c = 0;
-        let chunk_x = read_i32_be(body, &mut c)?;
-        let chunk_z = read_i32_be(body, &mut c)?;
-        // Skip heightmap array (VarInt count + entries).
-        let hm_count = read_varint(body, &mut c)?;
-        for _ in 0..hm_count {
-            let _hm_type = read_varint(body, &mut c)?;
-            let longs = read_varint(body, &mut c)? as usize;
-            let bytes = longs * 8;
-            if c + bytes > body.len() {
-                return Err(ProtoError::UnexpectedEof);
-            }
-            c += bytes;
-        }
-        let data_len = read_varint(body, &mut c)? as usize;
-        if c + data_len > body.len() {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        let sections = decode_chunk_sections(&body[c..c + data_len], section_count)?;
-        Ok(DecodedChunk {
-            chunk_x,
-            chunk_z,
-            sections,
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BossBarAction;
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -2567,5 +973,343 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_biome_registry_data_hex_colors_into_store() {
+        let mut body = Vec::new();
+        write_string(&mut body, "minecraft:worldgen/biome");
+        write_varint(&mut body, 1);
+        write_string(&mut body, "minecraft:dappled_forest");
+        body.push(1); // has_data = true
+        body.push(10); // TAG_Compound
+        // child: "effects" (TAG_Compound = 10)
+        body.push(10);
+        body.extend_from_slice(&(7u16).to_be_bytes());
+        body.extend_from_slice(b"effects");
+        for (k, v) in [("grass_color", "#df6827"), ("foliage_color", "#e68e30"), ("water_color", "#375154")] {
+            body.push(8); // TAG_String
+            body.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            body.extend_from_slice(k.as_bytes());
+            body.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            body.extend_from_slice(v.as_bytes());
+        }
+        body.push(0); // end effects
+        body.push(0); // end root compound
+
+        let mut store = crate::java_registry::VanillaRegistryStore::default();
+        VanillaClientConn::parse_registry_data_packet(&body, &mut store).unwrap();
+        let atmo = store.biomes.get("minecraft:dappled_forest").expect("dappled_forest biome parsed");
+        let g = atmo.grass_color.expect("grass_color present");
+        let f = atmo.foliage_color.expect("foliage_color present");
+        assert!(g[0] > 0.65 && g[1] < 0.25 && g[2] < 0.05, "expected orange-warm grass linear RGB, got {g:?}");
+        assert!(f[0] > 0.70 && f[1] > 0.20 && f[2] < 0.06, "expected gold-orange foliage linear RGB, got {f:?}");
+    }
+
+    #[test]
+    fn parses_registry_data_and_update_tags_packets() {
+        let mut store = crate::java_registry::VanillaRegistryStore::default();
+
+        // RegistryData: minecraft:worldgen/biome with 2 entries:
+        // 1) minecraft:plains (has_data = true, root network NBT compound { temperature: 0.8f })
+        // 2) minecraft:desert (has_data = false)
+        let mut reg = Vec::new();
+        write_string(&mut reg, "minecraft:worldgen/biome");
+        write_varint(&mut reg, 2);
+        write_string(&mut reg, "minecraft:plains");
+        reg.push(1); // has_data = true
+        reg.push(10); // TAG_Compound
+        reg.push(5); // TAG_Float
+        let k = b"temperature";
+        reg.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        reg.extend_from_slice(k);
+        reg.extend_from_slice(&0.8f32.to_be_bytes());
+        reg.push(0); // TAG_End
+        write_string(&mut reg, "minecraft:desert");
+        reg.push(0); // has_data = false
+
+        VanillaClientConn::parse_registry_data_packet(&reg, &mut store).unwrap();
+        assert_eq!(store.registry_entry_count("minecraft:worldgen/biome"), 2);
+        assert_eq!(
+            store.registry_entries.get("minecraft:worldgen/biome").unwrap(),
+            &vec!["minecraft:plains".to_owned(), "minecraft:desert".to_owned()]
+        );
+
+        // UpdateTags: 2 registries
+        let mut tags = Vec::new();
+        write_varint(&mut tags, 2);
+        write_string(&mut tags, "minecraft:block");
+        write_varint(&mut tags, 1);
+        write_string(&mut tags, "minecraft:climbable");
+        write_varint(&mut tags, 2);
+        write_varint(&mut tags, 65);
+        write_varint(&mut tags, 106);
+
+        write_string(&mut tags, "minecraft:fluid");
+        write_varint(&mut tags, 1);
+        write_string(&mut tags, "minecraft:water");
+        write_varint(&mut tags, 1);
+        write_varint(&mut tags, 9);
+
+        VanillaClientConn::parse_update_tags_packet(&tags, &mut store).unwrap();
+        assert!(store.block_has_tag("minecraft:climbable", 65));
+        assert!(store.block_has_tag("minecraft:climbable", 106));
+        assert!(store.block_has_tag("minecraft:water", 9));
+        assert!(!store.block_has_tag("minecraft:climbable", 999));
+    }
+
+    #[test]
+    fn parses_custom_payload_and_update_recipes_packets() {
+        // CustomPayload: minecraft:brand = "paper"
+        let mut cp = Vec::new();
+        write_string(&mut cp, "minecraft:brand");
+        write_string(&mut cp, "paper");
+        match VanillaClientConn::parse_play_event_779(0x19, &cp).unwrap() {
+            Some(WorldEvent::CustomPayload { channel, data }) => {
+                assert_eq!(channel, "minecraft:brand");
+                let mut c = 0;
+                assert_eq!(read_string(&data, &mut c, 64).unwrap(), "paper");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Oversized CustomPayload rejected cleanly (> 1 MiB)
+        let mut huge = Vec::new();
+        write_string(&mut huge, "mod:huge");
+        huge.resize(huge.len() + 1_048_577, 0u8);
+        assert!(VanillaClientConn::parse_custom_payload_packet(&huge).is_err());
+
+        // UpdateRecipes: 1 property set + 3 stonecutter recipes
+        let mut ur = Vec::new();
+        write_varint(&mut ur, 1);
+        write_string(&mut ur, "minecraft:smithing_base");
+        write_varint(&mut ur, 2);
+        write_varint(&mut ur, 100);
+        write_varint(&mut ur, 101);
+        write_varint(&mut ur, 3);
+        match VanillaClientConn::parse_play_event_779(0x89, &ur).unwrap() {
+            Some(WorldEvent::UpdateRecipes { property_set_count: 1, stonecutter_count: 3 }) => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // CookieRequest (0x16)
+        let mut cr = Vec::new();
+        write_string(&mut cr, "proxy:node");
+        match VanillaClientConn::parse_play_event_779(0x16, &cr).unwrap() {
+            Some(WorldEvent::CookieRequest { key }) => assert_eq!(key, "proxy:node"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // StoreCookie (0x76) valid + >5120B cap rejection
+        let mut sc = Vec::new();
+        write_string(&mut sc, "proxy:node");
+        write_varint(&mut sc, 3);
+        sc.extend_from_slice(b"eu1");
+        match VanillaClientConn::parse_play_event_779(0x7B, &sc).unwrap() {
+            Some(WorldEvent::StoreCookie { key, payload }) => {
+                assert_eq!(key, "proxy:node");
+                assert_eq!(payload, b"eu1");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let mut sc_big = Vec::new();
+        write_string(&mut sc_big, "proxy:big");
+        write_varint(&mut sc_big, 5121);
+        sc_big.resize(sc_big.len() + 5121, 0u8);
+        assert!(VanillaClientConn::parse_store_cookie_packet(&sc_big).is_err());
+
+        // TransferServer (0x7A) on 779
+        let mut tr = Vec::new();
+        write_string(&mut tr, "lobby.example.com");
+        write_varint(&mut tr, 25565);
+        match VanillaClientConn::parse_play_event_779(0x85, &tr).unwrap() {
+            Some(WorldEvent::TransferServer { host, port }) => {
+                assert_eq!(host, "lobby.example.com");
+                assert_eq!(port, 25565);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Truncated UpdateRecipes falls back cleanly without error
+        let mut trunc = Vec::new();
+        write_varint(&mut trunc, 5);
+        match VanillaClientConn::parse_update_recipes_packet(&trunc).unwrap() {
+            WorldEvent::UpdateRecipes { property_set_count: 5, stonecutter_count: 0 } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn config_phase_syncs_registries_tags_brand_and_resource_pack_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pack_uuid = [0x11u8; 16];
+        let pack_url = "https://example.com/server_pack.zip";
+        let pack_hash = "0123456789abcdef0123456789abcdef01234567";
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read Handshake + Login Start
+            let len_hs = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut hs = vec![0u8; len_hs];
+            sock.read_exact(&mut hs).await.unwrap();
+            let len_ls = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut ls = vec![0u8; len_ls];
+            sock.read_exact(&mut ls).await.unwrap();
+
+            // Login Success (0x02)
+            let mut ok = Vec::new();
+            write_varint(&mut ok, 0x02);
+            ok.extend_from_slice(&[1u8; 16]);
+            write_string(&mut ok, "Tester");
+            write_varint(&mut ok, 0);
+            sock.write_all(&frame_uncompressed(&ok)).await.unwrap();
+
+            // Read Login Acknowledged (0x03)
+            let len_ack = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut ack = vec![0u8; len_ack];
+            sock.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[0], 0x03);
+
+            // Read ClientInformation (0x00) sent immediately upon entering Configuration
+            let len_ci = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut ci = vec![0u8; len_ci];
+            sock.read_exact(&mut ci).await.unwrap();
+            assert_eq!(ci[0], 0x00);
+
+            // Config CookieRequest (0x00) -> verify client returns pre-seeded cookie payload
+            let mut cr_pkt = Vec::new();
+            write_varint(&mut cr_pkt, 0x00);
+            write_string(&mut cr_pkt, "proxy:session");
+            sock.write_all(&frame_uncompressed(&cr_pkt)).await.unwrap();
+
+            let ck_len = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut ck_buf = vec![0u8; ck_len];
+            sock.read_exact(&mut ck_buf).await.unwrap();
+            let mut kc = 0;
+            assert_eq!(read_varint(&ck_buf, &mut kc).unwrap(), 0x01);
+            assert_eq!(read_string(&ck_buf, &mut kc, 64).unwrap(), "proxy:session");
+            assert_eq!(ck_buf[kc], 1); // has_payload = true
+            kc += 1;
+            let plen = read_varint(&ck_buf, &mut kc).unwrap() as usize;
+            assert_eq!(&ck_buf[kc..kc + plen], b"tok-42");
+
+            // Config CustomPayload (0x01): minecraft:brand = "vanilla"
+            let mut brand_pkt = Vec::new();
+            write_varint(&mut brand_pkt, 0x01);
+            write_string(&mut brand_pkt, "minecraft:brand");
+            write_string(&mut brand_pkt, "vanilla");
+            sock.write_all(&frame_uncompressed(&brand_pkt)).await.unwrap();
+
+            // Verify client replies with Config CustomPayload (0x02): minecraft:brand = "rustcraft"
+            let c_len = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut c_brand = vec![0u8; c_len];
+            sock.read_exact(&mut c_brand).await.unwrap();
+            let mut cc = 0;
+            assert_eq!(read_varint(&c_brand, &mut cc).unwrap(), 0x02);
+            assert_eq!(read_string(&c_brand, &mut cc, 64).unwrap(), "minecraft:brand");
+            assert_eq!(read_string(&c_brand, &mut cc, 64).unwrap(), "rustcraft");
+
+            // Config RegistryData (0x07)
+            let mut reg_pkt = Vec::new();
+            write_varint(&mut reg_pkt, 0x07);
+            write_string(&mut reg_pkt, "minecraft:worldgen/biome");
+            write_varint(&mut reg_pkt, 1);
+            write_string(&mut reg_pkt, "minecraft:plains");
+            reg_pkt.push(0);
+            sock.write_all(&frame_uncompressed(&reg_pkt)).await.unwrap();
+
+            // Config UpdateTags (0x0E on 779)
+            let mut tag_pkt = Vec::new();
+            write_varint(&mut tag_pkt, 0x0E);
+            write_varint(&mut tag_pkt, 1);
+            write_string(&mut tag_pkt, "minecraft:block");
+            write_varint(&mut tag_pkt, 1);
+            write_string(&mut tag_pkt, "minecraft:logs");
+            write_varint(&mut tag_pkt, 1);
+            write_varint(&mut tag_pkt, 17);
+            sock.write_all(&frame_uncompressed(&tag_pkt)).await.unwrap();
+
+            // Config AddResourcePack (0x09)
+            let mut rp_pkt = Vec::new();
+            write_varint(&mut rp_pkt, 0x09);
+            rp_pkt.extend_from_slice(&pack_uuid);
+            write_string(&mut rp_pkt, pack_url);
+            write_string(&mut rp_pkt, pack_hash);
+            rp_pkt.push(1); // forced
+            rp_pkt.push(0); // no prompt
+            sock.write_all(&frame_uncompressed(&rp_pkt)).await.unwrap();
+
+            // Read 2 ResourcePackResponse acks (3 = ACCEPTED, 0 = SUCCESSFULLY_LOADED)
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let r_len = read_varint_async(&mut sock).await.unwrap() as usize;
+                let mut r_buf = vec![0u8; r_len];
+                sock.read_exact(&mut r_buf).await.unwrap();
+                let mut rc = 0;
+                assert_eq!(read_varint(&r_buf, &mut rc).unwrap(), 0x06);
+                let mut got_uuid = [0u8; 16];
+                got_uuid.copy_from_slice(&r_buf[rc..rc + 16]);
+                rc += 16;
+                assert_eq!(got_uuid, pack_uuid);
+                seen.push(read_varint(&r_buf, &mut rc).unwrap());
+            }
+            assert_eq!(seen, vec![3, 0]);
+
+            // Finish Configuration (0x03)
+            sock.write_all(&frame_uncompressed(&[0x03])).await.unwrap();
+            let f_len = read_varint_async(&mut sock).await.unwrap() as usize;
+            let mut f_buf = vec![0u8; f_len];
+            sock.read_exact(&mut f_buf).await.unwrap();
+            assert_eq!(f_buf, vec![0x03]);
+        });
+
+        let mut conn = VanillaClientConn::connect_offline(
+            "127.0.0.1",
+            port,
+            779,
+            "Tester",
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut seed_cookies = std::collections::HashMap::new();
+        seed_cookies.insert("proxy:session".to_owned(), b"tok-42".to_vec());
+        conn.set_initial_cookies(seed_cookies);
+        conn.complete_login_to_play(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(conn.state(), ConnState::Play);
+        assert_eq!(conn.registry().registry_entry_count("minecraft:worldgen/biome"), 1);
+        assert!(conn.registry().block_has_tag("minecraft:logs", 17));
+        let packs = conn.take_config_resource_packs();
+        assert_eq!(packs.len(), 1);
+        match &packs[0] {
+            WorldEvent::ResourcePackPush { uuid, url, hash, forced, prompt } => {
+                assert_eq!(*uuid, pack_uuid);
+                assert_eq!(url, pack_url);
+                assert_eq!(hash, pack_hash);
+                assert!(*forced);
+                assert!(prompt.is_none());
+            }
+            other => panic!("unexpected queued pack: {other:?}"),
+        }
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod v71_uuid_tests {
+    use super::*;
+
+    #[test]
+    fn offline_uuid_matches_vanilla_md5_v3() {
+        // Java: UUID.nameUUIDFromBytes("OfflinePlayer:Notch".getBytes(UTF_8))
+        let u = offline_uuid_bytes("Notch");
+        assert_eq!(
+            u,
+            [
+                0xb5, 0x0a, 0xd3, 0x85, 0x82, 0x9d, 0x31, 0x41,
+                0xa2, 0x16, 0x7e, 0x7d, 0x75, 0x39, 0xba, 0x7f,
+            ]
+        );
     }
 }

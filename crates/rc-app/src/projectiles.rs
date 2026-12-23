@@ -207,14 +207,13 @@ impl ProjectileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rc_world::BlockStateId;
 
     #[test]
     fn arrow_arcs_under_gravity_and_sticks_in_solid_ground() {
         let mut world = World::new();
         for x in -5..=40 {
             for z in -5..=5 {
-                world.set_block(x, 63, z, BlockStateId(1));
+                world.set_block(x, 63, z, rc_world::blocks::STONE);
             }
         }
         let reg = BlockRegistry::bootstrap_vanilla_subset();

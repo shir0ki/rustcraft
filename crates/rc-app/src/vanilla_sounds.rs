@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use rc_world::BlockStateId;
+use rc_world::{blocks, BlockStateId};
 use rc_world::dimension::Dimension;
 
 /// Vanilla block sound material groups (distinct pitch, grain, and volume envelopes).
@@ -20,15 +20,14 @@ pub enum BlockSoundMaterial {
 
 impl BlockSoundMaterial {
     pub fn from_block(id: BlockStateId) -> Self {
-        match id.0 {
-            1 | 2 | 9 => Self::Grass,
-            3 | 12 | 34 | 36 => Self::Stone,
-            4 | 5 | 6 | 17 => Self::Wood,
-            10 | 37 => Self::Sand,
-            11 => Self::Snow,
-            8 => Self::Glass,
-            24 | 25 => Self::Metal,
-            7 => Self::Water,
+        use blocks::*;
+        match id {
+            GRASS | DIRT | OAK_LEAVES | TALL_GRASS | POPPY => Self::Grass,
+            OAK_LOG | OAK_PLANKS | OAK_SLAB | CRAFTING_TABLE | CHEST | OAK_DOOR_CLOSED | OAK_DOOR_OPEN | RED_BED | TORCH | REDSTONE_TORCH | LEVER_OFF | LEVER_ON => Self::Wood,
+            SAND | SOUL_SAND => Self::Sand,
+            GLASS | GLOWSTONE | REDSTONE_LAMP_OFF | REDSTONE_LAMP_ON | NETHER_PORTAL => Self::Glass,
+            WATER => Self::Water,
+            PISTON_OFF | PISTON_EXTENDED => Self::Metal,
             _ => Self::Stone,
         }
     }
@@ -67,6 +66,39 @@ pub enum NoteBlockInstrument {
     Bit,
     Banjo,
     Pling,
+    /// 26.1 Copper Block Trumpet instruments (timbre varies by oxidation level).
+    Trumpet,
+    TrumpetExposed,
+    TrumpetWeathered,
+    TrumpetOxidized,
+}
+
+impl NoteBlockInstrument {
+    /// Resolve Note Block instrument from the canonical block name directly underneath (including 26.1 Copper Trumpet).
+    pub fn from_block_name(short: &str) -> Self {
+        match short {
+            "copper_block" | "cut_copper" | "chiseled_copper" | "waxed_copper_block" => Self::Trumpet,
+            "exposed_copper" | "exposed_cut_copper" | "waxed_exposed_copper" => Self::TrumpetExposed,
+            "weathered_copper" | "weathered_cut_copper" | "waxed_weathered_copper" => Self::TrumpetWeathered,
+            "oxidized_copper" | "oxidized_cut_copper" | "waxed_oxidized_copper" => Self::TrumpetOxidized,
+            "gold_block" => Self::Bell,
+            "clay" => Self::Flute,
+            "packed_ice" => Self::Chime,
+            "bone_block" => Self::Xylophone,
+            "iron_block" => Self::IronXylophone,
+            "soul_sand" => Self::CowBell,
+            "pumpkin" => Self::Didgeridoo,
+            "emerald_block" => Self::Bit,
+            "hay_block" => Self::Banjo,
+            "glowstone" => Self::Pling,
+            s if s.ends_with("_wool") => Self::Guitar,
+            s if s.contains("sand") || s.contains("gravel") => Self::Snare,
+            s if s.contains("glass") => Self::Hat,
+            s if s.contains("planks") || s.contains("log") || s.contains("wood") => Self::Bass,
+            s if s.contains("stone") || s.contains("deepslate") || s.contains("bricks") => Self::BaseDrum,
+            _ => Self::Harp,
+        }
+    }
 }
 
 /// Exact Vanilla Note Block 25-semitone frequency (`note = 0..=24`, F#3 = 185 Hz to F#5 = 740 Hz).
@@ -151,5 +183,15 @@ mod tests {
         let high = note_block_frequency_hz(24);
         assert!((mid / low - 2.0).abs() < 0.001);
         assert!((high / mid - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn sound_materials_match_canonical_blocks() {
+        assert_eq!(BlockSoundMaterial::from_block(blocks::GRASS), BlockSoundMaterial::Grass);
+        assert_eq!(BlockSoundMaterial::from_block(blocks::STONE), BlockSoundMaterial::Stone);
+        assert_eq!(BlockSoundMaterial::from_block(blocks::OAK_PLANKS), BlockSoundMaterial::Wood);
+        assert_eq!(BlockSoundMaterial::from_block(blocks::SAND), BlockSoundMaterial::Sand);
+        assert_eq!(BlockSoundMaterial::from_block(blocks::GLASS), BlockSoundMaterial::Glass);
+        assert_eq!(BlockSoundMaterial::from_block(blocks::WATER), BlockSoundMaterial::Water);
     }
 }

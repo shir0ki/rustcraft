@@ -119,10 +119,16 @@ impl DroppedItemStore {
             let bx = next.x.floor() as i32;
             let by = (next.y - 0.14).floor() as i32;
             let bz = next.z.floor() as i32;
-            if reg.get(world.get_block(bx, by, bz)).solid {
+            let blk_props = reg.get(world.get_block(bx, by, bz));
+            let top_y = match blk_props.shape {
+                rc_world::BlockShape::SlabBottom => by as f32 + 0.5,
+                rc_world::BlockShape::Bed => by as f32 + 0.5625,
+                _ => (by + 1) as f32,
+            };
+            if blk_props.solid && next.y - 0.14 <= top_y {
                 item.pos.x = next.x;
                 item.pos.z = next.z;
-                item.pos.y = (by + 1) as f32 + 0.15;
+                item.pos.y = top_y + 0.15;
                 item.vel.y = 0.0;
                 item.vel.x *= 0.6;
                 item.vel.z *= 0.6;
@@ -155,14 +161,13 @@ impl DroppedItemStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rc_world::BlockStateId;
 
     #[test]
     fn dropped_item_magnetically_pulls_and_picks_up() {
         let mut world = World::new();
         for x in -2..=2 {
             for z in -2..=2 {
-                world.set_block(x, 63, z, BlockStateId(1));
+                world.set_block(x, 63, z, rc_world::blocks::STONE);
             }
         }
         let reg = BlockRegistry::bootstrap_vanilla_subset();
