@@ -72,18 +72,26 @@ impl SaveMetadata {
             2 => Dimension::TheEnd,
             _ => Dimension::Overworld,
         };
-        let raw_sat = f32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let raw_xp = f32::from_le_bytes(buf[10..14].try_into().unwrap());
+        let raw_sat = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let raw_xp = f32::from_le_bytes([buf[10], buf[11], buf[12], buf[13]]);
         Self {
-            saturation: if raw_sat.is_finite() { raw_sat.clamp(0.0, 20.0) } else { 5.0 },
+            saturation: if raw_sat.is_finite() {
+                raw_sat.clamp(0.0, 20.0)
+            } else {
+                5.0
+            },
             difficulty: buf[4].min(3),
             dimension,
-            xp_level: u32::from_le_bytes(buf[6..10].try_into().unwrap()),
-            xp_progress: if raw_xp.is_finite() { raw_xp.clamp(0.0, 1.0) } else { 0.0 },
+            xp_level: u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]),
+            xp_progress: if raw_xp.is_finite() {
+                raw_xp.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             spawn_point: [
-                i32::from_le_bytes(buf[14..18].try_into().unwrap()),
-                i32::from_le_bytes(buf[18..22].try_into().unwrap()),
-                i32::from_le_bytes(buf[22..26].try_into().unwrap()),
+                i32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]),
+                i32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]),
+                i32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]),
             ],
         }
     }
@@ -96,7 +104,11 @@ impl World {
     }
 
     /// Save all non-air blocks plus `SaveMetadata` to `path` (`RCW2`).
-    pub fn save_to_file_with_metadata(&self, path: &Path, meta: &SaveMetadata) -> io::Result<usize> {
+    pub fn save_to_file_with_metadata(
+        &self,
+        path: &Path,
+        meta: &SaveMetadata,
+    ) -> io::Result<usize> {
         let mut entries: Vec<(i32, i32, i32, u32)> = Vec::new();
         for (&sp, sec) in &self.sections {
             if sec.is_empty() {
@@ -123,8 +135,10 @@ impl World {
                 "world entry count exceeds u32::MAX",
             )
         })?;
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp_path = std::path::PathBuf::from(tmp_os);
         let write_res: io::Result<()> = (|| {
             let mut w = BufWriter::new(File::create(&tmp_path)?);
@@ -141,10 +155,11 @@ impl World {
             w.get_ref().sync_all()?;
             Ok(())
         })();
-        if let Err(e) = write_res.and_then(|()| std::fs::rename(&tmp_path, path)) {
+        if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
+        crate::atomic_replace_file(&tmp_path, path)?;
         Ok(entries.len())
     }
 
@@ -175,9 +190,13 @@ impl World {
         let mut u32_buf = [0u8; 4];
         r.read_exact(&mut u32_buf)?;
         let count = u32::from_le_bytes(u32_buf) as usize;
-        let expected_len = header_len.checked_add((count as u64).checked_mul(16).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "world block record length overflow")
-        })?);
+        let expected_len =
+            header_len.checked_add((count as u64).checked_mul(16).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "world block record length overflow",
+                )
+            })?);
         if expected_len != Some(file_len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -197,10 +216,10 @@ impl World {
         let mut rec = [0u8; 16];
         for _ in 0..count {
             r.read_exact(&mut rec)?;
-            let x = i32::from_le_bytes(rec[0..4].try_into().unwrap());
-            let y = i32::from_le_bytes(rec[4..8].try_into().unwrap());
-            let z = i32::from_le_bytes(rec[8..12].try_into().unwrap());
-            let id = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+            let x = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let y = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+            let z = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            let id = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
             world.set_block(x, y, z, BlockStateId(id));
         }
         Ok((world, meta, count))
@@ -244,7 +263,10 @@ mod tests {
             spawn_point: [12, 70, -8],
         };
         let path_v2 = std::env::temp_dir().join("rustcraft_save_v2_meta_test.world");
-        assert_eq!(world.save_to_file_with_metadata(&path_v2, &meta).unwrap(), 1);
+        assert_eq!(
+            world.save_to_file_with_metadata(&path_v2, &meta).unwrap(),
+            1
+        );
         let (loaded, loaded_meta, count) = World::load_from_file_with_metadata(&path_v2).unwrap();
         let _ = std::fs::remove_file(&path_v2);
         assert_eq!(count, 1);
@@ -262,7 +284,8 @@ mod tests {
             f.write_all(&(-2i32).to_le_bytes()).unwrap();
             f.write_all(&15u32.to_le_bytes()).unwrap();
         }
-        let (legacy_world, legacy_meta, legacy_count) = World::load_from_file_with_metadata(&path_v1).unwrap();
+        let (legacy_world, legacy_meta, legacy_count) =
+            World::load_from_file_with_metadata(&path_v1).unwrap();
         let _ = std::fs::remove_file(&path_v1);
         assert_eq!(legacy_count, 1);
         assert_eq!(legacy_world.get_block(5, 60, -2), BlockStateId(15));

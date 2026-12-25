@@ -106,6 +106,81 @@ impl LightBitSet {
     }
 }
 
+/// Sparse-folded 2048-byte Vanilla light nibble array decoded directly from the wire.
+///
+/// Uses a word-wide (`u64`) scan on receipt so uniform sections (`0x00` -> `Uniform(0)`,
+/// `0xFF` -> `Uniform(15)`, or any constant level) incur zero 2 KiB heap allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompactNibbleArray {
+    Uniform(u8),
+    Dense(Box<[u8; LIGHT_SECTION_BYTES]>),
+}
+
+impl CompactNibbleArray {
+    /// Word-wide (`u64`) scan over a 2048-byte slice to detect uniform nibble values.
+    #[inline]
+    pub fn detect_uniform(slice: &[u8]) -> Option<u8> {
+        if slice.len() != LIGHT_SECTION_BYTES {
+            return None;
+        }
+        let first = slice[0];
+        let lo = first & 0x0F;
+        let hi = (first >> 4) & 0x0F;
+        if lo != hi {
+            return None;
+        }
+        let target_word = u64::from_ne_bytes([first; 8]);
+        for chunk in slice.chunks_exact(8) {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if word != target_word {
+                return None;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Build from a 2048-byte wire slice, folding uniform sections to `Uniform(level)` with 0 heap bytes.
+    pub fn from_wire_slice(slice: &[u8]) -> Self {
+        debug_assert_eq!(slice.len(), LIGHT_SECTION_BYTES);
+        if let Some(level) = Self::detect_uniform(slice) {
+            Self::Uniform(level)
+        } else {
+            let mut arr = Box::new([0u8; LIGHT_SECTION_BYTES]);
+            arr.copy_from_slice(slice);
+            Self::Dense(arr)
+        }
+    }
+
+    /// Encode back to exact 2048-byte Vanilla wire representation.
+    pub fn encode_bytes(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Uniform(level) => {
+                let b = (*level & 0x0F) | ((*level & 0x0F) << 4);
+                out.resize(out.len() + LIGHT_SECTION_BYTES, b);
+            }
+            Self::Dense(arr) => out.extend_from_slice(arr.as_ref()),
+        }
+    }
+
+    #[inline]
+    pub fn get_nibble(&self, lx: usize, ly: usize, lz: usize) -> u8 {
+        match self {
+            Self::Uniform(v) => *v,
+            Self::Dense(arr) => {
+                let idx = (ly << 8) | (lz << 4) | lx;
+                let b = arr[idx >> 1];
+                if (idx & 1) == 0 {
+                    b & 0x0F
+                } else {
+                    (b >> 4) & 0x0F
+                }
+            }
+        }
+    }
+}
+
 /// Complete Vanilla `LightData` payload (shared by `LevelChunkWithLight` and `UpdateLight`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LightData {
@@ -113,8 +188,8 @@ pub struct LightData {
     pub block_y_mask: LightBitSet,
     pub empty_sky_y_mask: LightBitSet,
     pub empty_block_y_mask: LightBitSet,
-    pub sky_updates: Vec<[u8; LIGHT_SECTION_BYTES]>,
-    pub block_updates: Vec<[u8; LIGHT_SECTION_BYTES]>,
+    pub sky_updates: Vec<CompactNibbleArray>,
+    pub block_updates: Vec<CompactNibbleArray>,
 }
 
 impl LightData {
@@ -125,8 +200,10 @@ impl LightData {
         let empty_sky_y_mask = LightBitSet::decode(buf, cursor)?;
         let empty_block_y_mask = LightBitSet::decode(buf, cursor)?;
 
-        let sky_updates = decode_nibble_array_list(buf, cursor, "sky_updates", sky_y_mask.count_ones())?;
-        let block_updates = decode_nibble_array_list(buf, cursor, "block_updates", block_y_mask.count_ones())?;
+        let sky_updates =
+            decode_nibble_array_list(buf, cursor, "sky_updates", sky_y_mask.count_ones())?;
+        let block_updates =
+            decode_nibble_array_list(buf, cursor, "block_updates", block_y_mask.count_ones())?;
 
         Ok(Self {
             sky_y_mask,
@@ -151,7 +228,7 @@ impl LightData {
     /// Map sky light masks + nibble arrays to `(section_y, Option<&[u8; 2048]>)`.
     /// Per Vanilla protocol, bit `0` corresponds to `min_section_y - 1` (one section below world bottom).
     /// `None` indicates an empty (all-zero) sky section from `empty_sky_y_mask`.
-    pub fn sky_sections(&self, min_section_y: i32) -> Vec<(i32, Option<&[u8; LIGHT_SECTION_BYTES]>)> {
+    pub fn sky_sections(&self, min_section_y: i32) -> Vec<(i32, Option<&CompactNibbleArray>)> {
         map_masked_sections(
             &self.sky_y_mask,
             &self.empty_sky_y_mask,
@@ -160,10 +237,10 @@ impl LightData {
         )
     }
 
-    /// Map block light masks + nibble arrays to `(section_y, Option<&[u8; 2048]>)`.
+    /// Map block light masks + nibble arrays to `(section_y, Option<&CompactNibbleArray>)`.
     /// Per Vanilla protocol, bit `0` corresponds to `min_section_y - 1`.
     /// `None` indicates an empty (all-zero) block section from `empty_block_y_mask`.
-    pub fn block_sections(&self, min_section_y: i32) -> Vec<(i32, Option<&[u8; LIGHT_SECTION_BYTES]>)> {
+    pub fn block_sections(&self, min_section_y: i32) -> Vec<(i32, Option<&CompactNibbleArray>)> {
         map_masked_sections(
             &self.block_y_mask,
             &self.empty_block_y_mask,
@@ -176,9 +253,9 @@ impl LightData {
 fn map_masked_sections<'a>(
     present_mask: &LightBitSet,
     empty_mask: &LightBitSet,
-    updates: &'a [[u8; LIGHT_SECTION_BYTES]],
+    updates: &'a [CompactNibbleArray],
     min_section_y: i32,
-) -> Vec<(i32, Option<&'a [u8; LIGHT_SECTION_BYTES]>)> {
+) -> Vec<(i32, Option<&'a CompactNibbleArray>)> {
     let base_y = min_section_y.saturating_sub(1);
     let mut out = Vec::with_capacity(updates.len() + empty_mask.count_ones());
 
@@ -198,7 +275,7 @@ fn decode_nibble_array_list(
     cursor: &mut usize,
     label: &str,
     expected_count: usize,
-) -> Result<Vec<[u8; LIGHT_SECTION_BYTES]>, ProtoError> {
+) -> Result<Vec<CompactNibbleArray>, ProtoError> {
     let count_raw = read_varint(buf, cursor)?;
     if count_raw < 0 || (count_raw as usize) > MAX_LIGHT_SECTIONS {
         return Err(ProtoError::Io(format!(
@@ -225,19 +302,18 @@ fn decode_nibble_array_list(
         if end > buf.len() {
             return Err(ProtoError::UnexpectedEof);
         }
-        let mut arr = [0u8; LIGHT_SECTION_BYTES];
-        arr.copy_from_slice(&buf[*cursor..end]);
+        let compact = CompactNibbleArray::from_wire_slice(&buf[*cursor..end]);
         *cursor = end;
-        out.push(arr);
+        out.push(compact);
     }
     Ok(out)
 }
 
-fn encode_nibble_array_list(arrays: &[[u8; LIGHT_SECTION_BYTES]], out: &mut Vec<u8>) {
+fn encode_nibble_array_list(arrays: &[CompactNibbleArray], out: &mut Vec<u8>) {
     write_varint(out, arrays.len() as i32);
     for arr in arrays {
         write_varint(out, LIGHT_SECTION_BYTES as i32);
-        out.extend_from_slice(arr);
+        arr.encode_bytes(out);
     }
 }
 
@@ -299,7 +375,13 @@ pub fn nibble_get(data: &[u8; LIGHT_SECTION_BYTES], lx: usize, ly: usize, lz: us
 /// Write a 4-bit light value (`0..=15`) into a Vanilla 2048-byte `DataLayer` nibble array.
 /// No-op if any local coordinate is `>= 16`.
 #[inline]
-pub fn nibble_set(data: &mut [u8; LIGHT_SECTION_BYTES], lx: usize, ly: usize, lz: usize, value: u8) {
+pub fn nibble_set(
+    data: &mut [u8; LIGHT_SECTION_BYTES],
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    value: u8,
+) {
     if lx >= 16 || ly >= 16 || lz >= 16 {
         return;
     }
@@ -323,7 +405,7 @@ mod tests {
         // Even index (x=0, y=3, z=5) -> low nibble; odd index (x=1, y=3, z=5) -> high nibble
         nibble_set(&mut arr, 0, 3, 5, 11);
         nibble_set(&mut arr, 1, 3, 5, 14);
-        let byte_idx = ((3 << 8) | (5 << 4) | 0) >> 1;
+        let byte_idx = ((3 << 8) | (5 << 4)) >> 1;
         assert_eq!(arr[byte_idx], (14 << 4) | 11);
         assert_eq!(nibble_get(&arr, 0, 3, 5), 11);
         assert_eq!(nibble_get(&arr, 1, 3, 5), 14);
@@ -355,8 +437,8 @@ mod tests {
                 block_y_mask: block_mask,
                 empty_sky_y_mask: empty_sky_mask,
                 empty_block_y_mask: empty_block_mask,
-                sky_updates: vec![sky_arr],
-                block_updates: vec![blk_arr],
+                sky_updates: vec![CompactNibbleArray::from_wire_slice(&sky_arr)],
+                block_updates: vec![CompactNibbleArray::from_wire_slice(&blk_arr)],
             },
         };
 
@@ -368,13 +450,23 @@ mod tests {
         assert_eq!(sky_secs.len(), 2);
         assert_eq!(sky_secs[0], (-5, None));
         assert_eq!(sky_secs[1].0, 0);
-        assert_eq!(nibble_get(sky_secs[1].1.unwrap(), 4, 8, 12), 15);
+        assert_eq!(sky_secs[1].1.unwrap().get_nibble(4, 8, 12), 15);
 
         let blk_secs = decoded.light.block_sections(-4);
         assert_eq!(blk_secs.len(), 2);
         assert_eq!(blk_secs[0], (-4, None));
         assert_eq!(blk_secs[1].0, 1);
-        assert_eq!(nibble_get(blk_secs[1].1.unwrap(), 7, 2, 9), 13);
+        assert_eq!(blk_secs[1].1.unwrap().get_nibble(7, 2, 9), 13);
+
+        // Uniform 0x00 and 0xFF wire arrays fold directly to Uniform(0) / Uniform(15)
+        assert_eq!(
+            CompactNibbleArray::from_wire_slice(&[0x00u8; LIGHT_SECTION_BYTES]),
+            CompactNibbleArray::Uniform(0)
+        );
+        assert_eq!(
+            CompactNibbleArray::from_wire_slice(&[0xFFu8; LIGHT_SECTION_BYTES]),
+            CompactNibbleArray::Uniform(15)
+        );
     }
 
     #[test]

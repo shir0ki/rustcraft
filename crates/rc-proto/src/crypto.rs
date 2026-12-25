@@ -7,7 +7,6 @@
 //! Zero C dependencies (`no aws-lc-sys`, `no openssl-sys`), cross-compiles cleanly
 //! to Linux, Windows (`mingw`), macOS, and Android (`aarch64`).
 
-
 use crate::ProtoError;
 
 // ============================================================================
@@ -65,7 +64,10 @@ impl Aes128Cfb8 {
             }
             round_keys[r] = next;
         }
-        Self { round_keys, iv: key }
+        Self {
+            round_keys,
+            iv: key,
+        }
     }
 
     fn encrypt_block(&self, input: [u8; 16]) -> [u8; 16] {
@@ -73,16 +75,25 @@ impl Aes128Cfb8 {
         for i in 0..16 {
             s[i] ^= self.round_keys[0][i];
         }
-        for r in 1..=10 {
+        for (r, rk) in self.round_keys.iter().enumerate().skip(1) {
             // SubBytes
             for b in &mut s {
                 *b = SBOX[*b as usize];
             }
             // ShiftRows
             let t = s;
-            s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-            s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-            s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
             // MixColumns (rounds 1..=9)
             if r < 10 {
                 for col in 0..4 {
@@ -97,7 +108,7 @@ impl Aes128Cfb8 {
             }
             // AddRoundKey
             for i in 0..16 {
-                s[i] ^= self.round_keys[r][i];
+                s[i] ^= rk[i];
             }
         }
         s
@@ -220,7 +231,11 @@ pub fn mojang_hex_digest(mut hash: [u8; 20]) -> String {
 }
 
 /// Compute the Minecraft Online-Mode server hash from `(server_id, shared_secret, public_key_der)`.
-pub fn mojang_server_hash(server_id: &str, shared_secret: &[u8; 16], public_key_der: &[u8]) -> String {
+pub fn mojang_server_hash(
+    server_id: &str,
+    shared_secret: &[u8; 16],
+    public_key_der: &[u8],
+) -> String {
     let mut buf = Vec::with_capacity(server_id.len() + 16 + public_key_der.len());
     buf.extend_from_slice(server_id.as_bytes());
     buf.extend_from_slice(shared_secret);
@@ -232,7 +247,11 @@ pub fn mojang_server_hash(server_id: &str, shared_secret: &[u8; 16], public_key_
 // 3. X.509 SPKI DER Parser + BigUint RSA PKCS#1 v1.5 Encryption
 // ============================================================================
 
-fn read_der_tlv<'a>(buf: &'a [u8], c: &mut usize, expected_tag: u8) -> Result<&'a [u8], ProtoError> {
+fn read_der_tlv<'a>(
+    buf: &'a [u8],
+    c: &mut usize,
+    expected_tag: u8,
+) -> Result<&'a [u8], ProtoError> {
     if *c >= buf.len() || buf[*c] != expected_tag {
         return Err(ProtoError::Io(format!(
             "DER expected tag 0x{expected_tag:02x}"
@@ -283,8 +302,15 @@ pub fn parse_spki_rsa_public_key(spki_der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), 
     let n = read_der_tlv(rsa_seq, &mut rc, 0x02)?;
     let e = read_der_tlv(rsa_seq, &mut rc, 0x02)?;
     let strip = |b: &[u8]| {
-        let trimmed = b.iter().position(|&x| x != 0).map_or(&b[b.len()..], |i| &b[i..]);
-        if trimmed.is_empty() { vec![0] } else { trimmed.to_vec() }
+        let trimmed = b
+            .iter()
+            .position(|&x| x != 0)
+            .map_or(&b[b.len()..], |i| &b[i..]);
+        if trimmed.is_empty() {
+            vec![0]
+        } else {
+            trimmed.to_vec()
+        }
     };
     Ok((strip(n), strip(e)))
 }
@@ -317,10 +343,10 @@ impl BigUint {
         let mut out = vec![0u8; len];
         for (idx, &limb) in self.limbs.iter().enumerate() {
             let be = limb.to_be_bytes();
-            for j in 0..4 {
+            for (j, &byte) in be.iter().enumerate() {
                 let pos_from_end = idx * 4 + (3 - j);
                 if pos_from_end < len {
-                    out[len - 1 - pos_from_end] = be[j];
+                    out[len - 1 - pos_from_end] = byte;
                 }
             }
         }
@@ -328,7 +354,7 @@ impl BigUint {
     }
 
     fn trim(&mut self) {
-        while self.limbs.len() > 1 && *self.limbs.last().unwrap() == 0 {
+        while self.limbs.len() > 1 && self.limbs.last() == Some(&0) {
             self.limbs.pop();
         }
         if self.limbs.is_empty() {
@@ -437,7 +463,7 @@ impl BigUint {
 }
 
 /// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
-fn fill_os_random(buf: &mut [u8]) -> Result<(), ProtoError> {
+pub fn fill_os_random(buf: &mut [u8]) -> Result<(), ProtoError> {
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -468,7 +494,9 @@ pub fn rsa_pkcs1_v15_encrypt(spki_der: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     let (n_bytes, e_bytes) = parse_spki_rsa_public_key(spki_der)?;
     let k = n_bytes.len();
     if plaintext.len() + 11 > k {
-        return Err(ProtoError::Io("RSA plaintext too long for key modulus".to_owned()));
+        return Err(ProtoError::Io(
+            "RSA plaintext too long for key modulus".to_owned(),
+        ));
     }
     let ps_len = k - plaintext.len() - 3;
     let mut em = Vec::with_capacity(k);
@@ -499,6 +527,259 @@ pub fn rsa_pkcs1_v15_encrypt(spki_der: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     Ok(c.to_be_bytes_padded(k))
 }
 
+// ─── N26 (v195): Pure-Rust SHA-256 + RSA PKCS#1 v1.5 sha256WithRSAEncryption ─────────────────────
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (zero C dependencies).
+pub fn sha256_digest(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Decode a PEM-encoded block (`-----BEGIN ...-----` / `-----END ...-----`) into raw DER bytes.
+pub fn parse_pem_der(pem: &str) -> Result<Vec<u8>, ProtoError> {
+    let mut b64 = String::with_capacity(pem.len());
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("-----") {
+            continue;
+        }
+        b64.push_str(trimmed);
+    }
+    crate::mojang_auth::base64_decode(&b64)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ProtoError::Io("invalid PEM base64 payload".to_owned()))
+}
+
+/// Parsed RSA private key `(n, d)` for pure-Rust PKCS#1 v1.5 signing.
+#[derive(Clone, Debug)]
+pub struct RsaPrivateKey {
+    n: BigUint,
+    d: BigUint,
+    modulus_bytes: usize,
+}
+
+impl RsaPrivateKey {
+    pub fn modulus_bytes(&self) -> usize {
+        self.modulus_bytes
+    }
+}
+
+/// Parse an RSA private key from PEM (supports both PKCS#8 `BEGIN PRIVATE KEY` and PKCS#1 `BEGIN RSA PRIVATE KEY`).
+pub fn parse_rsa_private_key_pem(pem: &str) -> Result<RsaPrivateKey, ProtoError> {
+    let der = parse_pem_der(pem)?;
+    let mut c0 = 0usize;
+    let seq = read_der_tlv(&der, &mut c0, 0x30)?;
+    let mut off = 0usize;
+    let _ver = read_der_tlv(seq, &mut off, 0x02)?;
+    let next_tag = seq.get(off).copied().ok_or(ProtoError::UnexpectedEof)?;
+    let pkcs1_seq = if next_tag == 0x30 {
+        // PKCS#8 PrivateKeyInfo: version, AlgorithmIdentifier (SEQUENCE), privateKey (OCTET STRING)
+        let _alg = read_der_tlv(seq, &mut off, 0x30)?;
+        let oct_val = read_der_tlv(seq, &mut off, 0x04)?;
+        let mut inner_c = 0usize;
+        read_der_tlv(oct_val, &mut inner_c, 0x30)?
+    } else if next_tag == 0x02 {
+        // Raw PKCS#1 RSAPrivateKey: version, n, e, d, ...
+        seq
+    } else {
+        return Err(ProtoError::Io(
+            "unrecognized RSA private key DER structure".to_owned(),
+        ));
+    };
+
+    // Parse PKCS#1 RSAPrivateKey: version (0x02), n (0x02), e (0x02), d (0x02)
+    let mut p = 0usize;
+    let _v = read_der_tlv(pkcs1_seq, &mut p, 0x02)?;
+    let n_raw = read_der_tlv(pkcs1_seq, &mut p, 0x02)?;
+    let _e_raw = read_der_tlv(pkcs1_seq, &mut p, 0x02)?;
+    let d_raw = read_der_tlv(pkcs1_seq, &mut p, 0x02)?;
+
+    fn strip_zeros(b: &[u8]) -> &[u8] {
+        b.iter().position(|&x| x != 0).map_or(&b[..0], |i| &b[i..])
+    }
+    let n_bytes = strip_zeros(n_raw);
+    let d_bytes = strip_zeros(d_raw);
+    if n_bytes.len() < 64 || d_bytes.is_empty() {
+        return Err(ProtoError::Io(
+            "RSA private key modulus too small".to_owned(),
+        ));
+    }
+    Ok(RsaPrivateKey {
+        n: BigUint::from_be_bytes(n_bytes),
+        d: BigUint::from_be_bytes(d_bytes),
+        modulus_bytes: n_bytes.len(),
+    })
+}
+
+/// Pure-Rust RSA PKCS#1 v1.5 `sha256WithRSAEncryption` signature (256 bytes for RSA-2048).
+pub fn rsa_pkcs1_v15_sha256_sign(
+    priv_key: &RsaPrivateKey,
+    message: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    // DER DigestInfo prefix for SHA-256 (OID 2.16.840.1.101.3.4.2.1, NULL params, 32-byte OCTET STRING)
+    const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+    let digest = sha256_digest(message);
+    let t_len = SHA256_DIGEST_INFO_PREFIX.len() + digest.len();
+    let k = priv_key.modulus_bytes;
+    if k < t_len + 11 {
+        return Err(ProtoError::Io(
+            "RSA modulus too short for PKCS#1 v1.5 SHA-256".to_owned(),
+        ));
+    }
+    let ps_len = k - t_len - 3;
+    let mut em = Vec::with_capacity(k);
+    em.push(0x00);
+    em.push(0x01);
+    em.resize(2 + ps_len, 0xFF);
+    em.push(0x00);
+    em.extend_from_slice(&SHA256_DIGEST_INFO_PREFIX);
+    em.extend_from_slice(&digest);
+
+    let m = BigUint::from_be_bytes(&em);
+    let sig = m.modpow(&priv_key.d, &priv_key.n);
+    Ok(sig.to_be_bytes_padded(k))
+}
+
+/// Build the canonical Minecraft Java 1.19.3+ / 26.4.1 signed chat payload:
+/// `(1i32, sender_uuid, session_id, msg_index, salt, timestamp_secs, msg_len, msg_bytes, last_seen_count, last_seen...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_sign_payload(
+    sender_uuid: &[u8; 16],
+    session_id: &[u8; 16],
+    message_index: i32,
+    salt: i64,
+    timestamp_secs: i64,
+    message: &str,
+    last_seen_signatures: &[[u8; 256]],
+) -> Vec<u8> {
+    let mut sign_input = Vec::with_capacity(64 + message.len() + last_seen_signatures.len() * 256);
+    sign_input.extend_from_slice(&1i32.to_be_bytes());
+    sign_input.extend_from_slice(sender_uuid);
+    sign_input.extend_from_slice(session_id);
+    sign_input.extend_from_slice(&message_index.to_be_bytes());
+    sign_input.extend_from_slice(&salt.to_be_bytes());
+    sign_input.extend_from_slice(&timestamp_secs.to_be_bytes());
+    sign_input.extend_from_slice(&(message.len() as i32).to_be_bytes());
+    sign_input.extend_from_slice(message.as_bytes());
+    sign_input.extend_from_slice(&(last_seen_signatures.len() as i32).to_be_bytes());
+    for prev_sig in last_seen_signatures {
+        sign_input.extend_from_slice(prev_sig);
+    }
+    sign_input
+}
+
+/// Sign a Minecraft Java 26.4.1 chat message with RSA-2048 PKCS#1 v1.5 SHA-256, returning the 256-byte signature.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_chat_message_payload(
+    priv_key: &RsaPrivateKey,
+    sender_uuid: &[u8; 16],
+    session_id: &[u8; 16],
+    message_index: i32,
+    salt: i64,
+    timestamp_secs: i64,
+    message: &str,
+    last_seen_signatures: &[[u8; 256]],
+) -> Result<[u8; 256], ProtoError> {
+    let payload = build_chat_sign_payload(
+        sender_uuid,
+        session_id,
+        message_index,
+        salt,
+        timestamp_secs,
+        message,
+        last_seen_signatures,
+    );
+    let sig = rsa_pkcs1_v15_sha256_sign(priv_key, &payload)?;
+    if sig.len() != 256 {
+        return Err(ProtoError::Io(format!(
+            "expected 256-byte RSA-2048 chat signature, got {} bytes",
+            sig.len()
+        )));
+    }
+    let mut fixed = [0u8; 256];
+    fixed.copy_from_slice(&sig);
+    Ok(fixed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,8 +803,8 @@ mod tests {
     #[test]
     fn aes128_cfb8_encrypt_decrypt_roundtrip() {
         let key = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
         ];
         let mut enc = Aes128Cfb8::new(key);
         let mut dec = Aes128Cfb8::new(key);
@@ -533,5 +814,118 @@ mod tests {
         assert_ne!(buf, original);
         dec.decrypt_in_place(&mut buf);
         assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn rsa_pkcs1_v15_sha256_sign_and_verify_self_consistency() {
+        // NIST SHA-256 vector for "abc"
+        let abc = sha256_digest(b"abc");
+        let abc_hex: String = abc.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let n_bytes: [u8; 64] = [
+            0x89, 0x8f, 0xfc, 0x60, 0x2b, 0xae, 0x94, 0x14, 0x0d, 0x22, 0xcd, 0x56, 0xd5, 0xff,
+            0x9b, 0xc6, 0x0b, 0x77, 0xff, 0x10, 0x59, 0x05, 0x24, 0xb0, 0x83, 0xa5, 0xf4, 0x2e,
+            0x1a, 0xdf, 0x62, 0xd7, 0x16, 0x3c, 0xee, 0x96, 0x06, 0xc8, 0x0f, 0xd1, 0x10, 0x64,
+            0x99, 0x27, 0x34, 0x38, 0x2b, 0x44, 0xe8, 0x43, 0xaa, 0x1c, 0x6f, 0x97, 0x38, 0x57,
+            0x9a, 0xf2, 0x50, 0x02, 0xb6, 0x37, 0x9b, 0x53,
+        ];
+        let d_bytes: [u8; 64] = [
+            0x24, 0x33, 0x97, 0x48, 0x3b, 0xd6, 0xaa, 0xb3, 0x88, 0x2d, 0x73, 0x7a, 0x79, 0xc0,
+            0xd5, 0xde, 0xcd, 0x9f, 0xdb, 0xa9, 0x12, 0xb4, 0x4e, 0xce, 0x81, 0x26, 0xc8, 0x56,
+            0xe5, 0xcd, 0x89, 0xf6, 0x0b, 0xe7, 0x3f, 0x22, 0x95, 0x4c, 0xd0, 0x3e, 0x93, 0xc8,
+            0xff, 0x64, 0x6a, 0x09, 0x13, 0x69, 0x5e, 0xac, 0x3c, 0xeb, 0x15, 0x20, 0x1c, 0x9b,
+            0x46, 0x78, 0x28, 0x07, 0x42, 0x1b, 0xb1, 0xf1,
+        ];
+        let e_bytes: [u8; 3] = [0x01, 0x00, 0x01];
+
+        let priv_key = RsaPrivateKey {
+            n: BigUint::from_be_bytes(&n_bytes),
+            d: BigUint::from_be_bytes(&d_bytes),
+            modulus_bytes: n_bytes.len(),
+        };
+        let msg = b"RustCraft N30 protocol 779 chained chat signature vector";
+        let sig = rsa_pkcs1_v15_sha256_sign(&priv_key, msg).expect("sign must succeed");
+        assert_eq!(sig.len(), 64);
+
+        // Pure-Rust public verification: sig^e mod n must recover exact PKCS#1 v1.5 DigestInfo + SHA-256(msg)
+        let recovered = BigUint::from_be_bytes(&sig)
+            .modpow(
+                &BigUint::from_be_bytes(&e_bytes),
+                &BigUint::from_be_bytes(&n_bytes),
+            )
+            .to_be_bytes_padded(64);
+        assert_eq!(recovered[0], 0x00);
+        assert_eq!(recovered[1], 0x01);
+        let digest_info_prefix: [u8; 19] = [
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        let sep = 64 - 19 - 32 - 1;
+        assert!(recovered[2..sep].iter().all(|&b| b == 0xFF));
+        assert_eq!(recovered[sep], 0x00);
+        assert_eq!(&recovered[sep + 1..sep + 20], &digest_info_prefix);
+        assert_eq!(&recovered[sep + 20..], &sha256_digest(msg));
+
+        // Mutated message must not match recovered digest
+        let tampered = sha256_digest(b"RustCraft N30 protocol 779 tampered chat vector");
+        assert_ne!(&recovered[sep + 20..], &tampered);
+    }
+
+    #[test]
+    fn chat_signing_produces_256_byte_rsa2048_signature_and_tracks_index() {
+        // Synthetic 2048-bit (256-byte) RSA modulus & exponent to verify 256-byte signature output
+        // and canonical payload sensitivity to message_index and last_seen_signatures.
+        let mut n_bytes = [0xA5u8; 256];
+        n_bytes[0] = 0xC1;
+        n_bytes[255] = 0x01;
+        let d_bytes = [0x01u8, 0x00, 0x01];
+        let priv_key = RsaPrivateKey {
+            n: BigUint::from_be_bytes(&n_bytes),
+            d: BigUint::from_be_bytes(&d_bytes),
+            modulus_bytes: 256,
+        };
+        let sender = [0x11u8; 16];
+        let session = [0x22u8; 16];
+
+        let mut msg_index = 0i32;
+        let mut last_seen: Vec<[u8; 256]> = Vec::new();
+
+        let sig0 = sign_chat_message_payload(
+            &priv_key,
+            &sender,
+            &session,
+            msg_index,
+            12345,
+            1_700_000_000,
+            "hello 26.4.1",
+            &last_seen,
+        )
+        .expect("RSA-2048 chat sign #0");
+        assert_eq!(sig0.len(), 256);
+        msg_index += 1;
+        last_seen.push(sig0);
+
+        let sig1 = sign_chat_message_payload(
+            &priv_key,
+            &sender,
+            &session,
+            msg_index,
+            12345,
+            1_700_000_000,
+            "hello 26.4.1",
+            &last_seen,
+        )
+        .expect("RSA-2048 chat sign #1");
+        assert_eq!(sig1.len(), 256);
+        assert_ne!(
+            sig0, sig1,
+            "incremented index and last_seen chain must alter signature"
+        );
+        msg_index += 1;
+        assert_eq!(msg_index, 2);
     }
 }

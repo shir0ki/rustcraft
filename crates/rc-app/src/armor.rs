@@ -14,22 +14,509 @@ pub enum ArmorSlot {
     Boots = 3,
 }
 
+/// Bit flag on `EntityRenderInfo.equipment[slot]` indicating an enchanted glint overlay.
+pub const ARMOR_ENCHANT_FLAG: i32 = 0x100;
+/// Equipment slot code for Elytra in chestplate slot (`equipment[3]`).
+pub const EQUIP_ELYTRA_CODE: i32 = 7;
+/// Equipment slot code for Shield in offhand slot (`equipment[1]`).
+pub const EQUIP_SHIELD_CODE: i32 = 10;
+
+/// Candidate `EntityTextureAtlas` keys for Elytra (26.4.1 `equipment/wings/elytra` + legacy `entity/elytra`).
+pub const ELYTRA_TEXTURE_KEYS: &[&str] = &["entity/equipment/wings/elytra", "entity/elytra"];
+
+/// Candidate `EntityTextureAtlas` keys for Shield.
+pub const SHIELD_TEXTURE_KEYS: &[&str] = &["entity/shield_base_nopattern", "entity/shield_base"];
+
+/// Complete Vanilla + 26.4.1 armor material set for 3D entity & armor-stand rendering.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ArmorMaterial {
+    Leather,
+    Chainmail,
+    Iron,
+    Gold,
+    Diamond,
+    Netherite,
+    Turtle,
+    Copper,
+}
+
+impl ArmorMaterial {
+    /// Decode `(material, is_enchanted)` from an `EntityRenderInfo.equipment[slot]` integer.
+    #[inline]
+    pub fn from_equip_code(code: i32) -> Option<(Self, bool)> {
+        let enchanted = (code & ARMOR_ENCHANT_FLAG) != 0;
+        let mat = match code & 0xFF {
+            1 => Self::Leather,
+            2 => Self::Iron,
+            3 => Self::Gold,
+            4 => Self::Diamond,
+            5 => Self::Copper,
+            6 => Self::Netherite,
+            8 => Self::Chainmail,
+            9 => Self::Turtle,
+            _ => return None,
+        };
+        Some((mat, enchanted))
+    }
+
+    /// Default Vanilla saddle-brown RGB tint for undyed leather armor (`#A06540`).
+    #[inline]
+    pub const fn default_leather_dye_rgb() -> [f32; 3] {
+        [0.627, 0.396, 0.251]
+    }
+
+    /// Fallback solid RGB color when running headless without `minecraft.jar`.
+    #[inline]
+    pub const fn fallback_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Leather => Self::default_leather_dye_rgb(),
+            Self::Chainmail => [0.64, 0.66, 0.70],
+            Self::Iron => [0.82, 0.83, 0.85],
+            Self::Gold => [0.96, 0.80, 0.22],
+            Self::Diamond => [0.28, 0.86, 0.84],
+            Self::Netherite => [0.26, 0.24, 0.27],
+            Self::Turtle => [0.24, 0.68, 0.28],
+            Self::Copper => [0.78, 0.44, 0.28],
+        }
+    }
+
+    /// Ordered `EntityTextureAtlas` key candidates (26.4.1 `entity/equipment/humanoid*` first,
+    /// falling back cleanly to legacy `models/armor/*_layer_1`/`_layer_2`).
+    pub const fn texture_keys(self, is_leggings: bool, overlay: bool) -> &'static [&'static str] {
+        match (self, is_leggings, overlay) {
+            (Self::Leather, false, false) => &[
+                "entity/equipment/humanoid/leather",
+                "models/armor/leather_layer_1",
+            ],
+            (Self::Leather, false, true) => &[
+                "entity/equipment/humanoid/leather_overlay",
+                "models/armor/leather_layer_1_overlay",
+            ],
+            (Self::Leather, true, false) => &[
+                "entity/equipment/humanoid_leggings/leather",
+                "models/armor/leather_layer_2",
+            ],
+            (Self::Leather, true, true) => &[
+                "entity/equipment/humanoid_leggings/leather_overlay",
+                "models/armor/leather_layer_2_overlay",
+            ],
+            (Self::Chainmail, false, _) => &[
+                "entity/equipment/humanoid/chainmail",
+                "models/armor/chainmail_layer_1",
+            ],
+            (Self::Chainmail, true, _) => &[
+                "entity/equipment/humanoid_leggings/chainmail",
+                "models/armor/chainmail_layer_2",
+            ],
+            (Self::Iron, false, _) => &[
+                "entity/equipment/humanoid/iron",
+                "models/armor/iron_layer_1",
+            ],
+            (Self::Iron, true, _) => &[
+                "entity/equipment/humanoid_leggings/iron",
+                "models/armor/iron_layer_2",
+            ],
+            (Self::Gold, false, _) => &[
+                "entity/equipment/humanoid/gold",
+                "models/armor/gold_layer_1",
+            ],
+            (Self::Gold, true, _) => &[
+                "entity/equipment/humanoid_leggings/gold",
+                "models/armor/gold_layer_2",
+            ],
+            (Self::Diamond, false, _) => &[
+                "entity/equipment/humanoid/diamond",
+                "models/armor/diamond_layer_1",
+            ],
+            (Self::Diamond, true, _) => &[
+                "entity/equipment/humanoid_leggings/diamond",
+                "models/armor/diamond_layer_2",
+            ],
+            (Self::Netherite, false, _) => &[
+                "entity/equipment/humanoid/netherite",
+                "models/armor/netherite_layer_1",
+            ],
+            (Self::Netherite, true, _) => &[
+                "entity/equipment/humanoid_leggings/netherite",
+                "models/armor/netherite_layer_2",
+            ],
+            (Self::Turtle, false, _) => &[
+                "entity/equipment/humanoid/turtle_scute",
+                "models/armor/turtle_layer_1",
+            ],
+            (Self::Turtle, true, _) => &[
+                "entity/equipment/humanoid_leggings/turtle_scute",
+                "models/armor/turtle_layer_2",
+            ],
+            (Self::Copper, false, _) => &[
+                "entity/equipment/humanoid/copper",
+                "models/armor/copper_layer_1",
+            ],
+            (Self::Copper, true, _) => &[
+                "entity/equipment/humanoid_leggings/copper",
+                "models/armor/copper_layer_2",
+            ],
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Leather => "leather",
+            Self::Chainmail => "chainmail",
+            Self::Iron => "iron",
+            Self::Gold => "gold",
+            Self::Diamond => "diamond",
+            Self::Netherite => "netherite",
+            Self::Turtle => "turtle",
+            Self::Copper => "copper",
+        }
+    }
+}
+
+/// F23 (v103): All 18 Vanilla 1.20–26.4.1 Smithing Armor Trim templates.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ArmorTrimPattern {
+    Bolt,
+    Coast,
+    Dune,
+    Eye,
+    Flow,
+    Host,
+    Raiser,
+    Rib,
+    Sentry,
+    Shaper,
+    Silence,
+    Snout,
+    Spire,
+    Tide,
+    Vex,
+    Ward,
+    Wayfinder,
+    Wild,
+}
+
+impl ArmorTrimPattern {
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let stem = raw.trim().strip_prefix("minecraft:").unwrap_or(raw.trim());
+        match stem.to_ascii_lowercase().as_str() {
+            "bolt" => Some(Self::Bolt),
+            "coast" => Some(Self::Coast),
+            "dune" => Some(Self::Dune),
+            "eye" => Some(Self::Eye),
+            "flow" => Some(Self::Flow),
+            "host" => Some(Self::Host),
+            "raiser" => Some(Self::Raiser),
+            "rib" => Some(Self::Rib),
+            "sentry" => Some(Self::Sentry),
+            "shaper" => Some(Self::Shaper),
+            "silence" => Some(Self::Silence),
+            "snout" => Some(Self::Snout),
+            "spire" => Some(Self::Spire),
+            "tide" => Some(Self::Tide),
+            "vex" => Some(Self::Vex),
+            "ward" => Some(Self::Ward),
+            "wayfinder" => Some(Self::Wayfinder),
+            "wild" => Some(Self::Wild),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Bolt => "bolt",
+            Self::Coast => "coast",
+            Self::Dune => "dune",
+            Self::Eye => "eye",
+            Self::Flow => "flow",
+            Self::Host => "host",
+            Self::Raiser => "raiser",
+            Self::Rib => "rib",
+            Self::Sentry => "sentry",
+            Self::Shaper => "shaper",
+            Self::Silence => "silence",
+            Self::Snout => "snout",
+            Self::Spire => "spire",
+            Self::Tide => "tide",
+            Self::Vex => "vex",
+            Self::Ward => "ward",
+            Self::Wayfinder => "wayfinder",
+            Self::Wild => "wild",
+        }
+    }
+
+    /// Ordered `EntityTextureAtlas` mask key candidates (26.4.1 `trims/entity/humanoid*` first,
+    /// falling back to 1.20–1.21.1 `trims/models/armor/*`).
+    pub fn texture_keys(self, is_leggings: bool) -> [String; 2] {
+        let id = self.id();
+        if is_leggings {
+            [
+                format!("trims/entity/humanoid_leggings/{id}"),
+                format!("trims/models/armor/{id}_leggings"),
+            ]
+        } else {
+            [
+                format!("trims/entity/humanoid/{id}"),
+                format!("trims/models/armor/{id}"),
+            ]
+        }
+    }
+}
+
+/// F23 (v103): All 11 Vanilla 1.20–26.4.1 Smithing Armor Trim materials.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ArmorTrimMaterial {
+    Quartz,
+    Iron,
+    Netherite,
+    Redstone,
+    Copper,
+    Gold,
+    Emerald,
+    Diamond,
+    Lapis,
+    Amethyst,
+    Resin,
+}
+
+impl ArmorTrimMaterial {
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let stem = raw.trim().strip_prefix("minecraft:").unwrap_or(raw.trim());
+        match stem.to_ascii_lowercase().as_str() {
+            "quartz" => Some(Self::Quartz),
+            "iron" => Some(Self::Iron),
+            "netherite" => Some(Self::Netherite),
+            "redstone" => Some(Self::Redstone),
+            "copper" => Some(Self::Copper),
+            "gold" => Some(Self::Gold),
+            "emerald" => Some(Self::Emerald),
+            "diamond" => Some(Self::Diamond),
+            "lapis" => Some(Self::Lapis),
+            "amethyst" => Some(Self::Amethyst),
+            "resin" => Some(Self::Resin),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Quartz => "quartz",
+            Self::Iron => "iron",
+            Self::Netherite => "netherite",
+            Self::Redstone => "redstone",
+            Self::Copper => "copper",
+            Self::Gold => "gold",
+            Self::Emerald => "emerald",
+            Self::Diamond => "diamond",
+            Self::Lapis => "lapis",
+            Self::Amethyst => "amethyst",
+            Self::Resin => "resin",
+        }
+    }
+
+    /// True when the trim material matches the base armor material (Vanilla selects `*_darker`).
+    #[inline]
+    pub const fn uses_darker_palette(self, armor: ArmorMaterial) -> bool {
+        matches!(
+            (self, armor),
+            (Self::Iron, ArmorMaterial::Iron)
+                | (Self::Gold, ArmorMaterial::Gold)
+                | (Self::Diamond, ArmorMaterial::Diamond)
+                | (Self::Netherite, ArmorMaterial::Netherite)
+                | (Self::Copper, ArmorMaterial::Copper)
+        )
+    }
+
+    /// `EntityTextureAtlas` key for this material's 8-shade `trims/color_palettes/*.png` strip.
+    pub fn palette_key(self, armor: ArmorMaterial) -> String {
+        if self.uses_darker_palette(armor) {
+            format!("trims/color_palettes/{}_darker", self.id())
+        } else {
+            format!("trims/color_palettes/{}", self.id())
+        }
+    }
+
+    /// Canonical 8-shade highlight-to-shadow RGBA fallback palette when JAR palette PNGs are absent.
+    pub fn fallback_palette_rgba(self, darker: bool) -> [[u8; 4]; 8] {
+        let base: [f32; 3] = match self {
+            Self::Quartz => [0.92, 0.89, 0.84],
+            Self::Iron => [0.85, 0.86, 0.88],
+            Self::Netherite => [0.36, 0.33, 0.35],
+            Self::Redstone => [0.86, 0.16, 0.12],
+            Self::Copper => [0.80, 0.45, 0.30],
+            Self::Gold => [0.98, 0.84, 0.24],
+            Self::Emerald => [0.18, 0.82, 0.38],
+            Self::Diamond => [0.34, 0.92, 0.88],
+            Self::Lapis => [0.22, 0.36, 0.82],
+            Self::Amethyst => [0.68, 0.36, 0.86],
+            Self::Resin => [0.96, 0.52, 0.14],
+        };
+        let scale_bias = if darker { 0.72 } else { 1.0 };
+        const SHADES: [f32; 8] = [1.08, 0.96, 0.84, 0.72, 0.60, 0.48, 0.36, 0.24];
+        let mut out = [[0u8; 4]; 8];
+        for (i, &s) in SHADES.iter().enumerate() {
+            let f = s * scale_bias;
+            out[i] = [
+                (base[0] * f * 255.0).clamp(0.0, 255.0).round() as u8,
+                (base[1] * f * 255.0).clamp(0.0, 255.0).round() as u8,
+                (base[2] * f * 255.0).clamp(0.0, 255.0).round() as u8,
+                255,
+            ];
+        }
+        out
+    }
+}
+
+/// F23 (v103): Decoded `minecraft:trim` component (`pattern` + `material`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ArmorTrimSpec {
+    pub pattern: ArmorTrimPattern,
+    pub material: ArmorTrimMaterial,
+}
+
+impl ArmorTrimSpec {
+    #[inline]
+    pub const fn new(pattern: ArmorTrimPattern, material: ArmorTrimMaterial) -> Self {
+        Self { pattern, material }
+    }
+
+    pub fn parse(pattern_id: &str, material_id: &str) -> Option<Self> {
+        Some(Self {
+            pattern: ArmorTrimPattern::from_id(pattern_id)?,
+            material: ArmorTrimMaterial::from_id(material_id)?,
+        })
+    }
+}
+
+/// F23 (v103): Cache key uniquely identifying a composited `(armor_material, layer, trim)` sheet.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TrimmedArmorKey {
+    pub armor_material: ArmorMaterial,
+    pub is_leggings: bool,
+    pub trim: ArmorTrimSpec,
+}
+
+impl TrimmedArmorKey {
+    #[inline]
+    pub const fn new(
+        armor_material: ArmorMaterial,
+        is_leggings: bool,
+        trim: ArmorTrimSpec,
+    ) -> Self {
+        Self {
+            armor_material,
+            is_leggings,
+            trim,
+        }
+    }
+
+    pub fn atlas_key(self) -> String {
+        let layer = if self.is_leggings { "layer2" } else { "layer1" };
+        let darker = if self.trim.material.uses_darker_palette(self.armor_material) {
+            "_darker"
+        } else {
+            ""
+        };
+        format!(
+            "dynamic/armor_trim/{}_{}_{}_{}{}",
+            self.armor_material.id(),
+            layer,
+            self.trim.pattern.id(),
+            self.trim.material.id(),
+            darker
+        )
+    }
+}
+
+/// Canonical 8-level grayscale key palette matching Vanilla `trims/color_palettes/trim_palette.png`.
+pub const VANILLA_TRIM_KEY_PALETTE: [[u8; 4]; 8] = [
+    [255, 255, 255, 255],
+    [224, 224, 224, 255],
+    [192, 192, 192, 255],
+    [160, 160, 160, 255],
+    [128, 128, 128, 255],
+    [96, 96, 96, 255],
+    [64, 64, 64, 255],
+    [32, 32, 32, 255],
+];
+
+/// Remap a single trim mask pixel through the 8-entry `(key_palette -> mat_palette)` LUT
+/// (matching Vanilla `PalettedPermutations` sprite source).
+#[inline]
+pub fn remap_trim_pixel_with_palette(
+    px: [u8; 4],
+    key_palette: &[[u8; 4]; 8],
+    mat_palette: &[[u8; 4]; 8],
+) -> [u8; 4] {
+    if px[3] == 0 {
+        return [0, 0, 0, 0];
+    }
+    let mut best_idx = 0usize;
+    let mut best_dist = u32::MAX;
+    for (i, k) in key_palette.iter().enumerate() {
+        let dr = px[0].abs_diff(k[0]) as u32;
+        let dg = px[1].abs_diff(k[1]) as u32;
+        let db = px[2].abs_diff(k[2]) as u32;
+        let d = dr * dr + dg * dg + db * db;
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    let m = mat_palette[best_idx];
+    [m[0], m[1], m[2], px[3]]
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub enum ArmorTier {
     Leather,
+    Chainmail,
     Iron,
     Gold,
     Diamond,
+    Netherite,
+    Copper,
+    Turtle,
 }
 
 impl ArmorTier {
     pub fn label(self) -> &'static str {
         match self {
             Self::Leather => "LEATHER",
+            Self::Chainmail => "CHAINMAIL",
             Self::Iron => "IRON",
             Self::Gold => "GOLD",
             Self::Diamond => "DIAMOND",
+            Self::Netherite => "NETHERITE",
+            Self::Copper => "COPPER",
+            Self::Turtle => "TURTLE",
+        }
+    }
+
+    /// Encode this armor tier into the `EntityRenderInfo.equipment[slot]` code.
+    #[inline]
+    pub const fn equip_code(self, enchanted: bool) -> i32 {
+        let base = match self {
+            Self::Leather => 1,
+            Self::Iron => 2,
+            Self::Gold => 3,
+            Self::Diamond => 4,
+            Self::Copper => 5,
+            Self::Netherite => 6,
+            Self::Chainmail => 8,
+            Self::Turtle => 9,
+        };
+        if enchanted {
+            base | ARMOR_ENCHANT_FLAG
+        } else {
+            base
         }
     }
 
@@ -40,25 +527,32 @@ impl ArmorTier {
             (Self::Leather, ArmorSlot::Chestplate) => 3,
             (Self::Leather, ArmorSlot::Leggings) => 2,
             (Self::Leather, ArmorSlot::Boots) => 1,
+            (Self::Chainmail, ArmorSlot::Helmet) => 2,
+            (Self::Chainmail, ArmorSlot::Chestplate) => 5,
+            (Self::Chainmail, ArmorSlot::Leggings) => 4,
+            (Self::Chainmail, ArmorSlot::Boots) => 1,
             (Self::Gold, ArmorSlot::Helmet) => 2,
             (Self::Gold, ArmorSlot::Chestplate) => 5,
             (Self::Gold, ArmorSlot::Leggings) => 3,
             (Self::Gold, ArmorSlot::Boots) => 1,
-            (Self::Iron, ArmorSlot::Helmet) => 2,
-            (Self::Iron, ArmorSlot::Chestplate) => 6,
-            (Self::Iron, ArmorSlot::Leggings) => 5,
-            (Self::Iron, ArmorSlot::Boots) => 2,
-            (Self::Diamond, ArmorSlot::Helmet) => 3,
-            (Self::Diamond, ArmorSlot::Chestplate) => 8,
-            (Self::Diamond, ArmorSlot::Leggings) => 6,
-            (Self::Diamond, ArmorSlot::Boots) => 3,
+            (Self::Iron | Self::Copper, ArmorSlot::Helmet) => 2,
+            (Self::Iron | Self::Copper, ArmorSlot::Chestplate) => 6,
+            (Self::Iron | Self::Copper, ArmorSlot::Leggings) => 5,
+            (Self::Iron | Self::Copper, ArmorSlot::Boots) => 2,
+            (Self::Diamond | Self::Netherite, ArmorSlot::Helmet) => 3,
+            (Self::Diamond | Self::Netherite, ArmorSlot::Chestplate) => 8,
+            (Self::Diamond | Self::Netherite, ArmorSlot::Leggings) => 6,
+            (Self::Diamond | Self::Netherite, ArmorSlot::Boots) => 3,
+            (Self::Turtle, ArmorSlot::Helmet) => 2,
+            (Self::Turtle, _) => 1,
         }
     }
 
-    /// Exact Mojang Vanilla armor toughness per piece (Diamond = 2.0).
+    /// Exact Mojang Vanilla armor toughness per piece (Diamond = 2.0, Netherite = 3.0).
     pub fn toughness(self) -> f32 {
         match self {
             Self::Diamond => 2.0,
+            Self::Netherite => 3.0,
             _ => 0.0,
         }
     }
@@ -159,9 +653,13 @@ impl ArmorLoadout {
         let (tier_str, slot_str) = id.split_once('_')?;
         let tier = match tier_str {
             "leather" => ArmorTier::Leather,
+            "chainmail" => ArmorTier::Chainmail,
             "iron" => ArmorTier::Iron,
             "golden" => ArmorTier::Gold,
             "diamond" => ArmorTier::Diamond,
+            "netherite" => ArmorTier::Netherite,
+            "copper" => ArmorTier::Copper,
+            "turtle" => ArmorTier::Turtle,
             _ => return None,
         };
         let slot = match slot_str {
@@ -192,6 +690,12 @@ impl ArmorLoadout {
             .filter_map(|(i, &s)| self.slots[i].map(|t| t.defense(s)))
             .sum::<u8>()
             .min(20)
+    }
+
+    /// True when the player's armor loadout carries any armor enchantment (enables purple glint).
+    #[inline]
+    pub fn has_armor_enchant(&self) -> bool {
+        self.protection > 0 || self.feather_falling > 0 || self.unbreaking > 0 || self.mending > 0
     }
 
     /// Total Vanilla armor toughness (`0.0..=8.0`).
@@ -282,7 +786,10 @@ impl ArmorLoadout {
             return None;
         }
         *xp_level -= 1;
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let kind = available[((self.rng >> 32) as usize) % available.len()];
         let slot_ref = match kind {
             EnchantmentKind::Sharpness => &mut self.sharpness,
@@ -318,8 +825,8 @@ pub fn enchanting_slot_levels(bookshelves: u8, base_roll: u8) -> [u8; 3] {
     let shelf = bookshelves.min(15) as u16;
     let roll = base_roll.clamp(1, 8) as u16;
     let base = roll + shelf / 2 + (shelf.saturating_mul(roll)) / 8;
-    let slot1 = (base / 3).max(1).min(30) as u8;
-    let slot2 = ((base * 2) / 3 + 1).max(1).min(30) as u8;
+    let slot1 = (base / 3).clamp(1, 30) as u8;
+    let slot2 = ((base * 2) / 3 + 1).clamp(1, 30) as u8;
     let slot3 = base.max(shelf * 2).min(30) as u8;
     [slot1, slot2, slot3]
 }
@@ -413,8 +920,46 @@ mod tests {
     fn anvil_combine_cost_handles_prior_work_too_expensive_and_overflow() {
         assert_eq!(anvil_combine_cost(0, 0, 5, true, false), Ok((6, 1)));
         assert_eq!(anvil_combine_cost(2, 1, 4, false, false), Ok((8, 3)));
-        assert_eq!(anvil_combine_cost(5, 3, 2, false, false), Err("Too Expensive!"));
+        assert_eq!(
+            anvil_combine_cost(5, 3, 2, false, false),
+            Err("Too Expensive!")
+        );
         assert_eq!(anvil_combine_cost(5, 3, 2, false, true), Ok((40, 6)));
-        assert_eq!(anvil_combine_cost(40, 0, 1, false, false), Err("Too Expensive!"));
+        assert_eq!(
+            anvil_combine_cost(40, 0, 1, false, false),
+            Err("Too Expensive!")
+        );
+    }
+
+    #[test]
+    fn armor_trim_spec_darker_palette_and_lut_remap() {
+        let spec =
+            ArmorTrimSpec::parse("minecraft:silence", "minecraft:diamond").expect("valid trim");
+        assert!(spec.material.uses_darker_palette(ArmorMaterial::Diamond));
+        assert!(!spec.material.uses_darker_palette(ArmorMaterial::Netherite));
+        assert_eq!(
+            spec.material.palette_key(ArmorMaterial::Diamond),
+            "trims/color_palettes/diamond_darker"
+        );
+        let key = TrimmedArmorKey::new(ArmorMaterial::Diamond, false, spec);
+        assert_eq!(
+            key.atlas_key(),
+            "dynamic/armor_trim/diamond_layer1_silence_diamond_darker"
+        );
+
+        let mat_pal = spec.material.fallback_palette_rgba(false);
+        let remapped_bright = remap_trim_pixel_with_palette(
+            VANILLA_TRIM_KEY_PALETTE[0],
+            &VANILLA_TRIM_KEY_PALETTE,
+            &mat_pal,
+        );
+        let remapped_dark = remap_trim_pixel_with_palette(
+            VANILLA_TRIM_KEY_PALETTE[7],
+            &VANILLA_TRIM_KEY_PALETTE,
+            &mat_pal,
+        );
+        assert_eq!(remapped_bright, mat_pal[0]);
+        assert_eq!(remapped_dark, mat_pal[7]);
+        assert!(remapped_bright[2] > remapped_dark[2]);
     }
 }

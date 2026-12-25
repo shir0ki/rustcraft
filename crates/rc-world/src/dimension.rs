@@ -1,6 +1,5 @@
 //! Dual-Dimension Support (`Overworld` <-> `Nether`) with 1:1 Vanilla 8:1 coordinate scaling.
 
-
 /// Bootstrap block IDs for Nether & Enchanting (synchronized with `rc_data::blocks`).
 pub use crate::blocks::{ENCHANTING_TABLE, NETHER_PORTAL, NETHERRACK, OBSIDIAN, SOUL_SAND};
 
@@ -140,7 +139,11 @@ pub fn nether_portal_target_clamped(pos: [f64; 3], from: Dimension, to: Dimensio
     let scaled = Dimension::convert_coords(safe, from, to);
     [
         scaled[0].clamp(-WORLD_BORDER_CLAMP, WORLD_BORDER_CLAMP),
-        if scaled[1].is_finite() { scaled[1] } else { 0.0 },
+        if scaled[1].is_finite() {
+            scaled[1]
+        } else {
+            0.0
+        },
         scaled[2].clamp(-WORLD_BORDER_CLAMP, WORLD_BORDER_CLAMP),
     ]
 }
@@ -216,7 +219,13 @@ pub fn use_respawn_anchor_in_dimension(
 mod tests {
     use super::*;
 
-    fn build_frame(origin: [i32; 3], axis_x: bool, width: i32, height: i32, include_corners: bool) -> crate::World {
+    fn build_frame(
+        origin: [i32; 3],
+        axis_x: bool,
+        width: i32,
+        height: i32,
+        include_corners: bool,
+    ) -> crate::World {
         let mut world = crate::World::new();
         let [ox, oy, oz] = origin;
         for v in 0..height {
@@ -241,7 +250,8 @@ mod tests {
 
     #[test]
     fn nether_coordinate_scaling_is_8_to_1() {
-        let n = Dimension::convert_coords([64.0, 20.0, -32.0], Dimension::Overworld, Dimension::Nether);
+        let n =
+            Dimension::convert_coords([64.0, 20.0, -32.0], Dimension::Overworld, Dimension::Nether);
         assert!((n[0] - 8.0).abs() < 1e-6);
         assert!((n[2] + 4.0).abs() < 1e-6);
         let o = Dimension::convert_coords(n, Dimension::Nether, Dimension::Overworld);
@@ -262,23 +272,71 @@ mod tests {
     #[test]
     fn nether_portal_frame_validation_matches_vanilla_rules() {
         let world_x = build_frame([0, 64, 0], true, 4, 5, false);
-        assert!(is_valid_nether_portal_frame(&world_x, [0, 64, 0], true, 4, 5));
+        assert!(is_valid_nether_portal_frame(
+            &world_x,
+            [0, 64, 0],
+            true,
+            4,
+            5
+        ));
 
         let mut world_z = build_frame([2, 10, -4], false, 5, 6, true);
         world_z.set_block(2, 11, -3, NETHER_PORTAL);
-        assert!(is_valid_nether_portal_frame(&world_z, [2, 10, -4], false, 5, 6));
+        assert!(is_valid_nether_portal_frame(
+            &world_z,
+            [2, 10, -4],
+            false,
+            5,
+            6
+        ));
 
         world_z.set_block(2, 12, -2, OBSIDIAN);
-        assert!(!is_valid_nether_portal_frame(&world_z, [2, 10, -4], false, 5, 6));
+        assert!(!is_valid_nether_portal_frame(
+            &world_z,
+            [2, 10, -4],
+            false,
+            5,
+            6
+        ));
 
         let mut broken = build_frame([0, 64, 0], true, 4, 5, true);
         broken.set_block(1, 64, 0, crate::blocks::AIR);
-        assert!(!is_valid_nether_portal_frame(&broken, [0, 64, 0], true, 4, 5));
+        assert!(!is_valid_nether_portal_frame(
+            &broken,
+            [0, 64, 0],
+            true,
+            4,
+            5
+        ));
 
-        assert!(!is_valid_nether_portal_frame(&world_x, [0, 64, 0], true, 3, 5));
-        assert!(!is_valid_nether_portal_frame(&world_x, [0, 64, 0], true, 4, 4));
-        assert!(!is_valid_nether_portal_frame(&world_x, [0, 64, 0], true, 24, 5));
-        assert!(!is_valid_nether_portal_frame(&world_x, [0, 64, 0], true, 4, 24));
+        assert!(!is_valid_nether_portal_frame(
+            &world_x,
+            [0, 64, 0],
+            true,
+            3,
+            5
+        ));
+        assert!(!is_valid_nether_portal_frame(
+            &world_x,
+            [0, 64, 0],
+            true,
+            4,
+            4
+        ));
+        assert!(!is_valid_nether_portal_frame(
+            &world_x,
+            [0, 64, 0],
+            true,
+            24,
+            5
+        ));
+        assert!(!is_valid_nether_portal_frame(
+            &world_x,
+            [0, 64, 0],
+            true,
+            4,
+            24
+        ));
     }
 
     #[test]
@@ -302,25 +360,52 @@ mod tests {
 
     #[test]
     fn bed_and_respawn_anchor_follow_vanilla_dimension_rules() {
-        assert_eq!(use_bed_in_dimension(Dimension::Overworld), BedUseOutcome::SetSpawn);
-        assert_eq!(use_bed_in_dimension(Dimension::Nether), BedUseOutcome::Explode { power: 5.0 });
-        assert_eq!(use_bed_in_dimension(Dimension::TheEnd), BedUseOutcome::Explode { power: 5.0 });
+        assert_eq!(
+            use_bed_in_dimension(Dimension::Overworld),
+            BedUseOutcome::SetSpawn
+        );
+        assert_eq!(
+            use_bed_in_dimension(Dimension::Nether),
+            BedUseOutcome::Explode { power: 5.0 }
+        );
+        assert_eq!(
+            use_bed_in_dimension(Dimension::TheEnd),
+            BedUseOutcome::Explode { power: 5.0 }
+        );
 
         let mut anchor = RespawnAnchorState::default();
         assert_eq!(anchor.charges, 0);
         assert!(!anchor.consume());
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::Nether, &anchor), AnchorUseOutcome::NotCharged);
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::Overworld, &anchor), AnchorUseOutcome::NotCharged);
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::TheEnd, &anchor), AnchorUseOutcome::NotCharged);
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::Nether, &anchor),
+            AnchorUseOutcome::NotCharged
+        );
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::Overworld, &anchor),
+            AnchorUseOutcome::NotCharged
+        );
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::TheEnd, &anchor),
+            AnchorUseOutcome::NotCharged
+        );
 
         for _ in 0..4 {
             assert!(anchor.charge());
         }
         assert_eq!(anchor.charges, 4);
         assert!(!anchor.charge());
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::Nether, &anchor), AnchorUseOutcome::SetSpawn);
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::Overworld, &anchor), AnchorUseOutcome::Explode { power: 5.0 });
-        assert_eq!(use_respawn_anchor_in_dimension(Dimension::TheEnd, &anchor), AnchorUseOutcome::Explode { power: 5.0 });
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::Nether, &anchor),
+            AnchorUseOutcome::SetSpawn
+        );
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::Overworld, &anchor),
+            AnchorUseOutcome::Explode { power: 5.0 }
+        );
+        assert_eq!(
+            use_respawn_anchor_in_dimension(Dimension::TheEnd, &anchor),
+            AnchorUseOutcome::Explode { power: 5.0 }
+        );
         assert!(anchor.consume());
         assert_eq!(anchor.charges, 3);
     }

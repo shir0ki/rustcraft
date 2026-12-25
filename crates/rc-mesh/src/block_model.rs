@@ -25,11 +25,18 @@ pub struct ModelElement {
 impl ModelElement {
     /// Convert `[0..16]` Vanilla pixel coordinates into normalized `[0..1]` block space, applying Y rotation.
     pub fn normalized_bounds(self) -> ([f32; 3], [f32; 3]) {
-        let f = [self.from[0] / 16.0, self.from[1] / 16.0, self.from[2] / 16.0];
+        let f = [
+            self.from[0] / 16.0,
+            self.from[1] / 16.0,
+            self.from[2] / 16.0,
+        ];
         let t = [self.to[0] / 16.0, self.to[1] / 16.0, self.to[2] / 16.0];
         match self.rot_y_deg % 360 {
             90 => ([1.0 - t[2], f[1], f[0]], [1.0 - f[2], t[1], t[0]]),
-            180 => ([1.0 - t[0], f[1], 1.0 - t[2]], [1.0 - f[0], t[1], 1.0 - f[2]]),
+            180 => (
+                [1.0 - t[0], f[1], 1.0 - t[2]],
+                [1.0 - f[0], t[1], 1.0 - f[2]],
+            ),
             270 => ([f[2], f[1], 1.0 - t[0]], [t[2], t[1], 1.0 - f[0]]),
             _ => (f, t),
         }
@@ -128,7 +135,11 @@ pub struct ElementRotation {
 impl ElementRotation {
     /// Apply Vanilla element rotation around `origin` (in `[0..16]` pixel space) with optional `rescale`.
     pub fn apply_point(&self, p: [f32; 3]) -> [f32; 3] {
-        let angle = if self.angle.is_finite() { self.angle } else { 0.0 };
+        let angle = if self.angle.is_finite() {
+            self.angle
+        } else {
+            0.0
+        };
         let rad = angle.to_radians();
         let (sin_a, cos_a) = rad.sin_cos();
         let scale = if self.rescale && cos_a.abs() > 1e-4 {
@@ -156,12 +167,20 @@ impl ElementRotation {
                 dz,
             ),
         };
-        [self.origin[0] + rx, self.origin[1] + ry, self.origin[2] + rz]
+        [
+            self.origin[0] + rx,
+            self.origin[1] + ry,
+            self.origin[2] + rz,
+        ]
     }
 
     /// Rotate a unit normal vector around `self.axis` by `self.angle` (without `rescale`), re-normalized.
     pub fn apply_normal(&self, n: [f32; 3]) -> [f32; 3] {
-        let angle = if self.angle.is_finite() { self.angle } else { 0.0 };
+        let angle = if self.angle.is_finite() {
+            self.angle
+        } else {
+            0.0
+        };
         let (sin_a, cos_a) = angle.to_radians().sin_cos();
         let [nx, ny, nz] = n;
         let (rx, ry, rz) = match self.axis {
@@ -239,13 +258,27 @@ pub struct RawBlockModel {
     pub parent: Option<String>,
     pub textures: BTreeMap<String, String>,
     pub elements: Vec<DetailedModelElement>,
+    /// Optional model-level `"ambientocclusion": true/false` override (inherits from parent when `None`).
+    pub ambient_occlusion: Option<bool>,
 }
 
 /// Fully merged Vanilla block model after resolving `parent` chain and `#texture` variables.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedBlockModel {
     pub textures: BTreeMap<String, String>,
     pub elements: Vec<DetailedModelElement>,
+    /// Final resolved `"ambientocclusion"` setting (defaults to `true` per Mojang specification).
+    pub ambient_occlusion: bool,
+}
+
+impl Default for ResolvedBlockModel {
+    fn default() -> Self {
+        Self {
+            textures: BTreeMap::new(),
+            elements: Vec::new(),
+            ambient_occlusion: true,
+        }
+    }
 }
 
 /// Resolve a Vanilla texture variable reference (`#top` -> `#side` -> `minecraft:block/oak_planks`) with cycle protection.
@@ -291,6 +324,7 @@ where
 
     let mut merged_textures = BTreeMap::new();
     let mut merged_elements: Vec<DetailedModelElement> = Vec::new();
+    let mut merged_ao = true;
     // Apply root ancestor first, then child overrides
     for model in chain.into_iter().rev() {
         for (k, v) in model.textures {
@@ -298,6 +332,9 @@ where
         }
         if !model.elements.is_empty() {
             merged_elements = model.elements;
+        }
+        if let Some(ao) = model.ambient_occlusion {
+            merged_ao = ao;
         }
     }
 
@@ -313,6 +350,7 @@ where
     Some(ResolvedBlockModel {
         textures: merged_textures,
         elements: merged_elements,
+        ambient_occlusion: merged_ao,
     })
 }
 
@@ -343,35 +381,50 @@ pub fn parse_raw_block_model_json(json: &str) -> Option<RawBlockModel> {
     let mut elements = Vec::new();
     if let Some(elem_arr) = obj.get("elements").and_then(JsonVal::as_array) {
         for item in elem_arr {
-            let Some(eobj) = item.as_object() else { continue };
-            let Some(from) = eobj.get("from").and_then(JsonVal::as_vec3) else { continue };
-            let Some(to) = eobj.get("to").and_then(JsonVal::as_vec3) else { continue };
+            let Some(eobj) = item.as_object() else {
+                continue;
+            };
+            let Some(from) = eobj.get("from").and_then(JsonVal::as_vec3) else {
+                continue;
+            };
+            let Some(to) = eobj.get("to").and_then(JsonVal::as_vec3) else {
+                continue;
+            };
 
-            let rotation = eobj.get("rotation").and_then(JsonVal::as_object).and_then(|robj| {
-                let origin = robj.get("origin").and_then(JsonVal::as_vec3)?;
-                let axis = robj
-                    .get("axis")
-                    .and_then(JsonVal::as_str)
-                    .and_then(RotationAxis::from_name)?;
-                let angle = robj.get("angle").and_then(JsonVal::as_f32)?;
-                let rescale = robj
-                    .get("rescale")
-                    .and_then(JsonVal::as_bool)
-                    .unwrap_or(false);
-                Some(ElementRotation {
-                    origin,
-                    axis,
-                    angle,
-                    rescale,
-                })
-            });
+            let rotation = eobj
+                .get("rotation")
+                .and_then(JsonVal::as_object)
+                .and_then(|robj| {
+                    let origin = robj.get("origin").and_then(JsonVal::as_vec3)?;
+                    let axis = robj
+                        .get("axis")
+                        .and_then(JsonVal::as_str)
+                        .and_then(RotationAxis::from_name)?;
+                    let angle = robj.get("angle").and_then(JsonVal::as_f32)?;
+                    let rescale = robj
+                        .get("rescale")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false);
+                    Some(ElementRotation {
+                        origin,
+                        axis,
+                        angle,
+                        rescale,
+                    })
+                });
 
             let mut faces = BTreeMap::new();
             if let Some(faces_obj) = eobj.get("faces").and_then(JsonVal::as_object) {
                 for (fname, fval) in faces_obj {
-                    let Some(dir) = BlockFace::from_name(fname) else { continue };
-                    let Some(fobj) = fval.as_object() else { continue };
-                    let Some(texture) = fobj.get("texture").and_then(JsonVal::as_str) else { continue };
+                    let Some(dir) = BlockFace::from_name(fname) else {
+                        continue;
+                    };
+                    let Some(fobj) = fval.as_object() else {
+                        continue;
+                    };
+                    let Some(texture) = fobj.get("texture").and_then(JsonVal::as_str) else {
+                        continue;
+                    };
                     let uv = fobj.get("uv").and_then(JsonVal::as_vec4);
                     let cullface = fobj
                         .get("cullface")
@@ -382,7 +435,10 @@ pub fn parse_raw_block_model_json(json: &str) -> Option<RawBlockModel> {
                         .and_then(JsonVal::as_f32)
                         .map(|r| (r.rem_euclid(360.0).round() as u16) % 360)
                         .unwrap_or(0);
-                    let tintindex = fobj.get("tintindex").and_then(JsonVal::as_f32).map(|v| v as i32);
+                    let tintindex = fobj
+                        .get("tintindex")
+                        .and_then(JsonVal::as_f32)
+                        .map(|v| v as i32);
                     faces.insert(
                         dir,
                         ModelFace {
@@ -405,10 +461,13 @@ pub fn parse_raw_block_model_json(json: &str) -> Option<RawBlockModel> {
         }
     }
 
+    let ambient_occlusion = obj.get("ambientocclusion").and_then(JsonVal::as_bool);
+
     Some(RawBlockModel {
         parent,
         textures,
         elements,
+        ambient_occlusion,
     })
 }
 
@@ -438,7 +497,11 @@ pub fn parse_vanilla_block_model_json(json: &str, rot_y_deg: u16) -> Vec<ModelEl
         if let Some(to_rel) = json[pos..].find("\"to\"") {
             let to_pos = pos + to_rel + 4;
             if let Some(to) = parse_vec3_bracket(&json[to_pos..]) {
-                elements.push(ModelElement { from, to, rot_y_deg });
+                elements.push(ModelElement {
+                    from,
+                    to,
+                    rot_y_deg,
+                });
                 cursor = to_pos;
                 continue;
             }
@@ -523,7 +586,12 @@ impl JsonVal {
         if a.len() != 4 {
             return None;
         }
-        Some([a[0].as_f32()?, a[1].as_f32()?, a[2].as_f32()?, a[3].as_f32()?])
+        Some([
+            a[0].as_f32()?,
+            a[1].as_f32()?,
+            a[2].as_f32()?,
+            a[3].as_f32()?,
+        ])
     }
 }
 
@@ -611,7 +679,8 @@ impl<'a> MiniJsonParser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return None;
                             }
-                            let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
                             out.push(char::from_u32(cp)?);
                         } else {
                             out.push(char::from_u32(u32::from(code))?);
@@ -627,9 +696,10 @@ impl<'a> MiniJsonParser<'a> {
                 let slice = &self.bytes[self.pos..end];
                 let ch = match std::str::from_utf8(slice) {
                     Ok(s) => s.chars().next()?,
-                    Err(e) if e.valid_up_to() > 0 => {
-                        std::str::from_utf8(&slice[..e.valid_up_to()]).ok()?.chars().next()?
-                    }
+                    Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&slice[..e.valid_up_to()])
+                        .ok()?
+                        .chars()
+                        .next()?,
                     Err(_) => return None,
                 };
                 out.push(ch);
@@ -780,7 +850,8 @@ mod tests {
 
     #[test]
     fn parses_vanilla_lantern_model_elements() {
-        let json = r##"{"elements":[{"from":[5,0,5],"to":[11,7,11]},{"from":[6,7,6],"to":[10,9,10]}]}"##;
+        let json =
+            r##"{"elements":[{"from":[5,0,5],"to":[11,7,11]},{"from":[6,7,6],"to":[10,9,10]}]}"##;
         let elems = parse_vanilla_block_model_json(json, 0);
         assert_eq!(elems.len(), 2);
         assert_eq!(elems[0].from, [5.0, 0.0, 5.0]);
@@ -877,7 +948,8 @@ mod tests {
         assert!((n_rot[2] + inv_s2).abs() < 1e-4);
 
         // MiniJsonParser decodes \uXXXX escapes and rejects trailing garbage
-        let escaped = parse_raw_block_model_json(r##"{"parent":"minecraft:block/\u0063ube"}"##).unwrap();
+        let escaped =
+            parse_raw_block_model_json(r##"{"parent":"minecraft:block/\u0063ube"}"##).unwrap();
         assert_eq!(escaped.parent.as_deref(), Some("minecraft:block/cube"));
         assert!(parse_raw_block_model_json(r##"{"parent":"a"} trailing"##).is_none());
     }

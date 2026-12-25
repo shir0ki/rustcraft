@@ -39,6 +39,37 @@ pub struct ArmorTrimDisplay {
     pub color_rgb: Option<[u8; 3]>,
 }
 
+/// Single banner pattern layer decoded from `minecraft:banner_patterns`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BannerPatternLayer {
+    pub pattern: String,
+    pub color: u8,
+}
+
+/// Vanilla dye color display name for banner patterns (`0..=15`).
+#[inline]
+pub const fn dye_color_name(color: u8) -> &'static str {
+    match color {
+        0 => "White",
+        1 => "Orange",
+        2 => "Magenta",
+        3 => "Light Blue",
+        4 => "Yellow",
+        5 => "Lime",
+        6 => "Pink",
+        7 => "Gray",
+        8 => "Light Gray",
+        9 => "Cyan",
+        10 => "Purple",
+        11 => "Blue",
+        12 => "Brown",
+        13 => "Green",
+        14 => "Red",
+        15 => "Black",
+        _ => "White",
+    }
+}
+
 /// Pure-frontend display subset of Minecraft `26.4.1` Item Data Components.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemDisplayComponents {
@@ -54,6 +85,13 @@ pub struct ItemDisplayComponents {
     pub dyed_color: Option<u32>,
     pub armor_trim: Option<ArmorTrimDisplay>,
     pub potion_name: Option<String>,
+    /// Optional potion tint RGB (`0xRRGGBB`) from `minecraft:potion_contents`.
+    pub potion_color: Option<u32>,
+    /// Nested item summaries `(item_id_or_net_tag, count)` from `minecraft:container` (shulker boxes)
+    /// or `minecraft:bundle_contents`.
+    pub container: Vec<(String, u8)>,
+    /// Banner pattern layers from `minecraft:banner_patterns`.
+    pub banner_patterns: Vec<BannerPatternLayer>,
     pub show_advanced_id: bool,
 }
 
@@ -262,11 +300,15 @@ pub fn build_item_tooltip(
         lines.push(plain_line(header, [0xAA, 0xAA, 0xAA], false));
         let trim_rgb = trim.color_rgb.unwrap_or([0xAA, 0xAA, 0xAA]);
         let pat_canon = canonical_item_id(&trim.pattern);
-        let (pat_ns, pat_path) = pat_canon.split_once(':').unwrap_or(("minecraft", &pat_canon));
+        let (pat_ns, pat_path) = pat_canon
+            .split_once(':')
+            .unwrap_or(("minecraft", &pat_canon));
         let pat_label = translate_fn(&format!("trim_pattern.{pat_ns}.{pat_path}"))
             .unwrap_or_else(|| prettify_id(&trim.pattern));
         let mat_canon = canonical_item_id(&trim.material);
-        let (mat_ns, mat_path) = mat_canon.split_once(':').unwrap_or(("minecraft", &mat_canon));
+        let (mat_ns, mat_path) = mat_canon
+            .split_once(':')
+            .unwrap_or(("minecraft", &mat_canon));
         let mat_label = translate_fn(&format!("trim_material.{mat_ns}.{mat_path}"))
             .unwrap_or_else(|| prettify_id(&trim.material));
         lines.push(plain_line(format!(" {pat_label}"), trim_rgb, false));
@@ -282,6 +324,34 @@ pub fn build_item_tooltip(
     if let Some(rgb24) = item.dyed_color {
         let hex = format!("Color: #{:06X}", rgb24 & 0x00FF_FFFF);
         lines.push(plain_line(hex, [0x55, 0x55, 0x55], false));
+    }
+
+    for layer in item.banner_patterns.iter().take(6) {
+        let pat_label = prettify_id(&layer.pattern);
+        let col_label = dye_color_name(layer.color);
+        lines.push(plain_line(
+            format!("{col_label} {pat_label}"),
+            [0xAA, 0xAA, 0xAA],
+            false,
+        ));
+    }
+
+    if !item.container.is_empty() {
+        for (entry_id, count) in item.container.iter().take(4) {
+            lines.push(plain_line(
+                format!("{} x{count}", prettify_id(entry_id)),
+                [0xAA, 0xAA, 0xAA],
+                false,
+            ));
+        }
+        if item.container.len() > 4 {
+            let extra = item.container.len() - 4;
+            lines.push(plain_line(
+                format!("and {extra} more..."),
+                [0xAA, 0xAA, 0xAA],
+                true,
+            ));
+        }
     }
 
     // 4. Lore lines (Vanilla default: dark_purple + italic)
@@ -385,6 +455,9 @@ mod tests {
             dyed_color: Some(0x1E90FF),
             armor_trim: None,
             potion_name: None,
+            potion_color: None,
+            container: Vec::new(),
+            banner_patterns: Vec::new(),
             show_advanced_id: true,
         };
 

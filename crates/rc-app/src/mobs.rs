@@ -48,7 +48,13 @@ impl MobKind {
     pub fn is_hostile(self) -> bool {
         matches!(
             self,
-            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Spider | Self::Slime | Self::Ghast | Self::Blaze
+            Self::Zombie
+                | Self::Skeleton
+                | Self::Creeper
+                | Self::Spider
+                | Self::Slime
+                | Self::Ghast
+                | Self::Blaze
         )
     }
 
@@ -94,7 +100,12 @@ impl MobKind {
         match self {
             Self::Pig | Self::Cow | Self::Sheep | Self::Chicken => 2,
             Self::Slime => 4,
-            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Spider | Self::Enderman | Self::Ghast => 5,
+            Self::Zombie
+            | Self::Skeleton
+            | Self::Creeper
+            | Self::Spider
+            | Self::Enderman
+            | Self::Ghast => 5,
             Self::Blaze => 10,
             Self::Villager | Self::IronGolem | Self::Wolf => 0,
         }
@@ -282,7 +293,11 @@ impl MobStore {
         world: &World,
         registry: &BlockRegistry,
     ) -> f32 {
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         let mut player_damage = 0.0_f32;
         self.recent_death_puffs.clear();
         self.recent_explosions.clear();
@@ -305,7 +320,11 @@ impl MobStore {
             mob.attack_cooldown = (mob.attack_cooldown - dt).max(0.0);
             mob.ai_timer -= dt;
 
-            if mob.kind.is_undead() && !is_night && !is_in_water(world, mob.pos) && is_exposed_to_sky(world, registry, mob.pos) {
+            if mob.kind.is_undead()
+                && !is_night
+                && !is_in_water(world, mob.pos)
+                && is_exposed_to_sky(world, registry, mob.pos)
+            {
                 mob.fire_ticks = (mob.fire_ticks + dt).min(8.0);
                 mob.health -= 2.0 * dt;
                 mob.hurt_flash = mob.hurt_flash.max(0.35);
@@ -470,7 +489,12 @@ impl MobStore {
 
     /// Ray-sphere melee hit test along the player's look vector.
     /// Vanilla passive mob feeding & breeding (e.g. Wheat -> Cow/Sheep/Pig).
-    pub fn try_feed_mob(&mut self, origin: Vec3, forward: Vec3, max_dist: f32) -> Option<(Vec3, &'static str)> {
+    pub fn try_feed_mob(
+        &mut self,
+        origin: Vec3,
+        forward: Vec3,
+        max_dist: f32,
+    ) -> Option<(Vec3, &'static str)> {
         let fwd = forward.normalize_or_zero();
         let mut best: Option<(usize, f32)> = None;
         for (idx, mob) in self.mobs.iter().enumerate() {
@@ -526,11 +550,13 @@ impl MobStore {
                 continue;
             }
             let closest = eye_pos + dir * proj;
-            let radius = if mob.kind == MobKind::Chicken { 0.55 } else { 0.76 };
-            if (closest - center).length() <= radius {
-                if best.is_none_or(|(_, d)| proj < d) {
-                    best = Some((i, proj));
-                }
+            let radius = if mob.kind == MobKind::Chicken {
+                0.55
+            } else {
+                0.76
+            };
+            if (closest - center).length() <= radius && best.is_none_or(|(_, d)| proj < d) {
+                best = Some((i, proj));
             }
         }
 
@@ -576,7 +602,6 @@ impl MobStore {
         }
     }
 
-
     /// Return living mob hit spheres `(mob_idx, center_pos, radius)` for projectile tests.
     pub fn hit_targets(&self) -> Vec<(usize, Vec3, f32)> {
         self.mobs
@@ -590,7 +615,11 @@ impl MobStore {
                     MobKind::Pig | MobKind::Cow | MobKind::Sheep => 0.55,
                     _ => 0.95,
                 };
-                let radius = if mob.kind == MobKind::Chicken { 0.55 } else { 0.76 };
+                let radius = if mob.kind == MobKind::Chicken {
+                    0.55
+                } else {
+                    0.76
+                };
                 (i, mob.pos + Vec3::new(0.0, center_y, 0.0), radius)
             })
             .collect()
@@ -709,13 +738,27 @@ mod tests {
     fn all_loot_drop_ids_exist_in_vanilla_catalog() {
         let catalog = rc_data::items::build_vanilla_item_catalog();
         for kind in [
-            MobKind::Pig, MobKind::Cow, MobKind::Sheep, MobKind::Chicken,
-            MobKind::Villager, MobKind::Zombie, MobKind::Skeleton, MobKind::Creeper,
-            MobKind::Spider, MobKind::Enderman, MobKind::Slime, MobKind::Ghast,
-            MobKind::Blaze, MobKind::IronGolem, MobKind::Wolf,
+            MobKind::Pig,
+            MobKind::Cow,
+            MobKind::Sheep,
+            MobKind::Chicken,
+            MobKind::Villager,
+            MobKind::Zombie,
+            MobKind::Skeleton,
+            MobKind::Creeper,
+            MobKind::Spider,
+            MobKind::Enderman,
+            MobKind::Slime,
+            MobKind::Ghast,
+            MobKind::Blaze,
+            MobKind::IronGolem,
+            MobKind::Wolf,
         ] {
             if let Some(id) = kind.loot_drop_id() {
-                assert!(catalog.iter().any(|d| d.id == id), "missing loot drop item: {id}");
+                assert!(
+                    catalog.iter().any(|d| d.id == id),
+                    "missing loot drop item: {id}"
+                );
             }
         }
     }

@@ -5,7 +5,10 @@
 //! DNS SRV query (QTYPE=33, QCLASS=1) and parses the highest-priority SRV target + port.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
+
+static SRV_TX_ID: AtomicU16 = AtomicU16::new(0x5243);
 use tokio::net::UdpSocket;
 
 /// Build a raw RFC 1035 DNS query packet for `QTYPE = SRV (33)`, `QCLASS = IN (1)`.
@@ -85,6 +88,10 @@ pub fn parse_srv_response(buf: &[u8], expected_tx_id: u16) -> Option<(String, u1
     if tx_id != expected_tx_id {
         return None;
     }
+    let rcode = buf[3] & 0x0F;
+    if rcode != 0 {
+        return None;
+    }
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     if ancount == 0 {
@@ -137,7 +144,10 @@ pub fn parse_srv_response(buf: &[u8], expected_tx_id: u16) -> Option<(String, u1
 
 /// Resolve `_minecraft._tcp.<host>` asynchronously via public UDP DNS (skips IP literals & localhost).
 pub async fn resolve_minecraft_srv(host: &str, timeout: Duration) -> Option<(String, u16)> {
-    let trimmed = host.trim();
+    let trimmed = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("localhost")
         || trimmed.parse::<IpAddr>().is_ok()
@@ -146,7 +156,7 @@ pub async fn resolve_minecraft_srv(host: &str, timeout: Duration) -> Option<(Str
         return None;
     }
     let query_name = format!("_minecraft._tcp.{trimmed}");
-    let tx_id = 0x5243u16; // "RC"
+    let tx_id = SRV_TX_ID.fetch_add(1, Ordering::Relaxed);
     let pkt = build_srv_query(&query_name, tx_id);
 
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
@@ -162,6 +172,24 @@ pub async fn resolve_minecraft_srv(host: &str, timeout: Duration) -> Option<(Str
         }
     }
     None
+}
+
+/// N29 (v198): Resolve a Java server endpoint.
+/// If no explicit `:port` was provided, queries `_minecraft._tcp.<host>` SRV first
+/// and falls back to `(host, 25565)` when unavailable or for IP/localhost literals.
+pub async fn resolve_java_endpoint(
+    host: &str,
+    explicit_port: Option<u16>,
+    timeout: Duration,
+) -> (String, u16) {
+    let clean_host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Some(port) = explicit_port {
+        return (clean_host.to_owned(), port);
+    }
+    if let Some((srv_host, srv_port)) = resolve_minecraft_srv(clean_host, timeout).await {
+        return (srv_host, srv_port);
+    }
+    (clean_host.to_owned(), 25565)
 }
 
 #[cfg(test)]
@@ -186,9 +214,12 @@ mod tests {
         rdata.extend_from_slice(&0u16.to_be_bytes()); // priority
         rdata.extend_from_slice(&5u16.to_be_bytes()); // weight
         rdata.extend_from_slice(&25577u16.to_be_bytes()); // port
-        rdata.push(4); rdata.extend_from_slice(b"play");
-        rdata.push(7); rdata.extend_from_slice(b"example");
-        rdata.push(3); rdata.extend_from_slice(b"com");
+        rdata.push(4);
+        rdata.extend_from_slice(b"play");
+        rdata.push(7);
+        rdata.extend_from_slice(b"example");
+        rdata.push(3);
+        rdata.extend_from_slice(b"com");
         rdata.push(0);
         resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         resp.extend_from_slice(&rdata);

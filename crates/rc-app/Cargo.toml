@@ -9,28 +9,36 @@ authors.workspace = true
 [lib]
 name = "rc_app"
 path = "src/lib.rs"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "rc-app"
 path = "src/main.rs"
 
 [features]
-# Core RustCraft builds clean with zero OptiFine code included by default.
-# Enable optional OptiFine-inspired features & UI with: cargo run --features optifine
-default = []
-optifine = []
+default = ["dev-offline", "offline-sandbox", "realms"]
+dev-offline = []
+release-strict = []
+offline-sandbox = ["rc-world/offline-sandbox"]
+bedrock-experimental = ["rc-proto/bedrock-experimental"]
+realms = ["rc-auth/realms"]
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.31", default-features = false }
+egui-winit = { version = "0.31", default-features = false }
 fontdue = "0.9"
 glam = "0.29"
+log = "0.4"
 png = "0.17"
 pollster = "0.4"
 rayon = "1"
 rc-auth = { path = "../rc-auth" }
+rc-config = { path = "../rc-config" }
 rc-mesh = { path = "../rc-mesh" }
 rc-proto = { path = "../rc-proto" }
+rc-shader-compat = { path = "../rc-shader-compat" }
 rc-sim = { path = "../rc-sim" }
 rc-world = { path = "../rc-world" }
 rc-data = { path = "../rc-data" }
@@ -39,6 +47,9 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 wgpu = "24"
 winit = "0.30"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+naga = { version = "24", default-features = false, features = ["wgsl-in"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }

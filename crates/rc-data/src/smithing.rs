@@ -169,7 +169,11 @@ mod tests {
             assert_eq!(t.protocol_id, expected_id);
             assert_eq!(smithing_template_by_protocol_id(expected_id), Some(t));
         }
-        assert!(smithing_template_by_protocol_id(1607).unwrap().is_netherite_upgrade);
+        assert!(
+            smithing_template_by_protocol_id(1607)
+                .unwrap()
+                .is_netherite_upgrade
+        );
         assert_eq!(
             smithing_template_by_protocol_id(1625).unwrap().id,
             "minecraft:bolt_armor_trim_smithing_template"

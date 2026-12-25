@@ -24,13 +24,129 @@ pub fn is_high_contrast() -> bool {
     HIGH_CONTRAST_MODE.load(Ordering::Relaxed)
 }
 
-
 use crate::renderer::HudVertex;
 use crate::ui::font::{draw_text_fitted_centered, draw_text_fitted_left, push_rect};
 use crate::ui::{UiAction, UiHitbox};
 
-/// Exact integer Vanilla GUI Scale 3 pixel height in NDC at 1280×720 (`2.0 * 3.0 / 720.0 = 1/120`).
+/// Fallback integer Vanilla GUI Scale 3 pixel height in NDC at 1280×720 (`2.0 * 3.0 / 720.0 = 1/120`).
 pub const VANILLA_GUI_PX: f32 = 1.0 / 120.0;
+
+/// W70: Integer-pixel-aligned Vanilla GUI virtual coordinate system `(gui_w, gui_h) = (physical_w / scale, physical_h / scale)`.
+/// Shared identically by all HUD bars (`182×22`), container panels (`176×166`), text baselines, and mouse/touch hit-testing
+/// across 1080p / 2K / 4K / macOS Retina displays at any window size or `gui_scale` (`0=Auto`, `1..=4`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GuiViewport {
+    pub physical_w: u32,
+    pub physical_h: u32,
+    pub scale: u32,
+    pub gui_w: f32,
+    pub gui_h: f32,
+    pub px_ndc: f32,
+    pub py_ndc: f32,
+}
+
+impl GuiViewport {
+    /// Compute exact Vanilla integer GUI scale (`0=Auto`, `1..=4`) so logical dimensions remain >= 320×240.
+    pub fn compute(physical_w: u32, physical_h: u32, gui_scale_setting: u8) -> Self {
+        let pw = physical_w.max(1);
+        let ph = physical_h.max(1);
+        let mut scale = 1u32;
+        let max_scale = if gui_scale_setting == 0 {
+            6u32
+        } else {
+            (gui_scale_setting as u32).clamp(1, 4)
+        };
+        while scale < max_scale && pw / (scale + 1) >= 320 && ph / (scale + 1) >= 240 {
+            scale += 1;
+        }
+        let gui_w = pw as f32 / scale as f32;
+        let gui_h = ph as f32 / scale as f32;
+        Self {
+            physical_w: pw,
+            physical_h: ph,
+            scale,
+            gui_w,
+            gui_h,
+            px_ndc: 2.0 / gui_w,
+            py_ndc: 2.0 / gui_h,
+        }
+    }
+
+    #[inline]
+    pub fn aspect(&self) -> f32 {
+        (self.physical_w as f32 / self.physical_h.max(1) as f32).max(0.5)
+    }
+
+    /// Snap an NDC X coordinate to the nearest exact physical pixel boundary.
+    #[inline]
+    pub fn snap_ndc_x(&self, nx: f32) -> f32 {
+        let pw = self.physical_w as f32;
+        let px = ((nx * 0.5 + 0.5) * pw).round();
+        (px / pw) * 2.0 - 1.0
+    }
+
+    /// Snap an NDC Y coordinate to the nearest exact physical pixel boundary.
+    #[inline]
+    pub fn snap_ndc_y(&self, ny: f32) -> f32 {
+        let ph = self.physical_h as f32;
+        let py = ((0.5 - ny * 0.5) * ph).round();
+        1.0 - (py / ph) * 2.0
+    }
+
+    /// Convert top-left logical GUI coordinates `(gx, gy)` to integer-snapped NDC `(nx, ny)`.
+    #[inline]
+    pub fn gui_to_ndc(&self, gx: f32, gy: f32) -> (f32, f32) {
+        let nx = -1.0 + gx * self.px_ndc;
+        let ny = 1.0 - gy * self.py_ndc;
+        (self.snap_ndc_x(nx), self.snap_ndc_y(ny))
+    }
+
+    /// Convert NDC `(nx, ny)` back into top-left logical GUI coordinates `(gx, gy)`.
+    #[inline]
+    pub fn ndc_to_gui(&self, nx: f32, ny: f32) -> (f32, f32) {
+        ((nx + 1.0) / self.px_ndc, (1.0 - ny) / self.py_ndc)
+    }
+
+    /// Convert physical window cursor position `(px, py)` (top-left origin) to NDC `(nx, ny)`.
+    #[inline]
+    pub fn physical_to_ndc(&self, px: f32, py: f32) -> (f32, f32) {
+        let nx = (px / self.physical_w as f32) * 2.0 - 1.0;
+        let ny = 1.0 - (py / self.physical_h as f32) * 2.0;
+        (nx, ny)
+    }
+
+    /// Convert physical window cursor position `(px, py)` directly to logical GUI pixels `(gx, gy)`.
+    #[inline]
+    pub fn physical_to_gui(&self, px: f32, py: f32) -> (f32, f32) {
+        (px / self.scale as f32, py / self.scale as f32)
+    }
+}
+
+static ACTIVE_GUI_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1280);
+static ACTIVE_GUI_H: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(720);
+static ACTIVE_GUI_SCALE_SETTING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Update the active frame's physical resolution & `gui_scale` (`0=Auto`, `1..=4`).
+pub fn set_active_gui_viewport(physical_w: u32, physical_h: u32, gui_scale_setting: u8) {
+    ACTIVE_GUI_W.store(physical_w.max(1), Ordering::Relaxed);
+    ACTIVE_GUI_H.store(physical_h.max(1), Ordering::Relaxed);
+    ACTIVE_GUI_SCALE_SETTING.store(gui_scale_setting, Ordering::Relaxed);
+}
+
+/// Read the active frame's integer-aligned [`GuiViewport`].
+pub fn active_gui_viewport() -> GuiViewport {
+    GuiViewport::compute(
+        ACTIVE_GUI_W.load(Ordering::Relaxed),
+        ACTIVE_GUI_H.load(Ordering::Relaxed),
+        ACTIVE_GUI_SCALE_SETTING.load(Ordering::Relaxed),
+    )
+}
+
+/// Active logical GUI pixel height in NDC (`2.0 * scale / physical_h`).
+#[inline]
+pub fn vanilla_gui_px() -> f32 {
+    active_gui_viewport().py_ndc
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum UiTheme {
@@ -107,16 +223,35 @@ fn hash_u32(mut x: u32) -> u32 {
 
 /// Renders Minecraft Java 26.3's 2px horizontal separator (`header_separator` / `footer_separator`):
 /// 1px crisp dark line + 1px subtle light highlight line.
-pub fn push_mc_horizontal_separator(bg_out: &mut Vec<HudVertex>, y: f32, gui_px: f32, is_header: bool) {
+pub fn push_mc_horizontal_separator(
+    bg_out: &mut Vec<HudVertex>,
+    y: f32,
+    gui_px: f32,
+    is_header: bool,
+) {
     let py = gui_px;
     if is_header {
         // Dark line on bottom edge of header, subtle light highlight 1px above it
         push_rect(bg_out, -1.0, y, 1.0, y + py, [0.0, 0.0, 0.0, 0.88]);
-        push_rect(bg_out, -1.0, y + py, 1.0, y + 2.0 * py, [0.85, 0.85, 0.88, 0.16]);
+        push_rect(
+            bg_out,
+            -1.0,
+            y + py,
+            1.0,
+            y + 2.0 * py,
+            [0.85, 0.85, 0.88, 0.16],
+        );
     } else {
         // Dark line on top edge of footer, subtle light highlight 1px below it
         push_rect(bg_out, -1.0, y - py, 1.0, y, [0.0, 0.0, 0.0, 0.88]);
-        push_rect(bg_out, -1.0, y - 2.0 * py, 1.0, y - py, [0.85, 0.85, 0.88, 0.16]);
+        push_rect(
+            bg_out,
+            -1.0,
+            y - 2.0 * py,
+            1.0,
+            y - py,
+            [0.85, 0.85, 0.88, 0.16],
+        );
     }
 }
 
@@ -156,7 +291,14 @@ pub fn push_mc_26_3_menu_backdrop(
 pub fn push_mc_dirt_background(bg_out: &mut Vec<HudVertex>, aspect: f32, brightness: f32) {
     let safe_aspect = aspect.max(0.5);
     let b = brightness.clamp(0.08, 1.0);
-    push_rect(bg_out, -1.0, -1.0, 1.0, 1.0, [0.34 * b, 0.24 * b, 0.17 * b, 1.0]);
+    push_rect(
+        bg_out,
+        -1.0,
+        -1.0,
+        1.0,
+        1.0,
+        [0.34 * b, 0.24 * b, 0.17 * b, 1.0],
+    );
 
     let tile_h = 0.085;
     let tile_w = tile_h / safe_aspect;
@@ -428,7 +570,11 @@ pub fn push_themed_button_ex(
                 ),
             };
             let lip_h = ((y1 - y0) * 0.14).max(0.008);
-            let bcol = if hovered { [1.0, 1.0, 1.0, 0.98] } else { border };
+            let bcol = if hovered {
+                [1.0, 1.0, 1.0, 0.98]
+            } else {
+                border
+            };
             push_rect(bg_out, x0 - px, y0 - py, x1 + px, y1 + py, bcol);
             push_rect(bg_out, x0, y0, x1, y0 + lip_h, lip);
             push_rect(bg_out, x0, y0 + lip_h, x1, y1, face);
@@ -449,13 +595,28 @@ pub fn push_themed_button_ex(
                         [0.06, 0.12, 0.05, 0.90],
                     );
                 }
-                draw_text_fitted_centered(top_out, label, cx, cy, max_text_w, fh, safe_aspect, text_col);
+                draw_text_fitted_centered(
+                    top_out,
+                    label,
+                    cx,
+                    cy,
+                    max_text_w,
+                    fh,
+                    safe_aspect,
+                    text_col,
+                );
             }
         }
     }
 
     if style != ButtonStyle::Disabled {
-        hitboxes.push(UiHitbox { x0, y0, x1, y1, action });
+        hitboxes.push(UiHitbox {
+            x0,
+            y0,
+            x1,
+            y1,
+            action,
+        });
     }
 }
 
@@ -485,7 +646,14 @@ pub fn push_mc_search_box(
     };
     // 1px crisp outer border + pure black interior
     push_rect(bg_out, x0, y0, x1, y1, border);
-    push_rect(bg_out, x0 + px, y0 + py, x1 - px, y1 - py, [0.0, 0.0, 0.0, 1.0]);
+    push_rect(
+        bg_out,
+        x0 + px,
+        y0 + py,
+        x1 - px,
+        y1 - py,
+        [0.0, 0.0, 0.0, 1.0],
+    );
 
     let text_x = x0 + 5.0 * px;
     let text_cy = (y0 + y1) * 0.5 + 0.3 * py;
@@ -499,7 +667,14 @@ pub fn push_mc_search_box(
             let cur_x1 = cur_x0 + 6.0 * px;
             let cur_y0 = y0 + 7.2 * py;
             let cur_y1 = cur_y0 + 1.5 * py;
-            push_rect(top_out, cur_x0, cur_y0, cur_x1, cur_y1, [1.0, 1.0, 1.0, 1.0]);
+            push_rect(
+                top_out,
+                cur_x0,
+                cur_y0,
+                cur_x1,
+                cur_y1,
+                [1.0, 1.0, 1.0, 1.0],
+            );
         }
     } else {
         let display = if focused {
@@ -507,7 +682,16 @@ pub fn push_mc_search_box(
         } else {
             query.to_owned()
         };
-        draw_text_fitted_left(top_out, &display, text_x, text_cy, max_w, fh, safe_aspect, [1.0, 1.0, 1.0, 1.0]);
+        draw_text_fitted_left(
+            top_out,
+            &display,
+            text_x,
+            text_cy,
+            max_w,
+            fh,
+            safe_aspect,
+            [1.0, 1.0, 1.0, 1.0],
+        );
     }
 }
 
@@ -546,7 +730,14 @@ pub fn push_mc_scrollbar(
     // 4. Top/left 1px highlight (#FFFFFF)
     push_rect(bg_out, x0, ty0 + py, x1 - px, ty1, [1.0, 1.0, 1.0, 1.0]);
     // 5. Inner light-grey body (#C0C0C0)
-    push_rect(bg_out, x0 + px, ty0 + py, x1 - px, ty1 - py, [0.753, 0.753, 0.753, 1.0]);
+    push_rect(
+        bg_out,
+        x0 + px,
+        ty0 + py,
+        x1 - px,
+        ty1 - py,
+        [0.753, 0.753, 0.753, 1.0],
+    );
 }
 
 /// Authentic 1:1 Vanilla Minecraft Java `#C6C6C6` 9-slice container panel
@@ -565,10 +756,26 @@ pub fn push_mc_panel_9slice(
     let py = gui_px;
 
     let hc = is_high_contrast();
-    let black = if hc { [1.0, 1.0, 0.0, 0.99] } else { [0.0, 0.0, 0.0, 0.99] };
-    let white = if hc { [0.0, 0.95, 1.0, 0.99] } else { [1.0, 1.0, 1.0, 0.99] };
-    let shadow = if hc { [0.18, 0.22, 0.28, 0.99] } else { [0.333, 0.333, 0.333, 0.99] };
-    let face = if hc { [0.05, 0.05, 0.07, 0.99] } else { [0.776, 0.776, 0.776, 0.99] };
+    let black = if hc {
+        [1.0, 1.0, 0.0, 0.99]
+    } else {
+        [0.0, 0.0, 0.0, 0.99]
+    };
+    let white = if hc {
+        [0.0, 0.95, 1.0, 0.99]
+    } else {
+        [1.0, 1.0, 1.0, 0.99]
+    };
+    let shadow = if hc {
+        [0.18, 0.22, 0.28, 0.99]
+    } else {
+        [0.333, 0.333, 0.333, 0.99]
+    };
+    let face = if hc {
+        [0.05, 0.05, 0.07, 0.99]
+    } else {
+        [0.776, 0.776, 0.776, 0.99]
+    };
 
     // Outer notched black silhouette (2px pixel-rounded corners)
     push_rect(bg_out, x0 + 2.0 * px, y0, x1 - 2.0 * px, y1, black);
@@ -587,10 +794,31 @@ pub fn push_mc_panel_9slice(
     push_rect(bg_out, ix0 + px, iy0 + 2.0 * py, ix1 - 2.0 * px, iy1, white);
     push_rect(bg_out, ix0, iy0 + 2.0 * py, ix1 - 2.0 * px, iy1 - py, white);
     // Inner face (#C6C6C6)
-    push_rect(bg_out, ix0 + 2.0 * px, iy0 + 2.0 * py, ix1 - 2.0 * px, iy1 - 2.0 * py, face);
+    push_rect(
+        bg_out,
+        ix0 + 2.0 * px,
+        iy0 + 2.0 * py,
+        ix1 - 2.0 * px,
+        iy1 - 2.0 * py,
+        face,
+    );
     // Corner transition pixels (top-right and bottom-left bevel joins are #C6C6C6)
-    push_rect(bg_out, ix1 - 3.0 * px, iy1 - 2.0 * py, ix1 - px, iy1 - py, face);
-    push_rect(bg_out, ix0 + px, iy0 + py, ix0 + 3.0 * px, iy0 + 2.0 * py, face);
+    push_rect(
+        bg_out,
+        ix1 - 3.0 * px,
+        iy1 - 2.0 * py,
+        ix1 - px,
+        iy1 - py,
+        face,
+    );
+    push_rect(
+        bg_out,
+        ix0 + px,
+        iy0 + py,
+        ix0 + 3.0 * px,
+        iy0 + 2.0 * py,
+        face,
+    );
 }
 
 /// Authentic 1:1 Vanilla Minecraft Java `26×32` Creative Inventory Category Tab.
@@ -644,10 +872,24 @@ pub fn push_mc_creative_tab(
         push_rect(bg_out, ix0 + px, iy0, ix1 - px, iy1, hi);
         push_rect(bg_out, ix0, iy0, ix1 - 2.0 * px, iy1 - py, hi);
         // Main face
-        push_rect(bg_out, ix0 + 2.0 * px, iy0, ix1 - 2.0 * px, iy1 - 2.0 * py, face);
+        push_rect(
+            bg_out,
+            ix0 + 2.0 * px,
+            iy0,
+            ix1 - 2.0 * px,
+            iy1 - 2.0 * py,
+            face,
+        );
         if active {
             // Seamlessly erase panel top border & highlight under active tab
-            push_rect(bg_out, ix0 + 2.0 * px, y0 - 3.5 * py, ix1 - 2.0 * px, y0 + 2.0 * py, face);
+            push_rect(
+                bg_out,
+                ix0 + 2.0 * px,
+                y0 - 3.5 * py,
+                ix1 - 2.0 * px,
+                y0 + 2.0 * py,
+                face,
+            );
         }
     } else {
         // Notched bottom corners only; flat top connects to panel bottom
@@ -665,10 +907,24 @@ pub fn push_mc_creative_tab(
         // Highlight left
         push_rect(bg_out, ix0, iy0 + 2.0 * py, ix0 + 2.0 * px, iy1, hi);
         // Main face
-        push_rect(bg_out, ix0 + 2.0 * px, iy0 + 2.0 * py, ix1 - 2.0 * px, iy1, face);
+        push_rect(
+            bg_out,
+            ix0 + 2.0 * px,
+            iy0 + 2.0 * py,
+            ix1 - 2.0 * px,
+            iy1,
+            face,
+        );
         if active {
             // Seamlessly fuse with panel bottom edge (cover panel's black rim & #555555 bottom shadow!)
-            push_rect(bg_out, ix0 + 2.0 * px, y1 - 2.0 * py, ix1 - 2.0 * px, y1 + 4.2 * py, face);
+            push_rect(
+                bg_out,
+                ix0 + 2.0 * px,
+                y1 - 2.0 * py,
+                ix1 - 2.0 * px,
+                y1 + 4.2 * py,
+                face,
+            );
             // Keep crisp black outer edges on left & right extending cleanly to panel rim
             push_rect(bg_out, x0, y1, x0 + px, y1 + py, black);
             push_rect(bg_out, x1 - px, y1, x1, y1 + py, black);
@@ -695,18 +951,74 @@ pub fn push_mc_slot_18px(
     // 1. Bottom-right 1px white highlight (#FFFFFF)
     push_rect(bg_out, x0, y0, x1, y1, [1.0, 1.0, 1.0, 0.99]);
     // 2. Top-left 1px dark shadow (#373737)
-    push_rect(bg_out, x0, y0 + py, x1 - px, y1, [0.216, 0.216, 0.216, 0.99]);
+    push_rect(
+        bg_out,
+        x0,
+        y0 + py,
+        x1 - px,
+        y1,
+        [0.216, 0.216, 0.216, 0.99],
+    );
     // 3. Corner transition pixels (top-right & bottom-left are neutral #8B8B8B)
-    push_rect(bg_out, x1 - px, y1 - py, x1, y1, [0.545, 0.545, 0.545, 0.99]);
-    push_rect(bg_out, x0, y0, x0 + px, y0 + py, [0.545, 0.545, 0.545, 0.99]);
+    push_rect(
+        bg_out,
+        x1 - px,
+        y1 - py,
+        x1,
+        y1,
+        [0.545, 0.545, 0.545, 0.99],
+    );
+    push_rect(
+        bg_out,
+        x0,
+        y0,
+        x0 + px,
+        y0 + py,
+        [0.545, 0.545, 0.545, 0.99],
+    );
     // 4. Inner 16x16 slot face (#8B8B8B)
-    push_rect(bg_out, x0 + px, y0 + py, x1 - px, y1 - py, [0.545, 0.545, 0.545, 0.99]);
+    push_rect(
+        bg_out,
+        x0 + px,
+        y0 + py,
+        x1 - px,
+        y1 - py,
+        [0.545, 0.545, 0.545, 0.99],
+    );
 
     if selected {
-        push_rect(bg_out, x0 + px, y1 - 2.0 * py, x1 - px, y1 - py, [1.0, 1.0, 1.0, 0.80]);
-        push_rect(bg_out, x0 + px, y0 + py, x1 - px, y0 + 2.0 * py, [1.0, 1.0, 1.0, 0.80]);
-        push_rect(bg_out, x0 + px, y0 + py, x0 + 2.0 * px, y1 - py, [1.0, 1.0, 1.0, 0.80]);
-        push_rect(bg_out, x1 - 2.0 * px, y0 + py, x1 - px, y1 - py, [1.0, 1.0, 1.0, 0.80]);
+        push_rect(
+            bg_out,
+            x0 + px,
+            y1 - 2.0 * py,
+            x1 - px,
+            y1 - py,
+            [1.0, 1.0, 1.0, 0.80],
+        );
+        push_rect(
+            bg_out,
+            x0 + px,
+            y0 + py,
+            x1 - px,
+            y0 + 2.0 * py,
+            [1.0, 1.0, 1.0, 0.80],
+        );
+        push_rect(
+            bg_out,
+            x0 + px,
+            y0 + py,
+            x0 + 2.0 * px,
+            y1 - py,
+            [1.0, 1.0, 1.0, 0.80],
+        );
+        push_rect(
+            bg_out,
+            x1 - 2.0 * px,
+            y0 + py,
+            x1 - px,
+            y1 - py,
+            [1.0, 1.0, 1.0, 0.80],
+        );
     }
 }
 
@@ -727,10 +1039,38 @@ pub fn push_mc_destroy_slot_18px(
 
     // 1px recessed bevel + pale red #B88A8A interior
     push_rect(bg_out, x0, y0, x1, y1, [1.0, 1.0, 1.0, 0.99]);
-    push_rect(bg_out, x0, y0 + py, x1 - px, y1, [0.216, 0.216, 0.216, 0.99]);
-    push_rect(bg_out, x1 - px, y1 - py, x1, y1, [0.722, 0.541, 0.541, 0.99]);
-    push_rect(bg_out, x0, y0, x0 + px, y0 + py, [0.722, 0.541, 0.541, 0.99]);
-    push_rect(bg_out, x0 + px, y0 + py, x1 - px, y1 - py, [0.722, 0.541, 0.541, 0.99]);
+    push_rect(
+        bg_out,
+        x0,
+        y0 + py,
+        x1 - px,
+        y1,
+        [0.216, 0.216, 0.216, 0.99],
+    );
+    push_rect(
+        bg_out,
+        x1 - px,
+        y1 - py,
+        x1,
+        y1,
+        [0.722, 0.541, 0.541, 0.99],
+    );
+    push_rect(
+        bg_out,
+        x0,
+        y0,
+        x0 + px,
+        y0 + py,
+        [0.722, 0.541, 0.541, 0.99],
+    );
+    push_rect(
+        bg_out,
+        x0 + px,
+        y0 + py,
+        x1 - px,
+        y1 - py,
+        [0.722, 0.541, 0.541, 0.99],
+    );
 
     let icon_h = 12.0 * py;
     let icon_w = 12.0 * px;
@@ -767,7 +1107,14 @@ pub fn push_mc_slot(
             [0.30, 0.34, 0.42, 0.90]
         };
         let b = if selected { 1.8 } else { 1.0 };
-        push_rect(bg_out, x0 - px * b, y0 - py * b, x1 + px * b, y1 + py * b, border);
+        push_rect(
+            bg_out,
+            x0 - px * b,
+            y0 - py * b,
+            x1 + px * b,
+            y1 + py * b,
+            border,
+        );
         push_rect(bg_out, x0, y0, x1, y1, [0.16, 0.18, 0.23, 0.96]);
     }
 }
@@ -781,7 +1128,7 @@ pub fn push_mc_hotbar(
     selected_slot: usize,
 ) -> (f32, f32, f32, f32, f32, f32) {
     let safe_aspect = aspect.max(0.5);
-    let gp = VANILLA_GUI_PX;
+    let gp = vanilla_gui_px();
     let px = gp / safe_aspect;
     let py = gp;
 
@@ -795,15 +1142,71 @@ pub fn push_mc_hotbar(
     // 1. Authentic Vanilla translucent dark hotbar backdrop (world subtly visible through slots!)
     let slot_step = 20.0 * px;
     // Outer 1px dark rim
-    push_rect(bg_out, bar_x0, bar_y1 - py, bar_x1, bar_y1, [0.05, 0.05, 0.06, 0.78]);
-    push_rect(bg_out, bar_x0, bar_y0, bar_x1, bar_y0 + py, [0.05, 0.05, 0.06, 0.78]);
-    push_rect(bg_out, bar_x0, bar_y0, bar_x0 + px, bar_y1, [0.05, 0.05, 0.06, 0.78]);
-    push_rect(bg_out, bar_x1 - px, bar_y0, bar_x1, bar_y1, [0.05, 0.05, 0.06, 0.78]);
+    push_rect(
+        bg_out,
+        bar_x0,
+        bar_y1 - py,
+        bar_x1,
+        bar_y1,
+        [0.05, 0.05, 0.06, 0.78],
+    );
+    push_rect(
+        bg_out,
+        bar_x0,
+        bar_y0,
+        bar_x1,
+        bar_y0 + py,
+        [0.05, 0.05, 0.06, 0.78],
+    );
+    push_rect(
+        bg_out,
+        bar_x0,
+        bar_y0,
+        bar_x0 + px,
+        bar_y1,
+        [0.05, 0.05, 0.06, 0.78],
+    );
+    push_rect(
+        bg_out,
+        bar_x1 - px,
+        bar_y0,
+        bar_x1,
+        bar_y1,
+        [0.05, 0.05, 0.06, 0.78],
+    );
     // Inner subtle metallic bevel ring
-    push_rect(bg_out, bar_x0 + px, bar_y1 - 2.0 * py, bar_x1 - px, bar_y1 - py, [0.56, 0.56, 0.58, 0.72]);
-    push_rect(bg_out, bar_x0 + px, bar_y0 + py, bar_x1 - px, bar_y0 + 2.0 * py, [0.34, 0.34, 0.36, 0.74]);
-    push_rect(bg_out, bar_x0 + px, bar_y0 + py, bar_x0 + 2.0 * px, bar_y1 - py, [0.50, 0.50, 0.52, 0.72]);
-    push_rect(bg_out, bar_x1 - 2.0 * px, bar_y0 + py, bar_x1 - px, bar_y1 - py, [0.38, 0.38, 0.40, 0.74]);
+    push_rect(
+        bg_out,
+        bar_x0 + px,
+        bar_y1 - 2.0 * py,
+        bar_x1 - px,
+        bar_y1 - py,
+        [0.56, 0.56, 0.58, 0.72],
+    );
+    push_rect(
+        bg_out,
+        bar_x0 + px,
+        bar_y0 + py,
+        bar_x1 - px,
+        bar_y0 + 2.0 * py,
+        [0.34, 0.34, 0.36, 0.74],
+    );
+    push_rect(
+        bg_out,
+        bar_x0 + px,
+        bar_y0 + py,
+        bar_x0 + 2.0 * px,
+        bar_y1 - py,
+        [0.50, 0.50, 0.52, 0.72],
+    );
+    push_rect(
+        bg_out,
+        bar_x1 - 2.0 * px,
+        bar_y0 + py,
+        bar_x1 - px,
+        bar_y1 - py,
+        [0.38, 0.38, 0.40, 0.74],
+    );
 
     // 2. 9 contiguous 20x20 slots (translucent dark interior + thin 1px slot dividers)
     for i in 0..9 {
@@ -811,9 +1214,23 @@ pub fn push_mc_hotbar(
         let sx1 = sx0 + slot_step;
         let sy0 = bar_y0 + py;
         let sy1 = bar_y1 - py;
-        push_rect(bg_out, sx0 + px, sy0 + py, sx1 - px, sy1 - py, [0.07, 0.07, 0.08, 0.46]);
+        push_rect(
+            bg_out,
+            sx0 + px,
+            sy0 + py,
+            sx1 - px,
+            sy1 - py,
+            [0.07, 0.07, 0.08, 0.46],
+        );
         if i > 0 {
-            push_rect(bg_out, sx0, sy0 + py, sx0 + px, sy1 - py, [0.44, 0.44, 0.46, 0.68]);
+            push_rect(
+                bg_out,
+                sx0,
+                sy0 + py,
+                sx0 + px,
+                sy1 - py,
+                [0.44, 0.44, 0.46, 0.68],
+            );
         }
     }
 
@@ -830,21 +1247,105 @@ pub fn push_mc_hotbar(
     let frame_sh = [0.46, 0.47, 0.49, 0.98];
 
     // Top 4px border
-    push_rect(top_out, sel_x0, sel_y1 - 4.0 * py, sel_x1, sel_y1, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y1 - 3.0 * py, sel_x1 - px, sel_y1 - py, frame_mid);
-    push_rect(top_out, sel_x0 + px, sel_y1 - 2.0 * py, sel_x1 - px, sel_y1 - py, frame_hi);
+    push_rect(
+        top_out,
+        sel_x0,
+        sel_y1 - 4.0 * py,
+        sel_x1,
+        sel_y1,
+        frame_outer,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y1 - 3.0 * py,
+        sel_x1 - px,
+        sel_y1 - py,
+        frame_mid,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y1 - 2.0 * py,
+        sel_x1 - px,
+        sel_y1 - py,
+        frame_hi,
+    );
     // Bottom 4px border
-    push_rect(top_out, sel_x0, sel_y0, sel_x1, sel_y0 + 4.0 * py, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 3.0 * py, frame_mid);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x1 - px, sel_y0 + 2.0 * py, frame_sh);
+    push_rect(
+        top_out,
+        sel_x0,
+        sel_y0,
+        sel_x1,
+        sel_y0 + 4.0 * py,
+        frame_outer,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y0 + py,
+        sel_x1 - px,
+        sel_y0 + 3.0 * py,
+        frame_mid,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y0 + py,
+        sel_x1 - px,
+        sel_y0 + 2.0 * py,
+        frame_sh,
+    );
     // Left 4px border
-    push_rect(top_out, sel_x0, sel_y0, sel_x0 + 4.0 * px, sel_y1, frame_outer);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x0 + 3.0 * px, sel_y1 - py, frame_mid);
-    push_rect(top_out, sel_x0 + px, sel_y0 + py, sel_x0 + 2.0 * px, sel_y1 - py, frame_hi);
+    push_rect(
+        top_out,
+        sel_x0,
+        sel_y0,
+        sel_x0 + 4.0 * px,
+        sel_y1,
+        frame_outer,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y0 + py,
+        sel_x0 + 3.0 * px,
+        sel_y1 - py,
+        frame_mid,
+    );
+    push_rect(
+        top_out,
+        sel_x0 + px,
+        sel_y0 + py,
+        sel_x0 + 2.0 * px,
+        sel_y1 - py,
+        frame_hi,
+    );
     // Right 4px border
-    push_rect(top_out, sel_x1 - 4.0 * px, sel_y0, sel_x1, sel_y1, frame_outer);
-    push_rect(top_out, sel_x1 - 3.0 * px, sel_y0 + py, sel_x1 - px, sel_y1 - py, frame_mid);
-    push_rect(top_out, sel_x1 - 2.0 * px, sel_y0 + py, sel_x1 - px, sel_y1 - py, frame_sh);
+    push_rect(
+        top_out,
+        sel_x1 - 4.0 * px,
+        sel_y0,
+        sel_x1,
+        sel_y1,
+        frame_outer,
+    );
+    push_rect(
+        top_out,
+        sel_x1 - 3.0 * px,
+        sel_y0 + py,
+        sel_x1 - px,
+        sel_y1 - py,
+        frame_mid,
+    );
+    push_rect(
+        top_out,
+        sel_x1 - 2.0 * px,
+        sel_y0 + py,
+        sel_x1 - px,
+        sel_y1 - py,
+        frame_sh,
+    );
 
     (bar_x0, bar_x1, bar_y0, bar_y1, slot_step, 20.0 * py)
 }
@@ -887,10 +1388,16 @@ pub fn push_mc_creative_scrollbar(
     // 3 subtle grip lines
     for g in 0..3 {
         let gy = ty0 + (4.0 + g as f32 * 3.0) * py;
-        push_rect(out, tx0 + 2.0 * px, gy, tx1 - 2.0 * px, gy + py, [0.46, 0.46, 0.46, 1.0]);
+        push_rect(
+            out,
+            tx0 + 2.0 * px,
+            gy,
+            tx1 - 2.0 * px,
+            gy + py,
+            [0.46, 0.46, 0.46, 1.0],
+        );
     }
 }
-
 
 /// Draw a themed modal panel frame (Java `#C6C6C6` 9-slice vs. Bedrock dark OreUI card).
 pub fn push_themed_panel(
@@ -905,14 +1412,79 @@ pub fn push_themed_panel(
     let safe_aspect = aspect.max(0.5);
     match theme {
         UiTheme::Java => {
-            push_mc_panel_9slice(bg_out, x0, y0, x1, y1, VANILLA_GUI_PX, safe_aspect);
+            push_mc_panel_9slice(bg_out, x0, y0, x1, y1, vanilla_gui_px(), safe_aspect);
         }
         UiTheme::Bedrock => {
             let px = 0.006 / safe_aspect;
             let py = 0.006;
-            push_rect(bg_out, x0 - px, y0 - py, x1 + px, y1 + py, [0.06, 0.07, 0.09, 0.96]);
+            push_rect(
+                bg_out,
+                x0 - px,
+                y0 - py,
+                x1 + px,
+                y1 + py,
+                [0.06, 0.07, 0.09, 0.96],
+            );
             push_rect(bg_out, x0, y0, x1, y1, [0.145, 0.153, 0.176, 0.97]);
-            push_rect(bg_out, x0, y1 - py * 1.4, x1, y1, [0.235, 0.522, 0.153, 0.98]);
+            push_rect(
+                bg_out,
+                x0,
+                y1 - py * 1.4,
+                x1,
+                y1,
+                [0.235, 0.522, 0.153, 0.98],
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn auto_scale_computes_crisp_integer_factors_across_displays() {
+        let fhd = GuiViewport::compute(1920, 1080, 0);
+        assert_eq!(fhd.scale, 4);
+        assert_eq!((fhd.gui_w, fhd.gui_h), (480.0, 270.0));
+
+        let qhd = GuiViewport::compute(2560, 1440, 0);
+        assert_eq!(qhd.scale, 6);
+        assert!((qhd.gui_w - 2560.0 / 6.0).abs() < 0.01);
+
+        let uhd = GuiViewport::compute(3840, 2160, 0);
+        assert_eq!(uhd.scale, 6);
+        assert_eq!((uhd.gui_w, uhd.gui_h), (640.0, 360.0));
+
+        let retina = GuiViewport::compute(2880, 1800, 0);
+        assert_eq!(retina.scale, 6);
+        assert_eq!((retina.gui_w, retina.gui_h), (480.0, 300.0));
+
+        // Explicit gui_scale 1..=4 honored when viewport fits >= 320x240
+        for req in 1u8..=4 {
+            let vp = GuiViewport::compute(1920, 1080, req);
+            assert_eq!(vp.scale, req as u32);
+        }
+    }
+
+    #[test]
+    fn gui_ndc_and_physical_cursor_hit_test_are_pixel_exact() {
+        let vp = GuiViewport::compute(2560, 1440, 3);
+        assert_eq!(vp.scale, 3);
+        let (x0, y1) = vp.gui_to_ndc(100.0, 50.0);
+        let (x1, y0) = vp.gui_to_ndc(116.0, 66.0);
+        let hb = crate::ui::UiHitbox {
+            x0,
+            y0,
+            x1,
+            y1,
+            action: crate::ui::UiAction::Noop,
+        };
+        // Click physical center of that 16x16 logical slot: (108 * 3, 58 * 3)
+        let (nx, ny) = vp.physical_to_ndc(108.0 * 3.0, 58.0 * 3.0);
+        assert!(hb.contains(nx, ny));
+        // 1 logical pixel outside must miss
+        let (ox, oy) = vp.physical_to_ndc(98.0 * 3.0, 58.0 * 3.0);
+        assert!(!hb.contains(ox, oy));
     }
 }

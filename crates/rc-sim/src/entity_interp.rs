@@ -179,13 +179,12 @@ impl RemoteEntityTrack {
             self.target_yaw = next_yaw;
             self.target_pitch = next_pitch;
             self.target_head_yaw = next_head;
-            self.remaining_interp_secs = if self.interp_duration_secs.is_finite()
-                && self.interp_duration_secs > 0.0
-            {
-                self.interp_duration_secs
-            } else {
-                DEFAULT_INTERP_SECS
-            };
+            self.remaining_interp_secs =
+                if self.interp_duration_secs.is_finite() && self.interp_duration_secs > 0.0 {
+                    self.interp_duration_secs
+                } else {
+                    DEFAULT_INTERP_SECS
+                };
             self.snapped_this_frame = false;
         }
     }
@@ -197,13 +196,12 @@ impl RemoteEntityTrack {
         }
         self.target_head_yaw = wrap_degrees(head_yaw);
         if self.remaining_interp_secs <= 0.0 {
-            self.remaining_interp_secs = if self.interp_duration_secs.is_finite()
-                && self.interp_duration_secs > 0.0
-            {
-                self.interp_duration_secs
-            } else {
-                DEFAULT_INTERP_SECS
-            };
+            self.remaining_interp_secs =
+                if self.interp_duration_secs.is_finite() && self.interp_duration_secs > 0.0 {
+                    self.interp_duration_secs
+                } else {
+                    DEFAULT_INTERP_SECS
+                };
         }
     }
 
@@ -447,7 +445,11 @@ mod tests {
 
         let mid = track.advance(DEFAULT_INTERP_SECS * 0.5);
         // Halfway between +170 and -170 must be ~180 (not 0!)
-        assert!(mid.yaw.abs() > 175.0, "expected yaw near ±180°, got {}", mid.yaw);
+        assert!(
+            mid.yaw.abs() > 175.0,
+            "expected yaw near ±180°, got {}",
+            mid.yaw
+        );
         assert!(mid.head_yaw.abs() > 175.0);
     }
 
@@ -461,7 +463,12 @@ mod tests {
         assert_eq!(t.horiz_speed_bps, 0.0);
 
         // NaN/Inf server updates must be rejected without poisoning state
-        track.push_server_update([f64::NAN, 70.0, f64::INFINITY], f32::NAN, f32::NEG_INFINITY, None);
+        track.push_server_update(
+            [f64::NAN, 70.0, f64::INFINITY],
+            f32::NAN,
+            f32::NEG_INFINITY,
+            None,
+        );
         let t2 = track.advance(f32::NAN);
         assert_eq!(t2.pos, [50.0, 70.0, -30.0]);
         assert!(t2.yaw.is_finite() && t2.pitch.is_finite());

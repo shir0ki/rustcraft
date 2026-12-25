@@ -174,6 +174,69 @@ pub fn sample_blended_grass_tint(x: i32, z: i32, radius: i32) -> [f32; 3] {
     [sum[0] / count, sum[1] / count, sum[2] / count]
 }
 
+/// R46: Dynamic biome visual/climate entry populated from server `RegistryData` (`minecraft:worldgen/biome`),
+/// overriding local `BiomeKind` defaults on multiplayer servers with custom datapacks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicBiomeVisual {
+    pub id: String,
+    pub sky_color: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub water_color: [f32; 3],
+    pub water_fog_color: [f32; 3],
+    pub grass_color: Option<[f32; 3]>,
+    pub foliage_color: Option<[f32; 3]>,
+    pub temperature: f32,
+    pub has_precipitation: bool,
+}
+
+/// Server-driven dynamic biome override table with fallback to local `BiomeKind` defaults.
+#[derive(Clone, Debug, Default)]
+pub struct DynamicBiomeTable {
+    by_name: std::collections::HashMap<String, DynamicBiomeVisual>,
+}
+
+impl DynamicBiomeTable {
+    pub fn insert(&mut self, entry: DynamicBiomeVisual) {
+        self.by_name.insert(entry.id.clone(), entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.by_name.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    /// Look up a server-synced biome by resource ID, falling back to `fallback` vanilla defaults.
+    pub fn resolve_visual(&self, id: &str, fallback: BiomeKind) -> DynamicBiomeVisual {
+        if let Some(found) = self.by_name.get(id) {
+            return found.clone();
+        }
+        let def = fallback.def();
+        DynamicBiomeVisual {
+            id: id.to_owned(),
+            sky_color: def.sky_tint,
+            fog_color: def.fog_tint,
+            water_color: def.water_tint,
+            water_fog_color: [0.02, 0.02, 0.20],
+            grass_color: Some(def.grass_tint),
+            foliage_color: Some(def.foliage_tint),
+            temperature: match fallback {
+                BiomeKind::Desert => 2.0,
+                BiomeKind::Taiga => 0.25,
+                BiomeKind::PaleGarden => 0.7,
+                _ => 0.8,
+            },
+            has_precipitation: fallback != BiomeKind::Desert,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,9 +265,34 @@ mod tests {
         assert!((def.foliage_tint[2] - 0.1812).abs() < 1e-3);
         assert!((def.sky_tint[2] - 0.6172).abs() < 1e-3);
         assert!((def.fog_tint[0] - 0.2195).abs() < 1e-3);
-        let found = (-200..200)
-            .step_by(4)
-            .any(|x| (-200..200).step_by(4).any(|z| sample_land_biome(x, z) == BiomeKind::PaleGarden));
+        let found = (-200..200).step_by(4).any(|x| {
+            (-200..200)
+                .step_by(4)
+                .any(|z| sample_land_biome(x, z) == BiomeKind::PaleGarden)
+        });
         assert!(found, "expected sample_land_biome to generate PaleGarden");
+    }
+
+    #[test]
+    fn dynamic_biome_table_overrides_vanilla_defaults_for_datapacks() {
+        let mut table = DynamicBiomeTable::default();
+        let custom = DynamicBiomeVisual {
+            id: "custom_pack:crimson_oasis".to_owned(),
+            sky_color: [0.85, 0.22, 0.30],
+            fog_color: [0.65, 0.18, 0.24],
+            water_color: [0.20, 0.75, 0.68],
+            water_fog_color: [0.05, 0.25, 0.22],
+            grass_color: Some([0.45, 0.15, 0.25]),
+            foliage_color: None,
+            temperature: 1.6,
+            has_precipitation: false,
+        };
+        table.insert(custom.clone());
+        assert_eq!(
+            table.resolve_visual("custom_pack:crimson_oasis", BiomeKind::Plains),
+            custom
+        );
+        let fallback = table.resolve_visual("minecraft:plains", BiomeKind::Plains);
+        assert_eq!(fallback.sky_color, BiomeKind::Plains.def().sky_tint);
     }
 }

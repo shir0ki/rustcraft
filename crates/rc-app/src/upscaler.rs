@@ -76,10 +76,7 @@ impl UpscalerMode {
     pub fn is_spatial_fsr(self) -> bool {
         matches!(
             self,
-            Self::FsrUltraQuality
-                | Self::FsrQuality
-                | Self::FsrBalanced
-                | Self::FsrPerformance
+            Self::FsrUltraQuality | Self::FsrQuality | Self::FsrBalanced | Self::FsrPerformance
         )
     }
 
@@ -150,7 +147,12 @@ impl UpscalerMode {
     }
 
     /// 16-sample Halton(2, 3) sub-pixel jitter offset in NDC space `[-1/W, +1/W]`.
-    pub fn halton_jitter_ndc(self, frame_index: u64, internal_w: u32, internal_h: u32) -> (f32, f32) {
+    pub fn halton_jitter_ndc(
+        self,
+        frame_index: u64,
+        internal_w: u32,
+        internal_h: u32,
+    ) -> (f32, f32) {
         if !self.is_temporal() {
             return (0.0, 0.0);
         }
@@ -200,8 +202,14 @@ mod tests {
 
     #[test]
     fn halton_jitter_is_zero_when_non_temporal_and_bounded_when_temporal() {
-        assert_eq!(UpscalerMode::Off.halton_jitter_ndc(5, 1280, 720), (0.0, 0.0));
-        assert_eq!(UpscalerMode::FsrQuality.halton_jitter_ndc(5, 858, 482), (0.0, 0.0));
+        assert_eq!(
+            UpscalerMode::Off.halton_jitter_ndc(5, 1280, 720),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            UpscalerMode::FsrQuality.halton_jitter_ndc(5, 858, 482),
+            (0.0, 0.0)
+        );
         for frame in 0..16 {
             let (jx, jy) = UpscalerMode::TsrQuality.halton_jitter_ndc(frame, 858, 482);
             assert!(jx.abs() <= 1.0 / 858.0 + 1e-6);

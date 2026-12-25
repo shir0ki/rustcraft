@@ -25,8 +25,8 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-use crate::bedrock::{read_uvarint, write_uvarint};
 use crate::ProtoError;
+use crate::bedrock::{read_uvarint, write_uvarint};
 
 /// Maximum payload per NetherNet DataChannel fragment (excluding 1-byte header).
 const NETHERNET_MAX_FRAGMENT: usize = 10_000;
@@ -36,7 +36,7 @@ pub struct NetherNetClientConn {
     peer: Arc<RTCPeerConnection>,
     reliable: Arc<webrtc::data::data_channel::DataChannel>,
     _unreliable: Arc<RTCDataChannel>,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
     protocol_version: i32,
     pub compression_enabled: bool,
     pub compression_algo: u8, // 0x00 = raw deflate, 0xFF = none
@@ -59,11 +59,15 @@ fn gen_network_id() -> u64 {
 
 /// Build and inject a self-signed ES384 `a=identity:` attribute (RFC 8827 §5 / Mojang NetherNet)
 /// into the client's SDP offer so `online-mode=false` BDS 1.26.60+ accepts the signaling handshake.
-pub fn inject_offline_sdp_identity(sdp: &str, username: &str, signing_key: &p384::ecdsa::SigningKey) -> Result<String, ProtoError> {
+pub fn inject_offline_sdp_identity(
+    sdp: &str,
+    username: &str,
+    signing_key: &p384::ecdsa::SigningKey,
+) -> Result<String, ProtoError> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use p384::ecdsa::signature::Signer;
     use p384::ecdsa::Signature;
+    use p384::ecdsa::signature::Signer;
     use p384::pkcs8::EncodePublicKey;
 
     let mut fingerprints = Vec::new();
@@ -80,7 +84,9 @@ pub fn inject_offline_sdp_identity(sdp: &str, username: &str, signing_key: &p384
         }
     }
     if fingerprints.is_empty() {
-        return Err(ProtoError::Io("local SDP offer has no a=fingerprint line".to_owned()));
+        return Err(ProtoError::Io(
+            "local SDP offer has no a=fingerprint line".to_owned(),
+        ));
     }
 
     let spki_der = signing_key
@@ -191,7 +197,9 @@ pub async fn http_post_nethernet_sdp(
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
         if (raw.len() as u64) > MAX_HTTP_BODY_BYTES {
-            return Err(ProtoError::Io("NetherNet HTTP response exceeded size cap".to_owned()));
+            return Err(ProtoError::Io(
+                "NetherNet HTTP response exceeded size cap".to_owned(),
+            ));
         }
         let sep_pos = raw.windows(4).position(|w| w == b"\r\n\r\n");
         let (header_bytes, raw_body) = match sep_pos {
@@ -286,9 +294,11 @@ impl NetherNetClientConn {
             .await
             .map_err(|e| ProtoError::Io(format!("UnreliableDataChannel create failed: {e}")))?;
 
-        let (open_tx, open_rx) = tokio::sync::oneshot::channel::<Arc<webrtc::data::data_channel::DataChannel>>();
+        let (open_tx, open_rx) =
+            tokio::sync::oneshot::channel::<Arc<webrtc::data::data_channel::DataChannel>>();
         let open_tx = Arc::new(tokio::sync::Mutex::new(Some(open_tx)));
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        const NETHERNET_RX_QUEUE_CAPACITY: usize = 4096;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(NETHERNET_RX_QUEUE_CAPACITY);
         let reliable_for_open = reliable.clone();
         reliable.on_open(Box::new(move || {
             let reliable_for_open = reliable_for_open.clone();
@@ -302,13 +312,13 @@ impl NetherNetClientConn {
                             loop {
                                 match reader_dc.read(&mut buf).await {
                                     Ok(n) if n > 0 => {
-                                        if tx.send(buf[..n].to_vec()).is_err() {
+                                        if tx.send(buf[..n].to_vec()).await.is_err() {
                                             break;
                                         }
                                     }
                                     Ok(_) => break,
                                     Err(e) => {
-                                        eprintln!("[DC] Detached read ended: {e}");
+                                        log::warn!("[DC] Detached read ended: {e}");
                                         break;
                                     }
                                 }
@@ -319,7 +329,7 @@ impl NetherNetClientConn {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[DC] detach failed: {e}");
+                        log::warn!("[DC] detach failed: {e}");
                     }
                 }
             })
@@ -342,7 +352,8 @@ impl NetherNetClientConn {
 
         let net_id = gen_network_id();
         let login_signing_key = p384::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-        let signed_offer = inject_offline_sdp_identity(&local_desc.sdp, username, &login_signing_key)?;
+        let signed_offer =
+            inject_offline_sdp_identity(&local_desc.sdp, username, &login_signing_key)?;
         let (status, answer_body) =
             http_post_nethernet_sdp(host, port, net_id, &signed_offer, timeout).await?;
         if !(200..300).contains(&status) {
@@ -366,7 +377,9 @@ impl NetherNetClientConn {
 
         let raw_reliable = tokio::time::timeout(timeout, open_rx)
             .await
-            .map_err(|_| ProtoError::Io("timed out waiting for ReliableDataChannel open".to_owned()))?
+            .map_err(|_| {
+                ProtoError::Io("timed out waiting for ReliableDataChannel open".to_owned())
+            })?
             .map_err(|_| ProtoError::Io("ReliableDataChannel open channel dropped".to_owned()))?;
 
         let mut conn = Self {
@@ -415,7 +428,9 @@ impl NetherNetClientConn {
             }
         }
         if !got_ns {
-            return Err(ProtoError::Io("timed out waiting for MCBE NetworkSettings (0x8F) over NetherNet".to_owned()));
+            return Err(ProtoError::Io(
+                "timed out waiting for MCBE NetworkSettings (0x8F) over NetherNet".to_owned(),
+            ));
         }
 
         // Send Offline Login (0x01)
@@ -459,11 +474,10 @@ impl NetherNetClientConn {
     pub async fn recv_nethernet_message(&mut self) -> Result<Vec<u8>, ProtoError> {
         const MAX_REASSEMBLY_BYTES: usize = NETHERNET_MAX_FRAGMENT * 256;
         loop {
-            let seg = self
-                .rx
-                .recv()
-                .await
-                .ok_or_else(|| ProtoError::Io("NetherNet ReliableDataChannel closed".to_owned()))?;
+            let seg =
+                self.rx.recv().await.ok_or_else(|| {
+                    ProtoError::Io("NetherNet ReliableDataChannel closed".to_owned())
+                })?;
             if seg.is_empty() {
                 continue;
             }
@@ -542,7 +556,9 @@ impl NetherNetClientConn {
                 const MAX_DECOMPRESSED_LEN: usize = 16 * 1024 * 1024;
                 let mut dec = DeflateDecoder::new(data).take((MAX_DECOMPRESSED_LEN + 1) as u64);
                 let mut decompressed = Vec::new();
-                if dec.read_to_end(&mut decompressed).is_err() || decompressed.len() > MAX_DECOMPRESSED_LEN {
+                if dec.read_to_end(&mut decompressed).is_err()
+                    || decompressed.len() > MAX_DECOMPRESSED_LEN
+                {
                     return Ok(Vec::new());
                 }
                 decompressed
@@ -579,7 +595,6 @@ impl NetherNetClientConn {
         let _ = self.peer.close().await;
     }
 }
-
 
 /// Summary of a completed NetherNet BDS `1.26.50+` join sequence (`StartGame` + `PLAYER_SPAWN`).
 #[derive(Debug, Clone)]
@@ -689,9 +704,8 @@ fn read_f32_le(buf: &[u8], c: &mut usize) -> Option<f32> {
 pub async fn probe_nethernet_http(host: &str, port: u16, timeout: Duration) -> Option<i32> {
     let res = tokio::time::timeout(timeout, async {
         let mut stream = TcpStream::connect((host, port)).await.ok()?;
-        let req = format!(
-            "GET /v1/join HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET /v1/join HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.ok()?;
         let mut raw = Vec::with_capacity(512);
         stream.read_to_end(&mut raw).await.ok()?;
@@ -699,7 +713,11 @@ pub async fn probe_nethernet_http(host: &str, port: u16, timeout: Duration) -> O
         let proto_key = "\"protocol\":";
         let idx = text.find(proto_key)?;
         let rest = &text[idx + proto_key.len()..];
-        let digits: String = rest.chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         digits.parse::<i32>().ok()
     })
     .await;
@@ -891,8 +909,11 @@ impl NetherNetClientConn {
                         if let Some(yaw) = read_f32_le(&body, &mut c) {
                             info.yaw = yaw;
                         }
-                        if c + 8 <= body.len() {
-                            info.world_seed = i64::from_le_bytes(body[c..c + 8].try_into().unwrap());
+                        if let Some(arr) = body
+                            .get(c..c + 8)
+                            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                        {
+                            info.world_seed = i64::from_le_bytes(arr);
                             c += 8;
                         }
                         if c + 2 <= body.len() {
@@ -910,7 +931,9 @@ impl NetherNetClientConn {
                         self.send_game_packet(&rcr).await?;
                     }
                     0x1D => {
-                        if let Some((rid, hp, food, tick)) = parse_update_attributes_vitals_with_tick(&body) {
+                        if let Some((rid, hp, food, tick)) =
+                            parse_update_attributes_vitals_with_tick(&body)
+                        {
                             if let Some(t) = tick {
                                 if t > self.auth_tick {
                                     self.auth_tick = t;
@@ -964,7 +987,9 @@ impl NetherNetClientConn {
         if got_start_game {
             Ok(info)
         } else {
-            Err(ProtoError::Io("timed out waiting for StartGame / PLAYER_SPAWN".to_owned()))
+            Err(ProtoError::Io(
+                "timed out waiting for StartGame / PLAYER_SPAWN".to_owned(),
+            ))
         }
     }
 
@@ -1051,7 +1076,7 @@ impl NetherNetClientConn {
         }
         p.extend_from_slice(&0.0f32.to_le_bytes()); // MoveVector X
         p.extend_from_slice(&0.0f32.to_le_bytes()); // MoveVector Z
-        p.extend_from_slice(&yaw.to_le_bytes());    // HeadYaw
+        p.extend_from_slice(&yaw.to_le_bytes()); // HeadYaw
         // InputFlagList: 1 flag -> 35 (InputFlagPerformBlockActions)
         write_uvarint(&mut p, 1);
         write_zigzag32(&mut p, 35);
@@ -1120,7 +1145,11 @@ impl NetherNetClientConn {
     }
 
     /// Send a chat message via `Text (0x09)` formatted for BDS `1.26.71`.
-    pub async fn send_text_chat(&mut self, username: &str, message: &str) -> Result<(), ProtoError> {
+    pub async fn send_text_chat(
+        &mut self,
+        username: &str,
+        message: &str,
+    ) -> Result<(), ProtoError> {
         let mut p = Vec::with_capacity(64 + message.len());
         write_uvarint(&mut p, 0x09);
         p.push(0); // NeedsTranslation = false
@@ -1147,14 +1176,18 @@ impl NetherNetClientConn {
     }
 
     /// Send `MobEquipment (0x1F)` to confirm active hotbar slot and held item on BDS `1.26.71`.
-    pub async fn send_mob_equipment(&mut self, slot: u8, item_raw: &[u8]) -> Result<(), ProtoError> {
+    pub async fn send_mob_equipment(
+        &mut self,
+        slot: u8,
+        item_raw: &[u8],
+    ) -> Result<(), ProtoError> {
         let mut p = Vec::with_capacity(16 + item_raw.len());
         write_uvarint(&mut p, 0x1F);
         write_uvarint64(&mut p, self.runtime_entity_id);
         p.extend_from_slice(item_raw);
         p.push(slot); // InventorySlot
         p.push(slot); // HotBarSlot
-        p.push(0);    // WindowID = Inventory (0)
+        p.push(0); // WindowID = Inventory (0)
         self.send_game_packet(&p).await
     }
 
@@ -1183,7 +1216,14 @@ impl NetherNetClientConn {
         player_pos: [f32; 3],
         click_pos: [f32; 3],
     ) -> Result<(), ProtoError> {
-        self.send_attack_entity_with_item(target_runtime_id, hotbar_slot, &[0u8; 8], player_pos, click_pos).await
+        self.send_attack_entity_with_item(
+            target_runtime_id,
+            hotbar_slot,
+            &[0u8; 8],
+            player_pos,
+            click_pos,
+        )
+        .await
     }
 
     pub async fn send_attack_entity_with_item(
@@ -1514,11 +1554,15 @@ impl NetherNetClientConn {
     }
 }
 
-fn build_offline_login_packet(protocol_version: i32, username: &str, signing_key: &p384::ecdsa::SigningKey) -> Vec<u8> {
+fn build_offline_login_packet(
+    protocol_version: i32,
+    username: &str,
+    signing_key: &p384::ecdsa::SigningKey,
+) -> Vec<u8> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use p384::ecdsa::signature::Signer;
     use p384::ecdsa::Signature;
+    use p384::ecdsa::signature::Signer;
     use p384::pkcs8::EncodePublicKey;
 
     let spki_der = signing_key
@@ -1528,9 +1572,8 @@ fn build_offline_login_packet(protocol_version: i32, username: &str, signing_key
     let pub_b64 = STANDARD.encode(spki_der.as_bytes());
 
     let sign_jwt = |payload_json: &str| -> String {
-        let hdr = URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"alg":"ES384","x5u":"{pub_b64}"}}"#).as_bytes(),
-        );
+        let hdr =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES384","x5u":"{pub_b64}"}}"#).as_bytes());
         let pay = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
         let sig: Signature = signing_key.sign(format!("{hdr}.{pay}").as_bytes());
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
@@ -1584,7 +1627,9 @@ fn build_offline_login_packet(protocol_version: i32, username: &str, signing_key
 }
 
 /// Parse `SubChunk (0xAE)` response packet -> `(dimension, center_pos, Vec<(offset, result_code, raw_subchunk_payload)>)`.
-pub fn parse_sub_chunk_response(body: &[u8]) -> Option<(i32, [i32; 3], Vec<([i8; 3], u8, Vec<u8>)>)> {
+pub fn parse_sub_chunk_response(
+    body: &[u8],
+) -> Option<(i32, [i32; 3], Vec<([i8; 3], u8, Vec<u8>)>)> {
     let mut c = 0usize;
     let _cache_enabled = *body.get(c)? != 0;
     c += 1;
@@ -1628,7 +1673,9 @@ pub fn parse_sub_chunk_response(body: &[u8]) -> Option<(i32, [i32; 3], Vec<([i8;
             for _ in 0..16 {
                 let row_len = read_uvarint(body, &mut c).ok()? as usize;
                 c = c.checked_add(row_len)?;
-                if c > body.len() { return None; }
+                if c > body.len() {
+                    return None;
+                }
             }
         }
         // RenderHeightMapType (u8) + Optional RenderHeightMap
@@ -1640,7 +1687,9 @@ pub fn parse_sub_chunk_response(body: &[u8]) -> Option<(i32, [i32; 3], Vec<([i8;
             for _ in 0..16 {
                 let row_len = read_uvarint(body, &mut c).ok()? as usize;
                 c = c.checked_add(row_len)?;
-                if c > body.len() { return None; }
+                if c > body.len() {
+                    return None;
+                }
             }
         }
         // Optional BlobHash (u64)
@@ -1804,7 +1853,12 @@ pub fn parse_change_dimension_full(body: &[u8]) -> Option<(i32, [f32; 3], bool, 
     let loading_id = if c < body.len() && body[c] != 0 {
         c += 1;
         if c + 4 <= body.len() {
-            Some(u32::from_le_bytes([body[c], body[c + 1], body[c + 2], body[c + 3]]))
+            Some(u32::from_le_bytes([
+                body[c],
+                body[c + 1],
+                body[c + 2],
+                body[c + 3],
+            ]))
         } else {
             None
         }
@@ -2049,7 +2103,13 @@ mod tests {
         let auth_str = std::str::from_utf8(&inner[4..4 + auth_len]).expect("auth utf8");
         assert!(auth_str.contains(r#""AuthenticationType":2"#));
         assert!(auth_str.contains(r#""Certificate":"{\"chain\":[\"\"]}""#));
-        let tok = auth_str.split(r#""Token":""#).nth(1).unwrap().split('"').next().unwrap();
+        let tok = auth_str
+            .split(r#""Token":""#)
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
         assert_eq!(tok.split('.').count(), 3);
     }
 }

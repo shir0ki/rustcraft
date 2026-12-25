@@ -1,10 +1,8 @@
-//! Pure-Rust Unicode / CJK TrueType Font Rasterizer & Crisp Modern UI Text Engine (`fontdue`).
+//! Pure-Rust Unicode / CJK TrueType Font Rasterizer (`fontdue`) feeding the 1024x1024 GPU Glyph Atlas.
 //!
 //! Cross-platform priority system font discovery with zero copyrighted font redistribution:
 //! - Latin / Digits: Google Sans -> PingFang SC (macOS) -> Microsoft YaHei (Windows) -> Inter -> Roboto / Segoe UI -> Noto Sans CJK
 //! - CJK / Unicode:  PingFang SC (macOS 苹方) -> Microsoft YaHei (Windows 微软雅黑) -> Noto Sans CJK SC (Linux / Android) -> WenQuanYi / SimHei
-
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,25 +10,60 @@ use std::sync::{Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
 
-use crate::renderer::HudVertex;
-use crate::ui::font::push_rect;
+/// Rasterization height in pixels for on-demand Unicode/CJK glyphs uploaded to the 1024x1024 GPU atlas.
+pub const UNICODE_RASTER_PX: u16 = 24;
 
-/// Cached rasterized glyph bitmap at crisp high-DPI size (24px with smooth alpha spans).
-struct RasterGlyph {
-    width: usize,
-    height: usize,
-    xmin: i32,
-    ymin: i32,
-    advance: f32,
-    bitmap: Vec<u8>,
+/// Rasterized RGBA8 glyph ready for incremental `queue.write_texture` upload into the GPU Glyph Atlas.
+#[derive(Clone)]
+pub struct RasterizedGlyphBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub xmin: i32,
+    pub ymin: i32,
+    pub advance: f32,
+    pub raster_px: u16,
+    pub rgba: Vec<u8>,
 }
 
 struct UnicodeFontEngine {
-    /// Preferred modern sans-serif for ASCII / Latin / digits (Google Sans / PingFang / Microsoft YaHei / Inter).
     latin_font: Option<Font>,
-    /// Preferred modern CJK sans-serif (PingFang SC / Microsoft YaHei / Noto Sans CJK SC).
     cjk_font: Option<Font>,
-    cache: HashMap<(char, u16), RasterGlyph>,
+    cache: HashMap<(char, u16), RasterizedGlyphBitmap>,
+}
+
+const CJK_FONT_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/PingFang.ttc", 0),
+    ("/System/Library/Fonts/Supplemental/PingFang.ttc", 0),
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+    ("C:\\Windows\\Fonts\\msyhl.ttc", 0),
+    ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+    ("/system/fonts/NotoSansCJK-Regular.ttc", 2),
+    ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+    ("/Library/Fonts/Arial Unicode.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+];
+
+/// Probe and read the first available system CJK/Unicode font file for UI frameworks (e.g. `egui`).
+/// Returns `(font_bytes, ttc_collection_index)`.
+pub fn load_cjk_font_bytes() -> Option<(Vec<u8>, u32)> {
+    if let Ok(custom) = std::env::var("RUSTCRAFT_FONT") {
+        let p = PathBuf::from(custom);
+        if let Ok(bytes) = std::fs::read(&p) {
+            return Some((bytes, 0));
+        }
+    }
+    for &(path, index) in CJK_FONT_CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some((bytes, index));
+        }
+    }
+    None
 }
 
 fn load_first_available(candidates: &[(&str, u32)]) -> Option<Font> {
@@ -51,7 +84,6 @@ fn load_first_available(candidates: &[(&str, u32)]) -> Option<Font> {
 
 impl UnicodeFontEngine {
     fn load_system_font() -> Self {
-        // Honor explicit user font override first
         if let Ok(custom) = std::env::var("RUSTCRAFT_FONT") {
             let p = PathBuf::from(custom);
             if let Ok(bytes) = std::fs::read(&p) {
@@ -65,50 +97,30 @@ impl UnicodeFontEngine {
             }
         }
 
-        // 1. Preferred Latin / UI Sans: Google Sans -> PingFang -> Microsoft YaHei -> Inter -> Roboto / Segoe UI
         let latin_candidates: &[(&str, u32)] = &[
-            // Google Sans (Android / ChromeOS / Linux / macOS / Windows user-installed)
             ("/system/fonts/GoogleSans-Medium.ttf", 0),
             ("/system/fonts/GoogleSans-Regular.ttf", 0),
-            ("/usr/share/fonts/truetype/google-sans/GoogleSans-Medium.ttf", 0),
-            ("/usr/share/fonts/truetype/google-sans/GoogleSans-Regular.ttf", 0),
+            (
+                "/usr/share/fonts/truetype/google-sans/GoogleSans-Medium.ttf",
+                0,
+            ),
+            (
+                "/usr/share/fonts/truetype/google-sans/GoogleSans-Regular.ttf",
+                0,
+            ),
             ("/Library/Fonts/GoogleSans-Regular.ttf", 0),
             ("C:\\Windows\\Fonts\\GoogleSans-Regular.ttf", 0),
-            // macOS PingFang SC (苹方)
             ("/System/Library/Fonts/PingFang.ttc", 0),
             ("/System/Library/Fonts/Supplemental/PingFang.ttc", 0),
-            // Windows Microsoft YaHei (微软雅黑)
             ("C:\\Windows\\Fonts\\msyh.ttc", 0),
             ("C:\\Windows\\Fonts\\msyhl.ttc", 0),
-            // Linux / Cross-platform modern geometric sans (Inter / Roboto / Segoe UI)
             ("/usr/share/fonts/opentype/inter/Inter-Medium.otf", 0),
             ("/usr/share/fonts/opentype/inter/Inter-Regular.otf", 0),
             ("/system/fonts/Roboto-Regular.ttf", 0),
             ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
         ];
 
-        // 2. Preferred CJK Sans: PingFang SC (苹方) -> Microsoft YaHei (微软雅黑) -> Noto Sans CJK SC -> WenQuanYi
-        let cjk_candidates: &[(&str, u32)] = &[
-            // macOS PingFang SC (苹方)
-            ("/System/Library/Fonts/PingFang.ttc", 0),
-            ("/System/Library/Fonts/Supplemental/PingFang.ttc", 0),
-            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
-            // Windows Microsoft YaHei (微软雅黑)
-            ("C:\\Windows\\Fonts\\msyh.ttc", 0),
-            ("C:\\Windows\\Fonts\\msyhl.ttc", 0),
-            ("C:\\Windows\\Fonts\\simhei.ttf", 0),
-            // Linux / Android Noto Sans CJK SC (思源黑体 / Google Noto)
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
-            ("/system/fonts/NotoSansCJK-Regular.ttc", 2),
-            ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
-            // Linux fallbacks
-            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
-            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
-            ("/Library/Fonts/Arial Unicode.ttf", 0),
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
-        ];
+        let cjk_candidates = CJK_FONT_CANDIDATES;
 
         let latin_font = load_first_available(latin_candidates);
         let cjk_font = load_first_available(cjk_candidates);
@@ -124,36 +136,44 @@ impl UnicodeFontEngine {
         self.cjk_font.is_some() || self.latin_font.is_some()
     }
 
-    fn get_or_rasterize(&mut self, ch: char, px_size: u16) -> Option<&RasterGlyph> {
+    fn get_or_rasterize_rgba(&mut self, ch: char, px_size: u16) -> Option<RasterizedGlyphBitmap> {
         let key = (ch, px_size);
-        if !self.cache.contains_key(&key) {
-            // Use preferred Latin font (Google Sans / PingFang / YaHei / Inter) for ASCII,
-            // and preferred CJK font (PingFang / YaHei / Noto Sans CJK) for CJK & symbols.
-            let font = if ch.is_ascii() {
-                self.latin_font
-                    .as_ref()
-                    .filter(|f| f.lookup_glyph_index(ch) != 0)
-                    .or(self.cjk_font.as_ref())
-            } else {
-                self.cjk_font
-                    .as_ref()
-                    .filter(|f| f.lookup_glyph_index(ch) != 0)
-                    .or(self.latin_font.as_ref())
-            }?;
-            let (metrics, bitmap) = font.rasterize(ch, px_size as f32);
-            self.cache.insert(
-                key,
-                RasterGlyph {
-                    width: metrics.width,
-                    height: metrics.height,
-                    xmin: metrics.xmin,
-                    ymin: metrics.ymin,
-                    advance: metrics.advance_width,
-                    bitmap,
-                },
-            );
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(cached.clone());
         }
-        self.cache.get(&key)
+        let font = if ch.is_ascii() {
+            self.latin_font
+                .as_ref()
+                .filter(|f| f.lookup_glyph_index(ch) != 0)
+                .or(self.cjk_font.as_ref())
+        } else {
+            self.cjk_font
+                .as_ref()
+                .filter(|f| f.lookup_glyph_index(ch) != 0)
+                .or(self.latin_font.as_ref())
+        }?;
+        let (metrics, bitmap) = font.rasterize(ch, px_size as f32);
+        let mut rgba = Vec::with_capacity(metrics.width * metrics.height * 4);
+        for &cov in &bitmap {
+            // Crisp contrast curve keeps thin CJK strokes sharp on small HUD labels while preserving AA edges.
+            let a = if cov < 16 {
+                0
+            } else {
+                ((cov as u32 * 285) / 255).min(255) as u8
+            };
+            rgba.extend_from_slice(&[255, 255, 255, a]);
+        }
+        let out = RasterizedGlyphBitmap {
+            width: metrics.width as u32,
+            height: metrics.height as u32,
+            xmin: metrics.xmin,
+            ymin: metrics.ymin,
+            advance: metrics.advance_width,
+            raster_px: px_size,
+            rgba,
+        };
+        self.cache.insert(key, out.clone());
+        Some(out)
     }
 }
 
@@ -165,107 +185,16 @@ fn engine() -> &'static Mutex<UnicodeFontEngine> {
 
 /// Returns `true` if a system TrueType/OpenType Unicode font was loaded successfully.
 pub fn has_unicode_font() -> bool {
-    engine()
-        .lock()
-        .map(|e| e.has_any_font())
-        .unwrap_or(false)
+    engine().lock().map(|e| e.has_any_font()).unwrap_or(false)
 }
 
-const RASTER_PX: u16 = 16;
-
-/// Measures the NDC width of any UTF-8 string (including CJK + Minecraft `§` color codes).
-pub fn measure_unicode_width(text: &str, pixel_h: f32, aspect: f32) -> f32 {
-    let Ok(mut eng) = engine().lock() else {
-        return 0.0;
-    };
+/// On-demand `fontdue` rasterization of any Unicode/CJK glyph into an RGBA8 bitmap for the GPU Glyph Atlas.
+pub fn rasterize_glyph_rgba(ch: char) -> Option<RasterizedGlyphBitmap> {
+    let mut eng = engine().lock().ok()?;
     if !eng.has_any_font() {
-        return 0.0;
+        return None;
     }
-    let px_size = RASTER_PX;
-    let unit_y = (pixel_h * 9.0) / px_size as f32;
-    let unit_x = unit_y / aspect.max(0.5);
-
-    let mut total = 0.0f32;
-    let mut it = text.chars().peekable();
-    while let Some(ch) = it.next() {
-        if ch == '§' && it.peek().is_some() {
-            let _ = it.next();
-            continue;
-        }
-        if let Some(g) = eng.get_or_rasterize(ch, px_size) {
-            total += g.advance * unit_x;
-        } else {
-            total += (px_size as f32 * 0.55) * unit_x;
-        }
-    }
-    total
-}
-
-/// Draws crisp anti-aliased Unicode/CJK text directly into `out` (`HudVertex`),
-/// using quantized alpha run-length horizontal span merging for smooth edges & minimal GPU vertices.
-pub fn draw_unicode_left(
-    out: &mut Vec<HudVertex>,
-    text: &str,
-    mut x: f32,
-    cy: f32,
-    pixel_h: f32,
-    aspect: f32,
-    color: [f32; 4],
-) -> bool {
-    let Ok(mut eng) = engine().lock() else {
-        return false;
-    };
-    if !eng.has_any_font() {
-        return false;
-    }
-    let px_size = RASTER_PX;
-    let unit_y = (pixel_h * 9.0) / px_size as f32;
-    let unit_x = unit_y / aspect.max(0.5);
-    let baseline_y = cy - (px_size as f32 * 0.34) * unit_y;
-
-    let mut cur_color = color;
-    let mut it = text.chars().peekable();
-    while let Some(ch) = it.next() {
-        if ch == '§' {
-            if let Some(code) = it.next() {
-                if code.eq_ignore_ascii_case(&'r') {
-                    cur_color = color;
-                } else if let Some(col) = rc_proto::text::mc_color_from_code(code, color[3]) {
-                    cur_color = col;
-                }
-                continue;
-            }
-        }
-        if let Some(g) = eng.get_or_rasterize(ch, px_size) {
-            let gx = x + g.xmin as f32 * unit_x;
-            let top_y = baseline_y + (g.ymin + g.height as i32) as f32 * unit_y;
-
-            // Crisp Minecraft-style 1-bit sharp pixel threshold (zero blurry grey halo)
-            for ry in 0..g.height {
-                let row_off = ry * g.width;
-                let py1 = top_y - ry as f32 * unit_y;
-                let py0 = py1 - unit_y;
-                let mut rx = 0usize;
-                while rx < g.width {
-                    if g.bitmap[row_off + rx] >= 112 {
-                        let start = rx;
-                        while rx < g.width && g.bitmap[row_off + rx] >= 112 {
-                            rx += 1;
-                        }
-                        let px0 = gx + start as f32 * unit_x;
-                        let px1 = gx + rx as f32 * unit_x;
-                        push_rect(out, px0, py0, px1, py1, cur_color);
-                    } else {
-                        rx += 1;
-                    }
-                }
-            }
-            x += g.advance * unit_x;
-        } else {
-            x += (px_size as f32 * 0.55) * unit_x;
-        }
-    }
-    true
+    eng.get_or_rasterize_rgba(ch, UNICODE_RASTER_PX)
 }
 
 /// 1.20 Vanilla `unihex` glyph provider parser: decodes a single `<CODEPOINT>:<HEX_BITMAP>` line
@@ -297,13 +226,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unicode_cjk_glyphs_rasterize_cleanly() {
+    fn unicode_cjk_glyphs_rasterize_to_rgba_for_gpu_atlas() {
         if has_unicode_font() {
-            let mut verts = Vec::new();
-            let ok = draw_unicode_left(&mut verts, "单人游戏 / Options & 日本語", 0.0, 0.0, 0.005, 1.77, [1.0; 4]);
-            assert!(ok);
-            assert!(verts.len() > 60, "expected rasterized CJK/Latin glyph quads, got {}", verts.len());
-            assert!(measure_unicode_width("单人游戏", 0.005, 1.77) > 0.01);
+            let g = rasterize_glyph_rgba('中')
+                .or_else(|| rasterize_glyph_rgba('A'))
+                .expect("glyph");
+            assert!(g.width > 0 && g.height > 0);
+            assert_eq!(g.rgba.len(), (g.width * g.height * 4) as usize);
+            assert!(g.advance > 0.0);
         }
     }
 

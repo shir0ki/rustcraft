@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use rc_world::{blocks, BlockStateId, World};
+use rc_world::{BlockStateId, World, blocks};
 
 /// Dual-edition combat rules (Java 1.9+ cooldown vs Bedrock classic rapid-strike).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -56,7 +56,12 @@ impl CombatState {
     }
 
     /// Compute Vanilla melee damage, returning `(damage, is_crit, is_sweep)`.
-    pub fn strike(&mut self, base_damage: f32, falling_downward: bool, on_ground: bool) -> (f32, bool, bool) {
+    pub fn strike(
+        &mut self,
+        base_damage: f32,
+        falling_downward: bool,
+        on_ground: bool,
+    ) -> (f32, bool, bool) {
         self.strike_with_sprint(base_damage, falling_downward, on_ground, false)
     }
 
@@ -77,7 +82,8 @@ impl CombatState {
             CombatEdition::Bedrock => base_damage,
         };
         let is_crit = falling_downward && !on_ground && charge > 0.9;
-        let is_sweep = self.edition == CombatEdition::Java && on_ground && !sprinting && charge > 0.9;
+        let is_sweep =
+            self.edition == CombatEdition::Java && on_ground && !sprinting && charge > 0.9;
         let final_dmg = if is_crit { scaled * 1.5 } else { scaled };
         (final_dmg, is_crit, is_sweep)
     }
@@ -101,7 +107,11 @@ impl CombatState {
 
 /// 1.21 Tricky Trials Wind Charge burst knockback impulse (`None` if outside 3.0-block blast radius).
 /// Self-detonation applies Vanilla's vertical wind-jump boost (`+0.68` Y).
-pub fn wind_charge_burst_impulse(origin: [f64; 3], target: [f64; 3], is_self: bool) -> Option<[f64; 3]> {
+pub fn wind_charge_burst_impulse(
+    origin: [f64; 3],
+    target: [f64; 3],
+    is_self: bool,
+) -> Option<[f64; 3]> {
     let dx = target[0] - origin[0];
     let dy = target[1] - origin[1];
     let dz = target[2] - origin[2];
@@ -112,7 +122,11 @@ pub fn wind_charge_burst_impulse(origin: [f64; 3], target: [f64; 3], is_self: bo
     let falloff = (1.0 - dist / 3.0).clamp(0.15, 1.0);
     let horiz = dx.hypot(dz).max(0.001);
     let strength = if is_self { 0.45 } else { 0.95 } * falloff;
-    let vy = if is_self { 0.68 * falloff.max(0.65) } else { 0.42 * falloff };
+    let vy = if is_self {
+        0.68 * falloff.max(0.65)
+    } else {
+        0.42 * falloff
+    };
     Some([(dx / horiz) * strength, vy, (dz / horiz) * strength])
 }
 
@@ -202,7 +216,9 @@ impl SimpleMobBrain {
 }
 
 /// Vanilla Redstone 0..=15 signal solver + Repeater delay queue + 12-block Piston push check.
-#[deprecated(note = "Use `rc_world::redstone::RedstoneNetwork` for live world redstone propagation.")]
+#[deprecated(
+    note = "Use `rc_world::redstone::RedstoneNetwork` for live world redstone propagation."
+)]
 #[derive(Default, Clone, Debug)]
 pub struct RedstoneEngine {
     pub power: HashMap<[i32; 3], u8>,
@@ -220,7 +236,14 @@ impl RedstoneEngine {
             self.power.insert(pos, clamped);
             q.push_back((pos, clamped));
         }
-        const DIRS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+        const DIRS: [[i32; 3]; 6] = [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
         while let Some((pos, lvl)) = q.pop_front() {
             if lvl <= 1 {
                 continue;
@@ -334,7 +357,9 @@ impl RedstoneEngine {
             if b == BlockStateId::AIR {
                 return Some(count - 1);
             }
-            if Self::is_immovable_block(b) || Self::is_immovable_block_name(registry.get(b).name.as_ref()) {
+            if Self::is_immovable_block(b)
+                || Self::is_immovable_block_name(registry.get(b).name.as_ref())
+            {
                 return None;
             }
         }
@@ -429,6 +454,74 @@ impl RedstoneEngine {
     }
 }
 
+/// Vanilla fluid spread & push parameters (Water 7 blocks / 5 ticks, Lava 3 blocks / 30 ticks Overworld, 7 blocks / 10 ticks Nether).
+pub const WATER_FLOW_MAX_DISTANCE: u8 = 7;
+pub const LAVA_FLOW_MAX_DISTANCE_OVERWORLD: u8 = 3;
+pub const LAVA_FLOW_MAX_DISTANCE_NETHER: u8 = 7;
+pub const WATER_FLOW_TICK_DELAY: u8 = 5;
+pub const LAVA_FLOW_TICK_DELAY_OVERWORLD: u8 = 30;
+pub const LAVA_FLOW_TICK_DELAY_NETHER: u8 = 10;
+
+/// Canonical Vanilla fluid kind.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FluidKind {
+    Water,
+    Lava,
+}
+
+/// Dimension-aware Vanilla fluid spread distance, tick delay, level drop per block, and per-tick entity push scale.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FluidFlowParams {
+    pub max_spread_distance: u8,
+    pub level_drop_per_block: u8,
+    pub tick_delay: u8,
+    pub push_scale: f64,
+}
+
+/// Return exact Vanilla fluid flow & entity push parameters for `(kind, is_nether)`.
+#[inline]
+pub const fn fluid_flow_params(kind: FluidKind, is_nether: bool) -> FluidFlowParams {
+    match kind {
+        FluidKind::Water => FluidFlowParams {
+            max_spread_distance: WATER_FLOW_MAX_DISTANCE,
+            level_drop_per_block: 1,
+            tick_delay: WATER_FLOW_TICK_DELAY,
+            push_scale: crate::vanilla_physics::fluid_push_scale(false, is_nether),
+        },
+        FluidKind::Lava if is_nether => FluidFlowParams {
+            max_spread_distance: LAVA_FLOW_MAX_DISTANCE_NETHER,
+            level_drop_per_block: 1,
+            tick_delay: LAVA_FLOW_TICK_DELAY_NETHER,
+            push_scale: crate::vanilla_physics::fluid_push_scale(true, true),
+        },
+        FluidKind::Lava => FluidFlowParams {
+            max_spread_distance: LAVA_FLOW_MAX_DISTANCE_OVERWORLD,
+            level_drop_per_block: 2,
+            tick_delay: LAVA_FLOW_TICK_DELAY_OVERWORLD,
+            push_scale: crate::vanilla_physics::fluid_push_scale(true, false),
+        },
+    }
+}
+
+/// Vanilla landing fall-damage multiplier for special cushioning/bouncy blocks:
+/// - `slime_block` (not sneaking): `0.0` (no fall damage)
+/// - `honey_block` / `hay_block`: `0.2` (80% reduction)
+/// - `*_bed`: `0.5` (50% reduction)
+/// - Default: `1.0`
+#[inline]
+pub fn surface_fall_damage_scale(block_name: &str, sneaking: bool) -> f32 {
+    let short = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    if short == "slime_block" && !sneaking {
+        0.0
+    } else if short == "honey_block" || short == "hay_block" {
+        0.2
+    } else if short.ends_with("_bed") || short == "bed" {
+        0.5
+    } else {
+        1.0
+    }
+}
+
 /// Vanilla fluid mixing (`Water + Lava -> Obsidian / Cobblestone`) and falling block check (Sand/Gravel).
 pub fn fluid_mix_result(lava_is_source: bool) -> BlockStateId {
     if lava_is_source {
@@ -489,13 +582,19 @@ mod tests {
 
     #[test]
     fn java_vs_bedrock_combat_rules_differ_faithfully() {
-        let mut java = CombatState { edition: CombatEdition::Java, ..Default::default() };
+        let mut java = CombatState {
+            edition: CombatEdition::Java,
+            ..Default::default()
+        };
         let (first, crit, _) = java.strike(7.0, true, false);
         assert!(crit && (first - 10.5).abs() < 0.01);
         let (spam, _, _) = java.strike(7.0, false, true);
         assert!(spam < 2.0); // Java cooldown penalizes spam
 
-        let mut be = CombatState { edition: CombatEdition::Bedrock, ..Default::default() };
+        let mut be = CombatState {
+            edition: CombatEdition::Bedrock,
+            ..Default::default()
+        };
         let (s1, _, _) = be.strike(7.0, false, true);
         let (s2, _, _) = be.strike(7.0, false, true);
         assert!((s1 - 7.0).abs() < 0.01 && (s2 - 7.0).abs() < 0.01);
@@ -529,32 +628,56 @@ mod tests {
         for x in 1..=12 {
             w.set_block(x, 64, 0, blocks::STONE);
         }
-        assert_eq!(RedstoneEngine::can_piston_push(&w, [0, 64, 0], [1, 0, 0]), Some(12));
-        assert_eq!(RedstoneEngine::piston_push_blocks(&mut w, [0, 64, 0], [1, 0, 0]), Some(12));
+        assert_eq!(
+            RedstoneEngine::can_piston_push(&w, [0, 64, 0], [1, 0, 0]),
+            Some(12)
+        );
+        assert_eq!(
+            RedstoneEngine::piston_push_blocks(&mut w, [0, 64, 0], [1, 0, 0]),
+            Some(12)
+        );
         assert_eq!(w.get_block(1, 64, 0), BlockStateId::AIR);
         assert_eq!(w.get_block(13, 64, 0), blocks::STONE);
 
         w.set_block(1, 64, 0, blocks::STONE);
-        assert_eq!(RedstoneEngine::can_piston_push(&w, [0, 64, 0], [1, 0, 0]), None);
+        assert_eq!(
+            RedstoneEngine::can_piston_push(&w, [0, 64, 0], [1, 0, 0]),
+            None
+        );
 
         let mut w_obs = World::new();
         w_obs.set_block(1, 64, 0, blocks::STONE);
         w_obs.set_block(2, 64, 0, blocks::OBSIDIAN);
-        assert_eq!(RedstoneEngine::can_piston_push(&w_obs, [0, 64, 0], [1, 0, 0]), None);
-        assert!(RedstoneEngine::is_immovable_block_name("minecraft:crying_obsidian"));
-        assert!(RedstoneEngine::is_immovable_block_name("reinforced_deepslate"));
+        assert_eq!(
+            RedstoneEngine::can_piston_push(&w_obs, [0, 64, 0], [1, 0, 0]),
+            None
+        );
+        assert!(RedstoneEngine::is_immovable_block_name(
+            "minecraft:crying_obsidian"
+        ));
+        assert!(RedstoneEngine::is_immovable_block_name(
+            "reinforced_deepslate"
+        ));
         assert!(RedstoneEngine::is_immovable_block_name("bedrock"));
         assert!(!RedstoneEngine::is_immovable_block_name("stone"));
 
         let mut w_sticky = World::new();
         w_sticky.set_block(2, 64, 0, blocks::STONE);
-        assert!(RedstoneEngine::sticky_piston_retract(&mut w_sticky, [0, 64, 0], [1, 0, 0]));
+        assert!(RedstoneEngine::sticky_piston_retract(
+            &mut w_sticky,
+            [0, 64, 0],
+            [1, 0, 0]
+        ));
         assert_eq!(w_sticky.get_block(1, 64, 0), blocks::STONE);
         assert_eq!(w_sticky.get_block(2, 64, 0), BlockStateId::AIR);
 
         w_sticky.set_block(1, 64, 0, BlockStateId::AIR);
         w_sticky.set_block(2, 64, 0, blocks::OBSIDIAN);
-        assert!(!RedstoneEngine::sticky_piston_retract(&mut w_sticky, [0, 64, 0], [1, 0, 0]));
+        assert!(!RedstoneEngine::sticky_piston_retract(
+            &mut w_sticky,
+            [0, 64, 0],
+            [1, 0, 0]
+        ));
         assert_eq!(w_sticky.get_block(2, 64, 0), blocks::OBSIDIAN);
 
         assert!(is_gravity_block_name("sand"));
@@ -577,8 +700,39 @@ mod v70_combat_tests {
         assert!(smash1);
         assert!((dmg - 40.0).abs() < 1e-4);
 
-        let jump = wind_charge_burst_impulse([0.0, 64.0, 0.0], [0.2, 64.5, 0.0], true).expect("in radius");
+        let jump =
+            wind_charge_burst_impulse([0.0, 64.0, 0.0], [0.2, 64.5, 0.0], true).expect("in radius");
         assert!(jump[1] > 0.4);
         assert!(wind_charge_burst_impulse([0.0, 64.0, 0.0], [5.0, 64.0, 0.0], false).is_none());
+    }
+
+    #[test]
+    fn fluid_flow_params_and_fall_damage_scales_match_vanilla() {
+        let w = fluid_flow_params(FluidKind::Water, false);
+        assert_eq!(w.max_spread_distance, 7);
+        assert_eq!(w.tick_delay, 5);
+        assert!((w.push_scale - 0.014).abs() < 1e-12);
+
+        let lo = fluid_flow_params(FluidKind::Lava, false);
+        assert_eq!(lo.max_spread_distance, 3);
+        assert_eq!(lo.level_drop_per_block, 2);
+        assert_eq!(lo.tick_delay, 30);
+        assert!((lo.push_scale - 0.0023333333333333335).abs() < 1e-12);
+
+        let ln = fluid_flow_params(FluidKind::Lava, true);
+        assert_eq!(ln.max_spread_distance, 7);
+        assert_eq!(ln.tick_delay, 10);
+        assert!((ln.push_scale - 0.007).abs() < 1e-12);
+
+        assert_eq!(
+            surface_fall_damage_scale("minecraft:slime_block", false),
+            0.0
+        );
+        assert_eq!(
+            surface_fall_damage_scale("minecraft:slime_block", true),
+            1.0
+        );
+        assert!((surface_fall_damage_scale("minecraft:honey_block", false) - 0.2).abs() < 1e-6);
+        assert!((surface_fall_damage_scale("minecraft:red_bed", false) - 0.5).abs() < 1e-6);
     }
 }

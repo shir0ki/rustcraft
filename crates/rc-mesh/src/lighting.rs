@@ -8,6 +8,7 @@
 //! - [`compute_vertex_ao`], [`sample_smooth_vertex_light`], and [`QuadLightSamples::flip_diagonal`]
 //!   for artifact-free Vanilla smooth lighting & anisotropic AO quad triangulation.
 
+use rc_world::light::{MAX_LIGHT_LEVEL, PackedLight};
 use rc_world::{SectionPos, World};
 
 const PADDED_DIM: usize = 18;
@@ -48,7 +49,10 @@ pub struct UniformLightSampler {
 impl LightSampler for UniformLightSampler {
     #[inline]
     fn sample_light(&self, _x: i32, _y: i32, _z: i32) -> (u8, u8) {
-        (self.sky.min(15), self.block.min(15))
+        (
+            self.sky.min(MAX_LIGHT_LEVEL),
+            self.block.min(MAX_LIGHT_LEVEL),
+        )
     }
 }
 
@@ -73,7 +77,7 @@ impl PaddedLightCache {
                 let row_base = py * PADDED_SLICE + pz * PADDED_DIM;
                 for px in 0..PADDED_DIM {
                     let (sky, blk) = sampler.sample_light(base_x + px as i32, wy, wz);
-                    buf[row_base + px] = ((sky & 0x0F) << 4) | (blk & 0x0F);
+                    buf[row_base + px] = PackedLight::new(sky, blk).0;
                 }
             }
         }
@@ -83,8 +87,7 @@ impl PaddedLightCache {
     /// Read `(sky_light, block_light)` at padded coordinates `px, py, pz` in `0..18`.
     #[inline]
     pub fn get(&self, px: usize, py: usize, pz: usize) -> (u8, u8) {
-        let v = self.cells[padded_idx(px, py, pz)];
-        (v >> 4, v & 0x0F)
+        PackedLight(self.cells[padded_idx(px, py, pz)]).to_pair()
     }
 }
 
@@ -153,28 +156,29 @@ pub fn sample_smooth_vertex_light(
     min_block_emission: u8,
 ) -> VertexLightSample {
     let ao = compute_vertex_ao(side1_opaque, side2_opaque, corner_opaque);
-    let mut sky_sum = (center_light.0.min(15)) as u32;
-    let mut blk_sum = (center_light.1.min(15)) as u32;
+    let mut sky_sum = (center_light.0.min(MAX_LIGHT_LEVEL)) as u32;
+    let mut blk_sum = (center_light.1.min(MAX_LIGHT_LEVEL)) as u32;
     let mut count = 1u32;
 
     if !side1_opaque {
-        sky_sum += (side1_light.0.min(15)) as u32;
-        blk_sum += (side1_light.1.min(15)) as u32;
+        sky_sum += (side1_light.0.min(MAX_LIGHT_LEVEL)) as u32;
+        blk_sum += (side1_light.1.min(MAX_LIGHT_LEVEL)) as u32;
         count += 1;
     }
     if !side2_opaque {
-        sky_sum += (side2_light.0.min(15)) as u32;
-        blk_sum += (side2_light.1.min(15)) as u32;
+        sky_sum += (side2_light.0.min(MAX_LIGHT_LEVEL)) as u32;
+        blk_sum += (side2_light.1.min(MAX_LIGHT_LEVEL)) as u32;
         count += 1;
     }
     if !(side1_opaque && side2_opaque) && !corner_opaque {
-        sky_sum += (corner_light.0.min(15)) as u32;
-        blk_sum += (corner_light.1.min(15)) as u32;
+        sky_sum += (corner_light.0.min(MAX_LIGHT_LEVEL)) as u32;
+        blk_sum += (corner_light.1.min(MAX_LIGHT_LEVEL)) as u32;
         count += 1;
     }
 
-    let sky_light = ((sky_sum + count / 2) / count).min(15) as u8;
-    let block_light = (((blk_sum + count / 2) / count).min(15) as u8).max(min_block_emission.min(15));
+    let sky_light = ((sky_sum + count / 2) / count).min(MAX_LIGHT_LEVEL as u32) as u8;
+    let block_light = (((blk_sum + count / 2) / count).min(MAX_LIGHT_LEVEL as u32) as u8)
+        .max(min_block_emission.min(MAX_LIGHT_LEVEL));
     VertexLightSample {
         ao,
         sky_light,
@@ -201,46 +205,22 @@ mod tests {
     #[test]
     fn smooth_lighting_averages_open_neighbors_and_blocks_diagonal_leak() {
         // Open quad corner: average of (12, 0), (12, 4), (8, 4), (8, 8) -> sky=10, blk=4
-        let open = sample_smooth_vertex_light(
-            (12, 0),
-            false,
-            (12, 4),
-            false,
-            (8, 4),
-            false,
-            (8, 8),
-            0,
-        );
+        let open =
+            sample_smooth_vertex_light((12, 0), false, (12, 4), false, (8, 4), false, (8, 8), 0);
         assert_eq!(open.ao, 3);
         assert_eq!(open.sky_light, 10);
         assert_eq!(open.block_light, 4);
 
         // Diagonal leak blocked: both side1 and side2 opaque -> bright corner (15, 15) MUST NOT bleed in
-        let blocked = sample_smooth_vertex_light(
-            (2, 1),
-            true,
-            (15, 15),
-            true,
-            (15, 15),
-            false,
-            (15, 15),
-            0,
-        );
+        let blocked =
+            sample_smooth_vertex_light((2, 1), true, (15, 15), true, (15, 15), false, (15, 15), 0);
         assert_eq!(blocked.ao, 0);
         assert_eq!(blocked.sky_light, 2);
         assert_eq!(blocked.block_light, 1);
 
         // Emissive block floor respected
-        let emissive = sample_smooth_vertex_light(
-            (0, 0),
-            true,
-            (0, 0),
-            true,
-            (0, 0),
-            true,
-            (0, 0),
-            14,
-        );
+        let emissive =
+            sample_smooth_vertex_light((0, 0), true, (0, 0), true, (0, 0), true, (0, 0), 14);
         assert_eq!(emissive.block_light, 14);
     }
 
@@ -248,20 +228,52 @@ mod tests {
     fn anisotropic_ao_flips_quad_diagonal_consistently() {
         let normal = QuadLightSamples {
             corners: [
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
-                VertexLightSample { ao: 1, sky_light: 15, block_light: 0 },
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 1,
+                    sky_light: 15,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
             ],
         };
         assert!(!normal.flip_diagonal());
 
         let flipped = QuadLightSamples {
             corners: [
-                VertexLightSample { ao: 0, sky_light: 8, block_light: 0 },
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
-                VertexLightSample { ao: 3, sky_light: 15, block_light: 0 },
+                VertexLightSample {
+                    ao: 0,
+                    sky_light: 8,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
+                VertexLightSample {
+                    ao: 3,
+                    sky_light: 15,
+                    block_light: 0,
+                },
             ],
         };
         assert!(flipped.flip_diagonal());
@@ -279,9 +291,9 @@ mod tests {
         assert_eq!(stats.solid_quads, 6);
         assert_eq!(mesh.vertices.len(), 24);
         for v in &mesh.vertices {
-            let blk = (v.word1 >> 19) & 0x0F;
-            let sky = (v.word1 >> 23) & 0x0F;
-            let ao = (v.word0 >> 18) & 0x03;
+            let blk = v.block_light() as u32;
+            let sky = v.sky_light() as u32;
+            let ao = v.ao();
             assert_eq!(sky, 9);
             assert_eq!(blk, 12);
             assert_eq!(ao, 3);

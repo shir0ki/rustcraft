@@ -3,9 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::block_model::{
-    BlockFace, RawBlockModel, ResolvedBlockModel, resolve_block_model_chain,
-};
+use crate::block_model::{BlockFace, RawBlockModel, ResolvedBlockModel, resolve_block_model_chain};
 use crate::non_cube::{MeshQuad, TexturedModelQuad};
 
 const MAX_JSON_DEPTH: usize = 32;
@@ -97,6 +95,34 @@ impl BlockStateDefinition {
         Ok(map)
     }
 
+    /// For `Variants`, return the matching slice of [`WeightedModelEntry`] candidates without collapsing weights.
+    pub fn matching_variant_entries(
+        &self,
+        props: &BTreeMap<String, String>,
+    ) -> Option<&[WeightedModelEntry]> {
+        let Self::Variants(variants) = self else {
+            return None;
+        };
+        let mut exact: Option<&[WeightedModelEntry]> = None;
+        let mut best_subset: Option<(usize, &[WeightedModelEntry])> = None;
+        let mut wildcard: Option<&[WeightedModelEntry]> = None;
+
+        for (cond, entries) in variants {
+            if cond.is_empty() {
+                wildcard = Some(entries.as_slice());
+            } else if cond == props {
+                exact = Some(entries.as_slice());
+                break;
+            } else if cond.iter().all(|(k, v)| props.get(k) == Some(v)) {
+                let specificity = cond.len();
+                if best_subset.is_none_or(|(best_len, _)| specificity > best_len) {
+                    best_subset = Some((specificity, entries.as_slice()));
+                }
+            }
+        }
+        exact.or_else(|| best_subset.map(|(_, e)| e)).or(wildcard)
+    }
+
     /// Select all applicable [`AppliedModelRef`] entries for block properties `props` at world
     /// coordinate `pos = [x, y, z]`. Weighted variants are chosen deterministically from `pos`.
     pub fn select_models(
@@ -121,7 +147,7 @@ impl BlockStateDefinition {
                         break;
                     } else if cond.iter().all(|(k, v)| props.get(k) == Some(v)) {
                         let specificity = cond.len();
-                        if best_subset.map_or(true, |(best_len, _)| specificity > best_len) {
+                        if best_subset.is_none_or(|(best_len, _)| specificity > best_len) {
                             best_subset = Some((specificity, entries.as_slice()));
                         }
                     }
@@ -160,10 +186,12 @@ impl BlockStateDefinition {
 /// Deterministic coordinate hash matching Vanilla's flicker-free weighted variant selection.
 #[inline]
 pub fn hash_block_pos(x: i32, y: i32, z: i32) -> u64 {
-    let mut h = (x as i64).wrapping_mul(3_129_871)
-        ^ ((z as i64).wrapping_mul(116_129_781))
-        ^ (y as i64);
-    h = h.wrapping_mul(h).wrapping_mul(42_317_861).wrapping_add(h.wrapping_mul(11));
+    let mut h =
+        (x as i64).wrapping_mul(3_129_871) ^ ((z as i64).wrapping_mul(116_129_781)) ^ (y as i64);
+    h = h
+        .wrapping_mul(h)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(h.wrapping_mul(11));
     let mut u = (h as u64) >> 16;
     // SplitMix64 finalizer for uniform distribution across small coordinates
     u ^= u >> 30;
@@ -251,7 +279,9 @@ fn snap_quarter_turn(deg: f64) -> Result<u16, String> {
     let norm = deg.rem_euclid(360.0).round() as u16 % 360;
     match norm {
         0 | 90 | 180 | 270 => Ok(norm),
-        _ => Err(format!("blockstate rotation must be a multiple of 90°, got {deg}")),
+        _ => Err(format!(
+            "blockstate rotation must be a multiple of 90°, got {deg}"
+        )),
     }
 }
 
@@ -266,11 +296,17 @@ fn parse_single_weighted_model(val: &JsonVal) -> Result<WeightedModelEntry, Stri
         .ok_or_else(|| "model entry missing non-empty 'model' string".to_owned())?
         .to_owned();
     let rot_x = match obj.get("x") {
-        Some(v) => snap_quarter_turn(v.as_f64().ok_or_else(|| "'x' must be a number".to_owned())?)?,
+        Some(v) => snap_quarter_turn(
+            v.as_f64()
+                .ok_or_else(|| "'x' must be a number".to_owned())?,
+        )?,
         None => 0,
     };
     let rot_y = match obj.get("y") {
-        Some(v) => snap_quarter_turn(v.as_f64().ok_or_else(|| "'y' must be a number".to_owned())?)?,
+        Some(v) => snap_quarter_turn(
+            v.as_f64()
+                .ok_or_else(|| "'y' must be a number".to_owned())?,
+        )?,
         None => 0,
     };
     let uvlock = match obj.get("uvlock") {
@@ -281,7 +317,9 @@ fn parse_single_weighted_model(val: &JsonVal) -> Result<WeightedModelEntry, Stri
     };
     let weight = match obj.get("weight") {
         Some(v) => {
-            let f = v.as_f64().ok_or_else(|| "'weight' must be a number".to_owned())?;
+            let f = v
+                .as_f64()
+                .ok_or_else(|| "'weight' must be a number".to_owned())?;
             if !f.is_finite() || f < 1.0 {
                 return Err(format!("'weight' must be >= 1, got {f}"));
             }
@@ -355,10 +393,7 @@ fn parse_multipart_condition(val: &JsonVal, depth: usize) -> Result<MultipartCon
             JsonVal::Str(s) => s.clone(),
             JsonVal::Bool(b) => b.to_string(),
             JsonVal::Num(n) => {
-                if n.fract() == 0.0
-                    && *n >= i64::MIN as f64
-                    && *n < 9_223_372_036_854_775_808.0
-                {
+                if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < 9_223_372_036_854_775_808.0 {
                     format!("{}", *n as i64)
                 } else {
                     n.to_string()
@@ -380,10 +415,17 @@ fn parse_multipart_condition(val: &JsonVal, depth: usize) -> Result<MultipartCon
     if !map.is_empty() {
         clauses.push(MultipartCondition::MatchAll(map));
     }
-    match clauses.len() {
-        0 => Ok(MultipartCondition::MatchAll(BTreeMap::new())),
-        1 => Ok(clauses.into_iter().next().unwrap()),
-        _ => Ok(MultipartCondition::And(clauses)),
+    let mut iter = clauses.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => Ok(MultipartCondition::MatchAll(BTreeMap::new())),
+        (Some(single), None) => Ok(single),
+        (Some(first), Some(second)) => {
+            let mut all = Vec::with_capacity(2 + iter.len());
+            all.push(first);
+            all.push(second);
+            all.extend(iter);
+            Ok(MultipartCondition::And(all))
+        }
     }
 }
 
@@ -558,9 +600,33 @@ fn build_model_quads_xy<F>(
                 uvs,
                 cullface: mapped_cull,
                 texture: face.texture.clone(),
+                tint_index: face.tintindex,
+                ambient_occlusion: model.ambient_occlusion,
             });
         }
     }
+}
+
+/// Bake a single already-resolved [`ResolvedBlockModel`] with blockstate `rot_x`/`rot_y`/`uvlock`
+/// into local `[0..1]^3` [`TexturedModelQuad`]s (without pre-culling so `cullface` is preserved).
+pub fn bake_applied_model_quads<T>(
+    model: &ResolvedBlockModel,
+    mref: &AppliedModelRef,
+    tile_lookup: &mut T,
+    out: &mut Vec<TexturedModelQuad>,
+) where
+    T: FnMut(&str) -> u32,
+{
+    build_model_quads_xy(
+        model,
+        [0.0, 0.0, 0.0],
+        mref.rot_x,
+        mref.rot_y,
+        mref.uvlock,
+        [false; 6],
+        tile_lookup,
+        out,
+    );
 }
 
 /// Resolve a Vanilla `BlockStateDefinition` for `props` at `block_pos`, loading each selected
@@ -679,7 +745,9 @@ impl<'a> JsonParser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
         match b {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -745,7 +813,9 @@ impl<'a> JsonParser<'a> {
                     _ => return Err(format!("unknown JSON escape '\\{}'", esc as char)),
                 }
             } else if b < 0x20 {
-                return Err(format!("unescaped control character 0x{b:02x} in JSON string"));
+                return Err(format!(
+                    "unescaped control character 0x{b:02x} in JSON string"
+                ));
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
@@ -867,8 +937,9 @@ mod tests {
         }"#;
         let def = parse_blockstate_json(stairs_json).expect("valid stairs blockstate");
         // Query with properties in completely different order
-        let props = BlockStateDefinition::parse_property_pairs("shape=straight,half=bottom,facing=north")
-            .expect("valid props");
+        let props =
+            BlockStateDefinition::parse_property_pairs("shape=straight,half=bottom,facing=north")
+                .expect("valid props");
         let models = def.select_models(&props, [10, 64, -5]);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].model, "minecraft:block/oak_stairs");
@@ -897,7 +968,10 @@ mod tests {
             let m = grass_def.select_models(&empty, [x, 64, x * 3]);
             seen_rots.insert(m[0].rot_y);
         }
-        assert!(seen_rots.len() >= 3, "expected weighted selection to vary across coordinates");
+        assert!(
+            seen_rots.len() >= 3,
+            "expected weighted selection to vary across coordinates"
+        );
     }
 
     #[test]
@@ -923,19 +997,24 @@ mod tests {
             ]
         }"#;
         let def = parse_blockstate_json(wall_json).expect("valid multipart");
-        let props = BlockStateDefinition::parse_property_pairs("east=tall,west=low,up=true,north=none")
-            .expect("valid props");
+        let props =
+            BlockStateDefinition::parse_property_pairs("east=tall,west=low,up=true,north=none")
+                .expect("valid props");
         let models = def.select_models(&props, [0, 64, 0]);
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].model, "minecraft:block/cobblestone_wall_post");
         assert_eq!(models[1].model, "minecraft:block/cobblestone_wall_side");
         assert_eq!(models[1].rot_y, 90);
-        assert_eq!(models[2].model, "minecraft:block/cobblestone_wall_side_tall");
+        assert_eq!(
+            models[2].model,
+            "minecraft:block/cobblestone_wall_side_tall"
+        );
         assert_eq!(models[2].rot_y, 270);
 
         // When up=false and north=none, the 3rd case must NOT match
-        let props2 = BlockStateDefinition::parse_property_pairs("east=none,west=low,up=false,north=none")
-            .expect("valid props");
+        let props2 =
+            BlockStateDefinition::parse_property_pairs("east=none,west=low,up=false,north=none")
+                .expect("valid props");
         let models2 = def.select_models(&props2, [0, 64, 0]);
         assert_eq!(models2.len(), 1);
         assert_eq!(models2[0].model, "minecraft:block/cobblestone_wall_post");
@@ -977,7 +1056,10 @@ mod tests {
         );
         assert_eq!(quads_z.len(), 2);
         // Up face rotated by x=90 becomes North (cullface = North, normal = [0, 0, -1])
-        let top_q = quads_z.iter().find(|q| q.texture == "minecraft:block/oak_log_top").unwrap();
+        let top_q = quads_z
+            .iter()
+            .find(|q| q.texture == "minecraft:block/oak_log_top")
+            .unwrap();
         assert_eq!(top_q.cullface, Some(BlockFace::North));
         assert!((top_q.quad.normal[2] + 1.0).abs() < 1e-5);
 
@@ -991,7 +1073,10 @@ mod tests {
             |id| (id == "minecraft:block/oak_log").then(|| raw_model.clone()),
             |_| 7,
         );
-        let top_x = quads_x.iter().find(|q| q.texture == "minecraft:block/oak_log_top").unwrap();
+        let top_x = quads_x
+            .iter()
+            .find(|q| q.texture == "minecraft:block/oak_log_top")
+            .unwrap();
         // Up -> x=90 -> North -> y=90 -> East
         assert_eq!(top_x.cullface, Some(BlockFace::East));
         assert!((top_x.quad.normal[0] - 1.0).abs() < 1e-5);
@@ -1004,8 +1089,12 @@ mod tests {
         assert!(parse_blockstate_json("").is_err());
         assert!(parse_blockstate_json("{\"unknown\": {}}").is_err());
         assert!(parse_blockstate_json("{\"variants\": {\"badkey\": {\"model\": \"a\"}}}").is_err());
-        assert!(parse_blockstate_json("{\"variants\": {\"\": {\"model\": \"a\", \"y\": 45}}}").is_err());
+        assert!(
+            parse_blockstate_json("{\"variants\": {\"\": {\"model\": \"a\", \"y\": 45}}}").is_err()
+        );
         assert!(parse_blockstate_json("{\"variants\": {\"\": []}}").is_err());
-        assert!(parse_blockstate_json("{\"multipart\": [{\"when\": {\"east\": \"low\"}}]}").is_err());
+        assert!(
+            parse_blockstate_json("{\"multipart\": [{\"when\": {\"east\": \"low\"}}]}").is_err()
+        );
     }
 }

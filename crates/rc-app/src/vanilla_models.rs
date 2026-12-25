@@ -175,16 +175,44 @@ impl FirstPersonArmState {
         let rw = 0.28 * s;
         let rh = 0.42;
         // Forearm skin
-        push_rect(verts, rx0 + 0.05 * s, ry0, rx0 + rw, ry0 + rh * 0.62, [0.82, 0.64, 0.50, 0.96]);
+        push_rect(
+            verts,
+            rx0 + 0.05 * s,
+            ry0,
+            rx0 + rw,
+            ry0 + rh * 0.62,
+            [0.82, 0.64, 0.50, 0.96],
+        );
         // Held item / tool head
-        push_rect(verts, rx0, ry0 + rh * 0.45, rx0 + rw * 0.85, ry0 + rh, held_color);
+        push_rect(
+            verts,
+            rx0,
+            ry0 + rh * 0.45,
+            rx0 + rw * 0.85,
+            ry0 + rh,
+            held_color,
+        );
 
         // Java-exclusive off-hand shield/item silhouette on bottom-left when blocking or equipped
         if show_java_offhand && self.shield_blocking {
             let lx0 = -0.88 - bob_x;
             let ly0 = -0.82 - bob_y;
-            push_rect(verts, lx0, ly0, lx0 + 0.24 * s, ly0 + 0.46, [0.46, 0.34, 0.20, 0.94]);
-            push_rect(verts, lx0 + 0.02 * s, ly0 + 0.04, lx0 + 0.22 * s, ly0 + 0.42, [0.68, 0.70, 0.74, 0.96]);
+            push_rect(
+                verts,
+                lx0,
+                ly0,
+                lx0 + 0.24 * s,
+                ly0 + 0.46,
+                [0.46, 0.34, 0.20, 0.94],
+            );
+            push_rect(
+                verts,
+                lx0 + 0.02 * s,
+                ly0 + 0.04,
+                lx0 + 0.22 * s,
+                ly0 + 0.42,
+                [0.68, 0.70, 0.74, 0.96],
+            );
         }
     }
 }
@@ -221,11 +249,15 @@ impl SpectatorState {
     }
 }
 
-
 /// Exact Mojang 64x64 skin/entity sheet UV box unwrapper (`[+X, -X, +Y, -Y, +Z, -Z]`).
 pub fn moj_box_uv_64(u: u32, v: u32, w: u32, h: u32, d: u32) -> [[f32; 4]; 6] {
     let f = |px: u32, py: u32, pw: u32, ph: u32| -> [f32; 4] {
-        [px as f32 / 64.0, py as f32 / 64.0, (px + pw) as f32 / 64.0, (py + ph) as f32 / 64.0]
+        [
+            px as f32 / 64.0,
+            py as f32 / 64.0,
+            (px + pw) as f32 / 64.0,
+            (py + ph) as f32 / 64.0,
+        ]
     };
     [
         f(u + d + w, v + d, d, h),

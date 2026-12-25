@@ -9,11 +9,21 @@
 
 use std::path::Path;
 
+/// Mojang player chat signing certificate attached to an online session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MojangChatCert {
+    pub private_key_pem: String,
+    pub public_key_pem: String,
+    pub public_key_signature_v2: String,
+    pub expires_at_unix: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MojangSessionConfig {
     pub username: String,
     pub profile_uuid: String,
     pub access_token: String,
+    pub chat_cert: Option<MojangChatCert>,
 }
 
 impl MojangSessionConfig {
@@ -36,6 +46,7 @@ impl MojangSessionConfig {
                     username,
                     profile_uuid: uuid,
                     access_token: token,
+                    chat_cert: None,
                 });
             }
         }
@@ -48,12 +59,13 @@ impl MojangSessionConfig {
         if token.is_empty() || uuid.len() != 32 {
             return None;
         }
-        let username = extract_json_string_field(&raw, "username")
-            .unwrap_or_else(|| "Player".to_owned());
+        let username =
+            extract_json_string_field(&raw, "username").unwrap_or_else(|| "Player".to_owned());
         Some(Self {
             username,
             profile_uuid: uuid,
             access_token: token,
+            chat_cert: None,
         })
     }
 
@@ -151,13 +163,108 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Extract the `SKIN.url` field from a Base64-encoded Mojang `textures` property value.
-pub fn extract_skin_url_from_textures_b64(b64_value: &str) -> Option<String> {
+/// Decoded Mojang `textures` profile property payload (SSRF-hardened).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlayerTexturesPayload {
+    pub skin_url: Option<String>,
+    pub is_slim: bool,
+    pub cape_url: Option<String>,
+}
+
+/// Strictly validate that a Mojang texture URL only points to `textures.minecraft.net`
+/// over `http://` or `https://` without userinfo (`@`) to prevent SSRF attacks.
+pub fn is_allowed_mojang_texture_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("textures.minecraft.net")
+}
+
+/// Extract a balanced JSON object slice `{ ... }` starting from the first `{` in `s`.
+fn extract_json_object_slice(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in s[start..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&s[start..=start + idx]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Extract `SKIN.url`, `SKIN.metadata.model == "slim"`, and `CAPE.url` from a Base64-encoded
+/// Mojang `textures` property value, enforcing the `textures.minecraft.net` host allowlist.
+pub fn extract_textures_from_b64(b64_value: &str) -> Option<PlayerTexturesPayload> {
     let bytes = base64_decode(b64_value)?;
     let json = std::str::from_utf8(&bytes).ok()?;
-    let skin_idx = json.find("\"SKIN\"")?;
-    let tail = &json[skin_idx..];
-    extract_json_string_field(tail, "url")
+    let mut payload = PlayerTexturesPayload::default();
+
+    if let Some(skin_idx) = json.find("\"SKIN\"") {
+        let skin_obj =
+            extract_json_object_slice(&json[skin_idx + 6..]).unwrap_or(&json[skin_idx..]);
+        if let Some(url) = extract_json_string_field(skin_obj, "url") {
+            if is_allowed_mojang_texture_url(&url) {
+                payload.skin_url = Some(url);
+            }
+        }
+        if let Some(meta_idx) = skin_obj.find("\"metadata\"") {
+            let meta_obj = extract_json_object_slice(&skin_obj[meta_idx + 10..])
+                .unwrap_or(&skin_obj[meta_idx..]);
+            if let Some(model) = extract_json_string_field(meta_obj, "model") {
+                payload.is_slim = model.eq_ignore_ascii_case("slim");
+            }
+        }
+    }
+
+    if let Some(cape_idx) = json.find("\"CAPE\"") {
+        let cape_obj =
+            extract_json_object_slice(&json[cape_idx + 6..]).unwrap_or(&json[cape_idx..]);
+        if let Some(url) = extract_json_string_field(cape_obj, "url") {
+            if is_allowed_mojang_texture_url(&url) {
+                payload.cape_url = Some(url);
+            }
+        }
+    }
+
+    if payload.skin_url.is_some() || payload.cape_url.is_some() {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+/// Extract the `SKIN.url` field from a Base64-encoded Mojang `textures` property value.
+pub fn extract_skin_url_from_textures_b64(b64_value: &str) -> Option<String> {
+    extract_textures_from_b64(b64_value).and_then(|p| p.skin_url)
 }
 
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
@@ -198,7 +305,6 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-
 /// Interactive Microsoft OAuth2 Device Code prompt shown to the user for official login.
 #[derive(Clone, Debug)]
 pub struct DeviceCodePrompt {
@@ -223,12 +329,36 @@ impl MojangSessionConfig {
         std::fs::write(path, body).map_err(|e| format!("write account.json failed: {e}"))
     }
 
+    /// Resolve the Microsoft OAuth2 Client ID from runtime `RUSTCRAFT_MS_CLIENT_ID`
+    /// or compile-time `option_env!("RUSTCRAFT_MS_CLIENT_ID")`.
+    pub fn configured_ms_client_id() -> Result<String, String> {
+        std::env::var("RUSTCRAFT_MS_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                option_env!("RUSTCRAFT_MS_CLIENT_ID")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                "未配置 Microsoft OAuth Client ID，请设置环境变量 RUSTCRAFT_MS_CLIENT_ID".to_owned()
+            })
+    }
+
     /// Start the standard Microsoft OAuth2 Device Code flow (no password ever enters the client).
     /// Requires a configured `client_id` (via `RUSTCRAFT_MS_CLIENT_ID` or passed explicitly).
     pub fn start_device_code_flow(client_id: &str) -> Result<DeviceCodePrompt, String> {
+        let client_id = client_id.trim();
+        if client_id.is_empty() {
+            return Err(
+                "未配置 Microsoft OAuth Client ID，请设置环境变量 RUSTCRAFT_MS_CLIENT_ID"
+                    .to_owned(),
+            );
+        }
         let form = format!(
             "client_id={}&scope=XboxLive.signin%20offline_access",
-            client_id.trim()
+            client_id
         );
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -260,7 +390,10 @@ impl MojangSessionConfig {
             .wait_with_output()
             .map_err(|e| format!("devicecode curl wait failed: {e}"))?;
         if !out.status.success() {
-            return Err(format!("devicecode rejected: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "devicecode rejected: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         let json = String::from_utf8_lossy(&out.stdout);
         let user_code = extract_json_string_field(&json, "user_code")
@@ -284,7 +417,11 @@ impl MojangSessionConfig {
             "{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"d={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
             json_escape(ms_access_token)
         );
-        let xbl_resp = curl_post_json("https://user.auth.xboxlive.com/user/authenticate", &xbl_body, None)?;
+        let xbl_resp = curl_post_json(
+            "https://user.auth.xboxlive.com/user/authenticate",
+            &xbl_body,
+            None,
+        )?;
         let xbl_token = extract_json_string_field(&xbl_resp, "Token")
             .ok_or_else(|| "missing Xbox Live Token".to_owned())?;
         let uhs = extract_json_string_field(&xbl_resp, "uhs")
@@ -295,7 +432,11 @@ impl MojangSessionConfig {
             "{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},\"RelyingParty\":\"rp://api.minecraftservices.com/\",\"TokenType\":\"JWT\"}}",
             json_escape(&xbl_token)
         );
-        let xsts_resp = curl_post_json("https://xsts.auth.xboxlive.com/xsts/authorize", &xsts_body, None)?;
+        let xsts_resp = curl_post_json(
+            "https://xsts.auth.xboxlive.com/xsts/authorize",
+            &xsts_body,
+            None,
+        )?;
         let xsts_token = extract_json_string_field(&xsts_resp, "Token")
             .ok_or_else(|| "missing XSTS Token".to_owned())?;
 
@@ -305,7 +446,11 @@ impl MojangSessionConfig {
             json_escape(&uhs),
             json_escape(&xsts_token)
         );
-        let mc_resp = curl_post_json("https://api.minecraftservices.com/authentication/login_with_xbox", &mc_body, None)?;
+        let mc_resp = curl_post_json(
+            "https://api.minecraftservices.com/authentication/login_with_xbox",
+            &mc_body,
+            None,
+        )?;
         let access_token = extract_json_string_field(&mc_resp, "access_token")
             .ok_or_else(|| "missing Minecraft access_token".to_owned())?;
 
@@ -337,17 +482,20 @@ impl MojangSessionConfig {
             .wait_with_output()
             .map_err(|e| format!("profile curl wait failed: {e}"))?;
         if !prof_out.status.success() {
-            return Err("Minecraft profile fetch failed (account may not own Java Edition)".to_owned());
+            return Err(
+                "Minecraft profile fetch failed (account may not own Java Edition)".to_owned(),
+            );
         }
         let prof_json = String::from_utf8_lossy(&prof_out.stdout);
         let profile_uuid = extract_json_string_field(&prof_json, "id")
             .ok_or_else(|| "missing profile id".to_owned())?;
-        let username = extract_json_string_field(&prof_json, "name")
-            .unwrap_or_else(|| "Player".to_owned());
+        let username =
+            extract_json_string_field(&prof_json, "name").unwrap_or_else(|| "Player".to_owned());
         Ok(Self {
             username,
             profile_uuid,
             access_token,
+            chat_cert: None,
         })
     }
 }
@@ -412,7 +560,10 @@ fn curl_post_json(url: &str, body: &str, bearer: Option<&str>) -> Result<String,
         .wait_with_output()
         .map_err(|e| format!("curl {url} wait failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("HTTP error from {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "HTTP error from {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -435,10 +586,46 @@ mod tests {
             username: "Steve".to_owned(),
             profile_uuid: "0123456789abcdef0123456789abcdef".to_owned(),
             access_token: "tok_xyz".to_owned(),
+            chat_cert: None,
         };
         let body = cfg.join_request_json("-7c9d5b0044c1308c9a4d0745c2c5ed0859c62c0");
         assert!(body.contains("\"accessToken\":\"tok_xyz\""));
         assert!(body.contains("\"selectedProfile\":\"0123456789abcdef0123456789abcdef\""));
         assert!(body.contains("\"serverId\":\"-7c9d5b0044c1308c9a4d0745c2c5ed0859c62c0\""));
+    }
+
+    #[test]
+    fn textures_b64_extracts_slim_cape_and_blocks_ssrf() {
+        assert!(is_allowed_mojang_texture_url(
+            "https://textures.minecraft.net/texture/abc"
+        ));
+        assert!(is_allowed_mojang_texture_url(
+            "http://textures.minecraft.net/texture/abc"
+        ));
+        assert!(!is_allowed_mojang_texture_url(
+            "https://evil.example.com/texture/abc"
+        ));
+        assert!(!is_allowed_mojang_texture_url(
+            "http://textures.minecraft.net@127.0.0.1/x"
+        ));
+        assert!(!is_allowed_mojang_texture_url("file:///etc/passwd"));
+
+        use base64::Engine;
+        let good_json = r#"{"textures":{"SKIN":{"url":"https://textures.minecraft.net/texture/skin1","metadata":{"model":"slim"}},"CAPE":{"url":"https://textures.minecraft.net/texture/cape1"}}}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(good_json);
+        let parsed = extract_textures_from_b64(&b64).expect("parsed textures");
+        assert_eq!(
+            parsed.skin_url.as_deref(),
+            Some("https://textures.minecraft.net/texture/skin1")
+        );
+        assert!(parsed.is_slim);
+        assert_eq!(
+            parsed.cape_url.as_deref(),
+            Some("https://textures.minecraft.net/texture/cape1")
+        );
+
+        let evil_json = r#"{"textures":{"SKIN":{"url":"http://127.0.0.1:8080/internal"}}}"#;
+        let evil_b64 = base64::engine::general_purpose::STANDARD.encode(evil_json);
+        assert!(extract_textures_from_b64(&evil_b64).is_none());
     }
 }

@@ -8,35 +8,104 @@ use super::types::{
     LineVertex, OffhandRenderInfo,
 };
 
-pub(super) fn build_outline_lines(blk: [i32; 3], aabb: [f32; 6]) -> [LineVertex; 24] {
-    let eps = 0.004;
-    build_box_lines(
-        blk[0] as f32 + aabb[0] - eps,
-        blk[1] as f32 + aabb[1] - eps,
-        blk[2] as f32 + aabb[2] - eps,
-        blk[0] as f32 + aabb[3] + eps,
-        blk[1] as f32 + aabb[4] + eps,
-        blk[2] as f32 + aabb[5] + eps,
-    )
+pub(super) fn append_voxel_outline_lines(
+    out: &mut Vec<LineVertex>,
+    blk: [i32; 3],
+    boxes: &[[f32; 6]],
+) {
+    let eps = 0.0025;
+    let start_idx = out.len();
+    for aabb in boxes {
+        let segs = build_box_lines(
+            blk[0] as f32 + aabb[0] - eps,
+            blk[1] as f32 + aabb[1] - eps,
+            blk[2] as f32 + aabb[2] - eps,
+            blk[0] as f32 + aabb[3] + eps,
+            blk[1] as f32 + aabb[4] + eps,
+            blk[2] as f32 + aabb[5] + eps,
+        );
+        for pair in segs.chunks_exact(2) {
+            let a = pair[0].pos;
+            let b = pair[1].pos;
+            // Deduplicate identical edges shared by adjacent sub-boxes in multi-box VoxelShapes
+            let dup = out[start_idx..].chunks_exact(2).any(|prev| {
+                let p0 = prev[0].pos;
+                let p1 = prev[1].pos;
+                let eq = |u: [f32; 3], v: [f32; 3]| {
+                    (u[0] - v[0]).abs() < 1e-4
+                        && (u[1] - v[1]).abs() < 1e-4
+                        && (u[2] - v[2]).abs() < 1e-4
+                };
+                (eq(p0, a) && eq(p1, b)) || (eq(p0, b) && eq(p1, a))
+            });
+            if !dup {
+                out.push(pair[0]);
+                out.push(pair[1]);
+            }
+        }
+    }
 }
 
-pub(super) fn build_box_lines(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> [LineVertex; 24] {
-    let v = |x, y, z| LineVertex { pos: [x, y, z] };
+pub(super) fn build_box_lines(
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+) -> [LineVertex; 24] {
+    let v = |x, y, z| LineVertex {
+        pos: [x, y, z],
+        color: [0.0, 0.0, 0.0, 0.58],
+    };
     [
-        v(x0, y0, z0), v(x1, y0, z0), v(x1, y0, z0), v(x1, y0, z1),
-        v(x1, y0, z1), v(x0, y0, z1), v(x0, y0, z1), v(x0, y0, z0),
-        v(x0, y1, z0), v(x1, y1, z0), v(x1, y1, z0), v(x1, y1, z1),
-        v(x1, y1, z1), v(x0, y1, z1), v(x0, y1, z1), v(x0, y1, z0),
-        v(x0, y0, z0), v(x0, y1, z0), v(x1, y0, z0), v(x1, y1, z0),
-        v(x1, y0, z1), v(x1, y1, z1), v(x0, y0, z1), v(x0, y1, z1),
+        v(x0, y0, z0),
+        v(x1, y0, z0),
+        v(x1, y0, z0),
+        v(x1, y0, z1),
+        v(x1, y0, z1),
+        v(x0, y0, z1),
+        v(x0, y0, z1),
+        v(x0, y0, z0),
+        v(x0, y1, z0),
+        v(x1, y1, z0),
+        v(x1, y1, z0),
+        v(x1, y1, z1),
+        v(x1, y1, z1),
+        v(x0, y1, z1),
+        v(x0, y1, z1),
+        v(x0, y1, z0),
+        v(x0, y0, z0),
+        v(x0, y1, z0),
+        v(x1, y0, z0),
+        v(x1, y1, z0),
+        v(x1, y0, z1),
+        v(x1, y1, z1),
+        v(x0, y0, z1),
+        v(x0, y1, z1),
     ]
 }
 
-pub(super) fn push_rect(out: &mut Vec<HudVertex>, x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]) {
-    let v = |x, y| HudVertex { pos: [x, y], color };
+pub(super) fn push_rect(
+    out: &mut Vec<HudVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: [f32; 4],
+) {
+    let v = |x, y| HudVertex {
+        pos: [x, y],
+        color,
+        uv: [-1.0, -1.0],
+    };
     out.extend_from_slice(&[
-        v(x0, y0), v(x1, y0), v(x1, y1),
-        v(x0, y0), v(x1, y1), v(x0, y1),
+        v(x0, y0),
+        v(x1, y0),
+        v(x1, y1),
+        v(x0, y0),
+        v(x1, y1),
+        v(x0, y1),
     ]);
 }
 
@@ -58,8 +127,12 @@ pub(crate) fn push_tex_rect(
         tint: t,
     };
     out.extend_from_slice(&[
-        v(x0, y0, 0.0, 1.0), v(x1, y0, 1.0, 1.0), v(x1, y1, 1.0, 0.0),
-        v(x0, y0, 0.0, 1.0), v(x1, y1, 1.0, 0.0), v(x0, y1, 0.0, 0.0),
+        v(x0, y0, 0.0, 1.0),
+        v(x1, y0, 1.0, 1.0),
+        v(x1, y1, 1.0, 0.0),
+        v(x0, y0, 0.0, 1.0),
+        v(x1, y1, 1.0, 0.0),
+        v(x0, y1, 0.0, 0.0),
     ]);
 }
 
@@ -88,11 +161,14 @@ pub fn push_tex_rect_uv(
         tint: t,
     };
     out.extend_from_slice(&[
-        v(x0, y0, u0, v1), v(x1, y0, u1, v1), v(x1, y1, u1, v0),
-        v(x0, y0, u0, v1), v(x1, y1, u1, v0), v(x0, y1, u0, v0),
+        v(x0, y0, u0, v1),
+        v(x1, y0, u1, v1),
+        v(x1, y1, u1, v0),
+        v(x0, y0, u0, v1),
+        v(x1, y1, u1, v0),
+        v(x0, y1, u0, v0),
     ]);
 }
-
 
 /// Renders a multi-tile official GUI sprite (e.g. `hotbar.png` 182x22, `hotbar_selection.png` 24x23)
 /// sliced into 16x16 tiles inside `VanillaAtlas`, clipped horizontally to `0.0..clip_frac_x`.
@@ -121,7 +197,9 @@ pub fn push_tiled_gui_sprite_clipped_x(
         let py0_src = (tr * crate::assets::TILE_SIZE) as f32;
         let py1_src = (py0_src + ts).min(total_h);
         let tile_h = py1_src - py0_src;
-        if tile_h <= 0.0 { continue; }
+        if tile_h <= 0.0 {
+            continue;
+        }
         // In NDC, y1 is TOP (py0_src = 0), y0 is BOTTOM (py1_src = total_h)
         let qy1 = y1 - py0_src * dy;
         let qy0 = y1 - py1_src * dy;
@@ -130,10 +208,14 @@ pub fn push_tiled_gui_sprite_clipped_x(
 
         for tc in 0..sprite.cols {
             let px0_src = (tc * crate::assets::TILE_SIZE) as f32;
-            if px0_src >= clip_px_x { break; }
+            if px0_src >= clip_px_x {
+                break;
+            }
             let px1_src = (px0_src + ts).min(total_w).min(clip_px_x);
             let tile_w = px1_src - px0_src;
-            if tile_w <= 0.0 { continue; }
+            if tile_w <= 0.0 {
+                continue;
+            }
             let qx0 = x0 + px0_src * dx;
             let qx1 = x0 + px1_src * dx;
             let u0 = 0.0;
@@ -191,7 +273,9 @@ pub fn push_official_button_9slice(
             let py0_src = (tr * crate::assets::TILE_SIZE) as f32;
             let py1_src = (py0_src + ts).min(total_h);
             let tile_h = py1_src - py0_src;
-            if tile_h <= 0.0 { continue; }
+            if tile_h <= 0.0 {
+                continue;
+            }
             let qy1 = y1 - py0_src * dy;
             let qy0 = y1 - py1_src * dy;
             let v0 = 0.0;
@@ -202,7 +286,9 @@ pub fn push_official_button_9slice(
                 let tx1 = (tx0 + ts).min(total_w);
                 let sx0 = src_x0.max(tx0);
                 let sx1 = src_x1.min(tx1);
-                if sx1 <= sx0 { continue; }
+                if sx1 <= sx0 {
+                    continue;
+                }
                 let qx0 = dst_x0 + (sx0 - src_x0) * scale_x;
                 let qx1 = dst_x0 + (sx1 - src_x0) * scale_x;
                 let u0 = (sx0 - tx0) / ts;
@@ -233,6 +319,23 @@ pub fn push_isometric_block_icon(
     faces: crate::inventory::BlockIconFaces,
     enchant_flag: u32,
 ) {
+    if let Some([u0, v0, u1, v1]) = faces.gui_icon_uv {
+        let tile_idx = 0x4000_0000 | enchant_flag;
+        push_tex_rect_uv(
+            out,
+            x0,
+            y0,
+            x1,
+            y1,
+            u0,
+            v0,
+            u1,
+            v1,
+            tile_idx,
+            [1.0, 1.0, 1.0],
+        );
+        return;
+    }
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
     let rx = (x1 - x0) * 0.433;
@@ -268,8 +371,12 @@ pub fn push_isometric_block_icon(
             tint: t,
         };
         out.extend_from_slice(&[
-            v(p_bl, 0.0, 1.0), v(p_br, 1.0, 1.0), v(p_tr, 1.0, v_top),
-            v(p_bl, 0.0, 1.0), v(p_tr, 1.0, v_top), v(p_tl, 0.0, v_top),
+            v(p_bl, 0.0, 1.0),
+            v(p_br, 1.0, 1.0),
+            v(p_tr, 1.0, v_top),
+            v(p_bl, 0.0, 1.0),
+            v(p_tr, 1.0, v_top),
+            v(p_tl, 0.0, v_top),
         ]);
     };
 
@@ -332,49 +439,101 @@ pub fn push_inventory_item_icon(
     catalog_idx: usize,
     enchanted: bool,
 ) {
+    push_inventory_item_icon_with_components(
+        out,
+        x0,
+        y0,
+        x1,
+        y1,
+        inv,
+        catalog_idx,
+        None,
+        enchanted,
+    );
+}
+
+/// W65: Render an `ItemStack` with full component-aware two-layer (`layer0` + `layer1`) tinting
+/// for potions, tipped arrows, dyed leather armor, and firework stars.
+pub fn push_inventory_stack_icon(
+    out: &mut Vec<HudTexVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    inv: &crate::inventory::PlayerInventory,
+    stack: &crate::inventory::ItemStack,
+    enchanted: bool,
+) {
+    push_inventory_item_icon_with_components(
+        out,
+        x0,
+        y0,
+        x1,
+        y1,
+        inv,
+        stack.catalog_idx,
+        stack.components.as_ref(),
+        enchanted,
+    );
+}
+
+fn push_inventory_item_icon_with_components(
+    out: &mut Vec<HudTexVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    inv: &crate::inventory::PlayerInventory,
+    catalog_idx: usize,
+    components: Option<&rc_proto::item_components::ItemDisplayComponents>,
+    enchanted: bool,
+) {
     let enchant_flag = if enchanted { 0x8000_0000 } else { 0 };
     if let Some(faces) = inv.block_icon_faces(catalog_idx) {
         push_isometric_block_icon(out, x0, y0, x1, y1, faces, enchant_flag);
-    } else if inv.catalog.get(catalog_idx).map(|d| d.id.starts_with("potion_")).unwrap_or(false)
-        && let Some(ov_tile) = inv.hud_sprites.potion_overlay
-    {
-        let ov = ov_tile | enchant_flag;
-        let bottle = inv.tile_for_catalog(catalog_idx) | enchant_flag;
-        push_tex_rect(out, x0, y0, x1, y1, ov, inv.icon_tint(catalog_idx));
-        push_tex_rect(out, x0, y0, x1, y1, bottle, [1.0, 1.0, 1.0]);
     } else {
-        let tile = inv.tile_for_catalog(catalog_idx) | enchant_flag;
-        let tint = inv.icon_tint(catalog_idx);
-        push_tex_rect(out, x0, y0, x1, y1, tile, tint);
+        let layers = inv.item_icon_layers(catalog_idx, components);
+        push_tex_rect(
+            out,
+            x0,
+            y0,
+            x1,
+            y1,
+            layers.layer0_tile | enchant_flag,
+            layers.layer0_tint,
+        );
+        if let Some((l1_tile, l1_tint)) = layers.layer1 {
+            push_tex_rect(out, x0, y0, x1, y1, l1_tile | enchant_flag, l1_tint);
+        }
     }
 }
 
-pub(super) fn build_hud_geometry(
+pub(super) fn append_hud_geometry(
+    xhair_out: &mut Vec<HudVertex>,
+    out: &mut Vec<HudVertex>,
+    tex_out: &mut Vec<HudTexVertex>,
     aspect: f32,
     selected_slot: usize,
     hotbar_icons: &[HotbarIcon],
     offhand_hud: Option<OffhandRenderInfo>,
     show_crosshair: bool,
     theme: crate::ui::theme::UiTheme,
-) -> (Vec<HudVertex>, Vec<HudVertex>, Vec<HudTexVertex>) {
-    let mut xhair_out = Vec::with_capacity(12);
-    let mut out = Vec::with_capacity(256);
-    let mut tex_out = Vec::with_capacity((hotbar_icons.len() + 1) * 18);
+) {
     let safe_aspect = aspect.max(0.5);
 
     if show_crosshair {
-        let gp = crate::ui::theme::VANILLA_GUI_PX;
+        let gp = crate::ui::theme::vanilla_gui_px();
         let px = gp / safe_aspect;
         let py = gp;
         // Classic 9x9 Vanilla inverted crosshair (OneMinusDst / OneMinusSrc blend)
         let white = [1.0, 1.0, 1.0, 1.0];
-        push_rect(&mut xhair_out, -4.5 * px, -0.5 * py, 4.5 * px, 0.5 * py, white);
-        push_rect(&mut xhair_out, -0.5 * px, -4.5 * py, 0.5 * px, 4.5 * py, white);
+        push_rect(xhair_out, -4.5 * px, -0.5 * py, 4.5 * px, 0.5 * py, white);
+        push_rect(xhair_out, -0.5 * px, -4.5 * py, 0.5 * px, 4.5 * py, white);
     }
 
     if theme == crate::ui::theme::UiTheme::Java {
         // Exact 1:1 Vanilla Java 182×22 hotbar item icon placement (background is drawn by `push_mc_hotbar`)
-        let gp = crate::ui::theme::VANILLA_GUI_PX;
+        let gp = crate::ui::theme::vanilla_gui_px();
         let px = gp / safe_aspect;
         let py = gp;
         let bar_x0 = -(182.0 * px) * 0.5;
@@ -395,9 +554,20 @@ pub(super) fn build_hud_geometry(
             let iy1 = iy0 + (16.0 + extra * 2.0) * py;
             let enchant_flag = if icon.enchanted { 0x8000_0000 } else { 0 };
             if let Some(faces) = icon.block_faces {
-                push_isometric_block_icon(&mut tex_out, ix0, iy0, ix1, iy1, faces, enchant_flag);
+                push_isometric_block_icon(tex_out, ix0, iy0, ix1, iy1, faces, enchant_flag);
             } else {
-                push_tex_rect(&mut tex_out, ix0, iy0, ix1, iy1, icon.tile_idx | enchant_flag, icon.tint);
+                push_tex_rect(
+                    tex_out,
+                    ix0,
+                    iy0,
+                    ix1,
+                    iy1,
+                    icon.tile_idx | enchant_flag,
+                    icon.tint,
+                );
+                if let Some((ov_tile, ov_tint)) = icon.overlay_tile {
+                    push_tex_rect(tex_out, ix0, iy0, ix1, iy1, ov_tile | enchant_flag, ov_tint);
+                }
             }
         }
 
@@ -407,7 +577,7 @@ pub(super) fn build_hud_geometry(
             let ox0 = ox1 - 22.0 * px;
             let packed_tile = oh.tile_idx | if oh.enchanted { 0x8000_0000 } else { 0 };
             push_tex_rect(
-                &mut tex_out,
+                tex_out,
                 ox0 + 3.0 * px,
                 bar_y0 + 3.0 * py,
                 ox0 + 19.0 * px,
@@ -417,7 +587,7 @@ pub(super) fn build_hud_geometry(
             );
         }
 
-        return (xhair_out, out, tex_out);
+        return;
     }
 
     let n = hotbar_icons.len().max(1);
@@ -431,7 +601,7 @@ pub(super) fn build_hud_geometry(
     let pad_x = gap * 0.8;
     let pad_y = slot_h * 0.14;
     push_rect(
-        &mut out,
+        out,
         start_x - pad_x,
         base_y - pad_y,
         start_x + total_w + pad_x,
@@ -448,8 +618,22 @@ pub(super) fn build_hud_geometry(
         };
         let b = if i == selected_slot { 0.008 } else { 0.003 };
         let bx = b / safe_aspect;
-        push_rect(&mut out, sx - bx, base_y - b, sx + slot_w + bx, base_y + slot_h + b, border_col);
-        push_rect(&mut out, sx, base_y, sx + slot_w, base_y + slot_h, [0.16, 0.18, 0.21, 0.88]);
+        push_rect(
+            out,
+            sx - bx,
+            base_y - b,
+            sx + slot_w + bx,
+            base_y + slot_h + b,
+            border_col,
+        );
+        push_rect(
+            out,
+            sx,
+            base_y,
+            sx + slot_w,
+            base_y + slot_h,
+            [0.16, 0.18, 0.21, 0.88],
+        );
         if icon.occupied {
             let pop = icon.pop_scale.max(0.0);
             let lift_y = slot_h * 0.22 * pop;
@@ -463,16 +647,24 @@ pub(super) fn build_hud_geometry(
             let ix1 = sx + slot_w - inset_x + extra_w * 0.5;
             let iy1 = base_y + slot_h - inset_y + lift_y + extra_h * 0.75;
             if let Some(faces) = icon.block_faces {
-                push_isometric_block_icon(&mut tex_out, ix0, iy0, ix1, iy1, faces, enchant_flag);
+                push_isometric_block_icon(tex_out, ix0, iy0, ix1, iy1, faces, enchant_flag);
             } else {
-                push_tex_rect(&mut tex_out, ix0, iy0, ix1, iy1, icon.tile_idx | enchant_flag, icon.tint);
+                push_tex_rect(
+                    tex_out,
+                    ix0,
+                    iy0,
+                    ix1,
+                    iy1,
+                    icon.tile_idx | enchant_flag,
+                    icon.tint,
+                );
+                if let Some((ov_tile, ov_tint)) = icon.overlay_tile {
+                    push_tex_rect(tex_out, ix0, iy0, ix1, iy1, ov_tile | enchant_flag, ov_tint);
+                }
             }
         }
     }
-
-    (xhair_out, out, tex_out)
 }
-
 
 pub(super) fn append_touch_hud(
     bg_out: &mut Vec<HudVertex>,
@@ -482,9 +674,7 @@ pub(super) fn append_touch_hud(
     h: f32,
     aspect: f32,
 ) {
-    let to_ndc = |px: f32, py: f32| -> (f32, f32) {
-        ((px / w) * 2.0 - 1.0, 1.0 - (py / h) * 2.0)
-    };
+    let to_ndc = |px: f32, py: f32| -> (f32, f32) { ((px / w) * 2.0 - 1.0, 1.0 - (py / h) * 2.0) };
 
     // 1. Virtual analog thumbstick base + knob
     let [cx, cy] = th.stick_center;
@@ -496,7 +686,14 @@ pub(super) fn append_touch_hud(
     let pad = 3.0;
     let (ix0, iy1) = to_ndc(cx - r + pad, cy - r + pad);
     let (ix1, iy0) = to_ndc(cx + r - pad, cy + r - pad);
-    push_rect(bg_out, ix0, iy0, ix1, iy1, [0.85, 0.90, 0.96, base_alpha * 0.45]);
+    push_rect(
+        bg_out,
+        ix0,
+        iy0,
+        ix1,
+        iy1,
+        [0.85, 0.90, 0.96, base_alpha * 0.45],
+    );
 
     let [kx, ky] = th.stick_knob;
     let kr = r * 0.40;
@@ -567,6 +764,8 @@ pub(super) fn append_batch(
     out_verts.extend(verts.into_iter().map(|v| GpuPackedVertex {
         word0: v.word0,
         word1: v.word1,
+        word2: v.word2,
+        word3: v.word3,
     }));
     out_indices.extend(indices);
     out_instances.push(inst);
@@ -578,4 +777,152 @@ pub(super) fn append_batch(
         first_instance,
     });
     out_positions.push(pos);
+}
+
+/// Flag on `HudTexVertex::tile_idx` instructing `hud_tex_fs` to sample `entity_atlas_tex`.
+pub const HUD_TEX_ENTITY_ATLAS_FLAG: u32 = 0x2000_0000;
+
+/// Emits a textured quad sampling a sub-rectangle `(sx, sy, sw, sh)` in canonical `(tex_w, tex_h)`
+/// pixel coordinates from a packed `EntityAtlasRect` inside `entity_atlas_tex` (used for Tab-list
+/// 8x8 player skin face + 8x8 hat layer avatars).
+#[allow(clippy::too_many_arguments)]
+pub fn push_entity_atlas_subrect(
+    out: &mut Vec<HudTexVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    rect: crate::assets::EntityAtlasRect,
+    atlas_w: u32,
+    atlas_h: u32,
+    sub_px: (f32, f32, f32, f32),
+    tex_dims: (f32, f32),
+    tint: [f32; 4],
+) {
+    let aw = atlas_w.max(1) as f32;
+    let ah = atlas_h.max(1) as f32;
+    let (sx, sy, sw, sh) = sub_px;
+    let (tw, th) = (tex_dims.0.max(1.0), tex_dims.1.max(1.0));
+    let u0 = (rect.px_x as f32 + (sx / tw) * rect.px_w as f32) / aw;
+    let v0 = (rect.px_y as f32 + (sy / th) * rect.px_h as f32) / ah;
+    let u1 = (rect.px_x as f32 + ((sx + sw) / tw) * rect.px_w as f32) / aw;
+    let v1 = (rect.px_y as f32 + ((sy + sh) / th) * rect.px_h as f32) / ah;
+    let v = |x, y, u, vv| HudTexVertex {
+        pos: [x, y],
+        uv: [u, vv],
+        tile_idx: HUD_TEX_ENTITY_ATLAS_FLAG,
+        _pad: 0,
+        tint,
+    };
+    out.extend_from_slice(&[
+        v(x0, y0, u0, v1),
+        v(x1, y0, u1, v1),
+        v(x1, y1, u1, v0),
+        v(x0, y0, u0, v1),
+        v(x1, y1, u1, v0),
+        v(x0, y1, u0, v0),
+    ]);
+}
+
+/// Draw a `TiledGuiSprite` clipped vertically from the bottom up to `fill_frac` (`0.0..=1.0`),
+/// used for the Hotbar Attack Indicator vertical charge sprite (`hotbar_attack_indicator_progress.png`).
+pub fn push_tiled_gui_sprite_clipped_y(
+    out: &mut Vec<HudTexVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    sprite: &crate::assets::TiledGuiSprite,
+    fill_frac: f32,
+    tint: [f32; 3],
+) {
+    let f = fill_frac.clamp(0.0, 1.0);
+    if f <= 0.001 || sprite.width == 0 || sprite.height == 0 {
+        return;
+    }
+    let total_w = sprite.width as f32;
+    let total_h = sprite.height as f32;
+    let clip_top_px = total_h * (1.0 - f);
+    let dx = (x1 - x0) / total_w;
+    let dy = (y1 - y0) / total_h;
+    let ts = crate::assets::TILE_SIZE as f32;
+
+    for tr in 0..sprite.rows {
+        let py0_tile = (tr * crate::assets::TILE_SIZE) as f32;
+        let py1_tile = (py0_tile + ts).min(total_h);
+        if py1_tile <= clip_top_px {
+            continue;
+        }
+        let py0_src = py0_tile.max(clip_top_px);
+        let py1_src = py1_tile;
+        if py1_src <= py0_src {
+            continue;
+        }
+        let qy1 = y1 - py0_src * dy;
+        let qy0 = y1 - py1_src * dy;
+        let v0 = (py0_src - py0_tile) / ts;
+        let v1 = (py1_src - py0_tile) / ts;
+
+        for tc in 0..sprite.cols {
+            let px0_src = (tc * crate::assets::TILE_SIZE) as f32;
+            let px1_src = (px0_src + ts).min(total_w);
+            if px1_src <= px0_src {
+                continue;
+            }
+            let qx0 = x0 + px0_src * dx;
+            let qx1 = x0 + px1_src * dx;
+            let u1 = (px1_src - px0_src) / ts;
+            let tile_idx = sprite.tiles[(tr * sprite.cols + tc) as usize];
+            push_tex_rect_uv(out, qx0, qy0, qx1, qy1, 0.0, v0, u1, v1, tile_idx, tint);
+        }
+    }
+}
+
+pub fn push_tiled_gui_sprite_clipped_y_top_down(
+    out: &mut Vec<HudTexVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    sprite: &crate::assets::TiledGuiSprite,
+    fill_frac: f32,
+    tint: [f32; 3],
+) {
+    let f = fill_frac.clamp(0.0, 1.0);
+    if f <= 0.001 || sprite.width == 0 || sprite.height == 0 {
+        return;
+    }
+    let total_w = sprite.width as f32;
+    let total_h = sprite.height as f32;
+    let clip_bot_px = total_h * f;
+    let dx = (x1 - x0) / total_w;
+    let dy = (y1 - y0) / total_h;
+    let ts = crate::assets::TILE_SIZE as f32;
+
+    for tr in 0..sprite.rows {
+        let py0_tile = (tr * crate::assets::TILE_SIZE) as f32;
+        if py0_tile >= clip_bot_px {
+            break;
+        }
+        let py1_src = (py0_tile + ts).min(total_h).min(clip_bot_px);
+        if py1_src <= py0_tile {
+            continue;
+        }
+        let qy1 = y1 - py0_tile * dy;
+        let qy0 = y1 - py1_src * dy;
+        let v1 = (py1_src - py0_tile) / ts;
+
+        for tc in 0..sprite.cols {
+            let px0_src = (tc * crate::assets::TILE_SIZE) as f32;
+            let px1_src = (px0_src + ts).min(total_w);
+            if px1_src <= px0_src {
+                continue;
+            }
+            let qx0 = x0 + px0_src * dx;
+            let qx1 = x0 + px1_src * dx;
+            let u1 = (px1_src - px0_src) / ts;
+            let tile_idx = sprite.tiles[(tr * sprite.cols + tc) as usize];
+            push_tex_rect_uv(out, qx0, qy0, qx1, qy1, 0.0, 0.0, u1, v1, tile_idx, tint);
+        }
+    }
 }

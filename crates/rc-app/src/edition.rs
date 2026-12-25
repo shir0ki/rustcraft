@@ -12,7 +12,9 @@ use rc_proto::{
 };
 
 use crate::renderer::{HudTexVertex, HudVertex, push_tiled_gui_sprite};
-use crate::ui::font::{draw_text_centered, draw_text_left, push_rect};
+#[cfg(feature = "bedrock-experimental")]
+use crate::ui::font::draw_text_centered;
+use crate::ui::font::{draw_text_left, push_rect};
 use crate::ui::theme::UiTheme;
 
 /// Edition-specific toast/notification category.
@@ -95,12 +97,23 @@ impl EditionState {
                 format!("JAVA EDITION {JAVA_LATEST_VERSION} (PROTO {JAVA_LATEST_PROTOCOL})")
             }
             ServerEdition::Bedrock => {
-                format!("BEDROCK EDITION {BEDROCK_LATEST_VERSION} (PROTO {BEDROCK_LATEST_PROTOCOL})")
+                format!(
+                    "BEDROCK EDITION {BEDROCK_LATEST_VERSION} (PROTO {BEDROCK_LATEST_PROTOCOL})"
+                )
             }
         }
     }
 
     pub fn switch_to(&mut self, next: ServerEdition) {
+        #[cfg(not(feature = "bedrock-experimental"))]
+        if next == ServerEdition::Bedrock {
+            self.push_notice(
+                NoticeKind::System,
+                "BEDROCK EXPERIMENTAL DISABLED",
+                "Rebuild with --features bedrock-experimental",
+            );
+            return;
+        }
         if self.edition != next {
             self.edition = next;
             self.notices.clear();
@@ -196,8 +209,8 @@ pub fn append_edition_feedback_hud(
         ServerEdition::Java => {
             // Java Edition: Top-right classic Advancement/System Toast cards sliding in from the right
             let card_h = 0.115;
-    // Preserve official 160x32 (5:1) toast sprite aspect ratio in screen space
-    let card_w = (card_h * 5.0) / safe_aspect;
+            // Preserve official 160x32 (5:1) toast sprite aspect ratio in screen space
+            let card_w = (card_h * 5.0) / safe_aspect;
             let mut y1 = 0.96;
             for n in &state.notices {
                 let slide = toast_slide_factor(n.elapsed, n.duration);
@@ -211,19 +224,50 @@ pub fn append_edition_feedback_hud(
                 } else if n.kind == NoticeKind::Milestone {
                     hud_sprites.toast_advancement.as_ref()
                 } else {
-                    hud_sprites.toast_system.as_ref().or(hud_sprites.toast_advancement.as_ref())
+                    hud_sprites
+                        .toast_system
+                        .as_ref()
+                        .or(hud_sprites.toast_advancement.as_ref())
                 };
                 if let Some(spr) = toast_spr {
                     // Authentic 1:1 Vanilla 26.4.1 official toast sprite (`toast/advancement.png`, `recipe.png`, `system.png`)
                     push_tiled_gui_sprite(tex_out, x0, y0, x1, y1, spr, [1.0; 3]);
                 } else if is_recipe {
-                    push_rect(bg_out, x0 - 0.006, y0 - 0.006, x1 + 0.006, y1 + 0.006, [0.06, 0.06, 0.07, 0.96]);
+                    push_rect(
+                        bg_out,
+                        x0 - 0.006,
+                        y0 - 0.006,
+                        x1 + 0.006,
+                        y1 + 0.006,
+                        [0.06, 0.06, 0.07, 0.96],
+                    );
                     push_rect(bg_out, x0, y0, x1, y1, [0.96, 0.96, 0.96, 0.98]);
-                    push_rect(bg_out, x0 + 0.005, y0 + 0.005, x1 - 0.005, y1 - 0.005, [0.85, 0.85, 0.87, 0.98]);
+                    push_rect(
+                        bg_out,
+                        x0 + 0.005,
+                        y0 + 0.005,
+                        x1 - 0.005,
+                        y1 - 0.005,
+                        [0.85, 0.85, 0.87, 0.98],
+                    );
                 } else {
-                    push_rect(bg_out, x0 - 0.006, y0 - 0.006, x1 + 0.006, y1 + 0.006, [0.04, 0.04, 0.05, 0.96]);
+                    push_rect(
+                        bg_out,
+                        x0 - 0.006,
+                        y0 - 0.006,
+                        x1 + 0.006,
+                        y1 + 0.006,
+                        [0.04, 0.04, 0.05, 0.96],
+                    );
                     push_rect(bg_out, x0, y0, x1, y1, [0.46, 0.46, 0.50, 0.96]);
-                    push_rect(bg_out, x0 + 0.005, y0 + 0.005, x1 - 0.005, y1 - 0.005, [0.14, 0.14, 0.16, 0.97]);
+                    push_rect(
+                        bg_out,
+                        x0 + 0.005,
+                        y0 + 0.005,
+                        x1 - 0.005,
+                        y1 - 0.005,
+                        [0.14, 0.14, 0.16, 0.97],
+                    );
                 }
 
                 let accent = match n.kind {
@@ -242,19 +286,50 @@ pub fn append_edition_feedback_hud(
                     ix0 + icon_w + 0.016
                 };
                 let max_text_w = (x1 - tx - 0.018).max(0.08);
-                let title_col = if is_recipe { [0.34, 0.08, 0.52, 1.0] } else { accent };
-                let body_col = if is_recipe { [0.12, 0.12, 0.14, 0.98] } else { [0.94, 0.95, 0.98, 0.98] };
+                let title_col = if is_recipe {
+                    [0.34, 0.08, 0.52, 1.0]
+                } else {
+                    accent
+                };
+                let body_col = if is_recipe {
+                    [0.12, 0.12, 0.14, 0.98]
+                } else {
+                    [0.94, 0.95, 0.98, 0.98]
+                };
                 let fit_scale = |txt: &str, base: f32| -> f32 {
-                    let units: f32 = txt.chars().map(|c| if c.is_ascii() { 1.0 } else { 1.85 }).sum::<f32>().max(1.0);
+                    let units: f32 = txt
+                        .chars()
+                        .map(|c| if c.is_ascii() { 1.0 } else { 1.85 })
+                        .sum::<f32>()
+                        .max(1.0);
                     ((max_text_w * safe_aspect) / (units * 6.2)).clamp(0.0022, base)
                 };
                 let title_scale = fit_scale(&n.title, 0.0040);
                 let body_scale = fit_scale(&n.body, 0.0034);
-                draw_text_left(top_out, &n.title, tx, y1 - 0.030, title_scale, safe_aspect, title_col);
-                draw_text_left(top_out, &n.body, tx, y0 + 0.020, body_scale, safe_aspect, body_col);
+                draw_text_left(
+                    top_out,
+                    &n.title,
+                    tx,
+                    y1 - 0.030,
+                    title_scale,
+                    safe_aspect,
+                    title_col,
+                );
+                draw_text_left(
+                    top_out,
+                    &n.body,
+                    tx,
+                    y0 + 0.020,
+                    body_scale,
+                    safe_aspect,
+                    body_col,
+                );
                 y1 -= card_h + 0.018;
             }
         }
+        #[cfg(not(feature = "bedrock-experimental"))]
+        ServerEdition::Bedrock => {}
+        #[cfg(feature = "bedrock-experimental")]
         ServerEdition::Bedrock => {
             // Bedrock Edition: Top-center sleek OreUI drop-down Achievement/Notice banner
             let card_w = (0.86 / safe_aspect).clamp(0.56, 0.88);
@@ -274,8 +349,24 @@ pub fn append_edition_feedback_hud(
                 };
                 push_rect(bg_out, x0, y0, x1, y1, [0.10, 0.11, 0.13, 0.92]);
                 push_rect(bg_out, x0, y1 - 0.010, x1, y1, bar_col);
-                draw_text_centered(top_out, &n.title.to_ascii_uppercase(), 0.0, y1 - 0.036, 0.0046, safe_aspect, [0.58, 0.96, 0.52, 1.0]);
-                draw_text_centered(top_out, &n.body.to_ascii_uppercase(), 0.0, y0 + 0.030, 0.0038, safe_aspect, [0.96, 0.97, 0.99, 0.98]);
+                draw_text_centered(
+                    top_out,
+                    &n.title.to_ascii_uppercase(),
+                    0.0,
+                    y1 - 0.036,
+                    0.0046,
+                    safe_aspect,
+                    [0.58, 0.96, 0.52, 1.0],
+                );
+                draw_text_centered(
+                    top_out,
+                    &n.body.to_ascii_uppercase(),
+                    0.0,
+                    y0 + 0.030,
+                    0.0038,
+                    safe_aspect,
+                    [0.96, 0.97, 0.99, 0.98],
+                );
                 base_y1 -= card_h + 0.016;
             }
         }
@@ -290,31 +381,98 @@ pub fn append_edition_feedback_hud(
         ServerEdition::Java => {
             // Attack cooldown indicator is rendered exclusively by `vanilla_polish::draw_java_attack_cooldown`.
         }
+        #[cfg(not(feature = "bedrock-experimental"))]
+        ServerEdition::Bedrock => {}
+        #[cfg(feature = "bedrock-experimental")]
         ServerEdition::Bedrock => {
             // Bedrock Edition Top-Left Animated Paper Doll (shows sneaking/sprinting/walking posture)
             if state.paper_doll_timer > 0.02 {
                 let a = (state.paper_doll_timer.min(0.4) / 0.4).clamp(0.0, 1.0);
                 let cx = -0.89;
                 let base_y = 0.56;
-                let crouch_drop = if state.paper_doll_sneaking { -0.018 } else { 0.0 };
-                let lean = if state.paper_doll_sprinting { 0.012 / safe_aspect } else { 0.0 };
+                let crouch_drop = if state.paper_doll_sneaking {
+                    -0.018
+                } else {
+                    0.0
+                };
+                let lean = if state.paper_doll_sprinting {
+                    0.012 / safe_aspect
+                } else {
+                    0.0
+                };
                 let swing = state.paper_doll_phase.sin() * 0.012;
                 let u = 0.024;
                 let uw = u / safe_aspect;
 
                 // Subtle dark backing badge
-                push_rect(bg_out, cx - uw * 1.9, base_y - u * 0.5, cx + uw * 1.9, base_y + u * 4.5, [0.06, 0.08, 0.11, 0.42 * a]);
+                push_rect(
+                    bg_out,
+                    cx - uw * 1.9,
+                    base_y - u * 0.5,
+                    cx + uw * 1.9,
+                    base_y + u * 4.5,
+                    [0.06, 0.08, 0.11, 0.42 * a],
+                );
                 // Legs (blue jeans)
-                push_rect(top_out, cx - uw * 0.52, base_y + swing.max(0.0), cx - uw * 0.05, base_y + u * 1.5, [0.22, 0.30, 0.62, a]);
-                push_rect(top_out, cx + uw * 0.05, base_y + (-swing).max(0.0), cx + uw * 0.52, base_y + u * 1.5, [0.19, 0.26, 0.56, a]);
+                push_rect(
+                    top_out,
+                    cx - uw * 0.52,
+                    base_y + swing.max(0.0),
+                    cx - uw * 0.05,
+                    base_y + u * 1.5,
+                    [0.22, 0.30, 0.62, a],
+                );
+                push_rect(
+                    top_out,
+                    cx + uw * 0.05,
+                    base_y + (-swing).max(0.0),
+                    cx + uw * 0.52,
+                    base_y + u * 1.5,
+                    [0.19, 0.26, 0.56, a],
+                );
                 // Torso (cyan tunic)
-                push_rect(top_out, cx - uw * 0.60 + lean * 0.5, base_y + u * 1.5 + crouch_drop, cx + uw * 0.60 + lean * 0.5, base_y + u * 2.95 + crouch_drop, [0.16, 0.66, 0.72, a]);
+                push_rect(
+                    top_out,
+                    cx - uw * 0.60 + lean * 0.5,
+                    base_y + u * 1.5 + crouch_drop,
+                    cx + uw * 0.60 + lean * 0.5,
+                    base_y + u * 2.95 + crouch_drop,
+                    [0.16, 0.66, 0.72, a],
+                );
                 // Arms (skin tone)
-                push_rect(top_out, cx - uw * 1.05 + lean * 0.5, base_y + u * 1.6 + crouch_drop - swing, cx - uw * 0.62 + lean * 0.5, base_y + u * 2.9 + crouch_drop, [0.84, 0.66, 0.52, a]);
-                push_rect(top_out, cx + uw * 0.62 + lean * 0.5, base_y + u * 1.6 + crouch_drop + swing, cx + uw * 1.05 + lean * 0.5, base_y + u * 2.9 + crouch_drop, [0.84, 0.66, 0.52, a]);
+                push_rect(
+                    top_out,
+                    cx - uw * 1.05 + lean * 0.5,
+                    base_y + u * 1.6 + crouch_drop - swing,
+                    cx - uw * 0.62 + lean * 0.5,
+                    base_y + u * 2.9 + crouch_drop,
+                    [0.84, 0.66, 0.52, a],
+                );
+                push_rect(
+                    top_out,
+                    cx + uw * 0.62 + lean * 0.5,
+                    base_y + u * 1.6 + crouch_drop + swing,
+                    cx + uw * 1.05 + lean * 0.5,
+                    base_y + u * 2.9 + crouch_drop,
+                    [0.84, 0.66, 0.52, a],
+                );
                 // Head + Hair
-                push_rect(top_out, cx - uw * 0.55 + lean, base_y + u * 2.98 + crouch_drop, cx + uw * 0.55 + lean, base_y + u * 4.02 + crouch_drop, [0.86, 0.68, 0.54, a]);
-                push_rect(top_out, cx - uw * 0.55 + lean, base_y + u * 3.72 + crouch_drop, cx + uw * 0.55 + lean, base_y + u * 4.05 + crouch_drop, [0.28, 0.18, 0.12, a]);
+                push_rect(
+                    top_out,
+                    cx - uw * 0.55 + lean,
+                    base_y + u * 2.98 + crouch_drop,
+                    cx + uw * 0.55 + lean,
+                    base_y + u * 4.02 + crouch_drop,
+                    [0.86, 0.68, 0.54, a],
+                );
+                push_rect(
+                    top_out,
+                    cx - uw * 0.55 + lean,
+                    base_y + u * 3.72 + crouch_drop,
+                    cx + uw * 0.55 + lean,
+                    base_y + u * 4.05 + crouch_drop,
+                    [0.28, 0.18, 0.12, a],
+                );
             }
         }
     }

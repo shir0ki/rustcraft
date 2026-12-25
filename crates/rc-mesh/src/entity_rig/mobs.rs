@@ -1,0 +1,1482 @@
+//! Mob-specific skeletal rig definitions (passive, neutral, and hostile mobs).
+
+use std::f32::consts::FRAC_PI_2;
+
+use super::{BoneId, EntityRig, EntityRigKind, ModelPartBox};
+
+pub(super) fn build_chicken_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Chicken,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            // Head (4x6x3) + Beak (4x2x2) + Red Wattle (2x2x2)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 9.0, 4.0],
+                offset_px: [-2.0, 0.0, -1.0],
+                size_px: [4.0, 6.0, 3.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 9.0, 4.0],
+                offset_px: [-2.0, 2.0, 2.0],
+                size_px: [4.0, 2.0, 2.0],
+                uv_origin: [14, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 9.0, 4.0],
+                offset_px: [-1.0, 0.0, 1.0],
+                size_px: [2.0, 2.0, 2.0],
+                uv_origin: [14, 4],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Body (6x8x6, pitched +PI/2)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 8.0, 0.0],
+                offset_px: [-3.0, -4.0, -3.0],
+                size_px: [6.0, 8.0, 6.0],
+                uv_origin: [0, 9],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            // Left & Right flapping wings (1x4x6, animated via ear_flap_rad)
+            ModelPartBox {
+                bone: BoneId::RightEar,
+                pivot_px: [-3.0, 11.0, 0.0],
+                offset_px: [-1.0, -4.0, -3.0],
+                size_px: [1.0, 4.0, 6.0],
+                uv_origin: [24, 13],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftEar,
+                pivot_px: [3.0, 11.0, 0.0],
+                offset_px: [0.0, -4.0, -3.0],
+                size_px: [1.0, 4.0, 6.0],
+                uv_origin: [24, 13],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            // Legs (3x5x3)
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-1.5, 5.0, 0.0],
+                offset_px: [-1.5, -5.0, -1.5],
+                size_px: [3.0, 5.0, 3.0],
+                uv_origin: [26, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [1.5, 5.0, 0.0],
+                offset_px: [-1.5, -5.0, -1.5],
+                size_px: [3.0, 5.0, 3.0],
+                uv_origin: [26, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_wolf_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Wolf,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            // Head (6x6x4) + Snout (3x3x4) + Upright Ears (2x2x1)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 10.5, 7.0],
+                offset_px: [-3.0, -3.0, -2.0],
+                size_px: [6.0, 6.0, 4.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 10.5, 7.0],
+                offset_px: [-1.5, -3.0, 2.0],
+                size_px: [3.0, 3.0, 4.0],
+                uv_origin: [0, 10],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 10.5, 7.0],
+                offset_px: [-3.0, 3.0, -1.0],
+                size_px: [2.0, 2.0, 1.0],
+                uv_origin: [16, 14],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 10.5, 7.0],
+                offset_px: [1.0, 3.0, -1.0],
+                size_px: [2.0, 2.0, 1.0],
+                uv_origin: [16, 14],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            // Mane / Upper Body (8x6x7) + Lower Body (6x9x6), pitched +PI/2
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 10.0, 3.0],
+                offset_px: [-4.0, -3.0, -3.0],
+                size_px: [8.0, 6.0, 7.0],
+                uv_origin: [21, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 10.0, -3.0],
+                offset_px: [-3.0, -4.5, -3.0],
+                size_px: [6.0, 9.0, 6.0],
+                uv_origin: [18, 14],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            // Fluffy Tail (2x8x2, pitch reflects health via ear_flap_rad)
+            ModelPartBox {
+                bone: BoneId::LeftEar,
+                pivot_px: [0.0, 11.0, -8.0],
+                offset_px: [-1.0, -8.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [9, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // 4 legs (2x8x2)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-1.5, 8.0, 4.0],
+                offset_px: [-1.0, -8.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [0, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [1.5, 8.0, 4.0],
+                offset_px: [-1.0, -8.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [0, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-1.5, 8.0, -7.0],
+                offset_px: [-1.0, -8.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [0, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [1.5, 8.0, -7.0],
+                offset_px: [-1.0, -8.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [0, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_cat_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Cat,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 9.0, 9.0],
+                offset_px: [-2.5, -2.0, -2.5],
+                size_px: [5.0, 4.0, 5.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 9.0, 9.0],
+                offset_px: [-1.5, -2.0, 2.5],
+                size_px: [3.0, 2.0, 2.0],
+                uv_origin: [0, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 9.0, 9.0],
+                offset_px: [-2.0, 2.0, -1.0],
+                size_px: [1.0, 1.0, 2.0],
+                uv_origin: [0, 10],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 9.0, 9.0],
+                offset_px: [1.0, 2.0, -1.0],
+                size_px: [1.0, 1.0, 2.0],
+                uv_origin: [6, 10],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 8.0, 0.0],
+                offset_px: [-2.0, -8.0, -3.0],
+                size_px: [4.0, 16.0, 6.0],
+                uv_origin: [20, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 9.0, -8.0],
+                offset_px: [-0.5, -8.0, -0.5],
+                size_px: [1.0, 8.0, 1.0],
+                uv_origin: [0, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.90,
+            },
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-1.1, 10.0, 5.0],
+                offset_px: [-1.0, -10.0, -1.0],
+                size_px: [2.0, 10.0, 2.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [1.1, 10.0, 5.0],
+                offset_px: [-1.0, -10.0, -1.0],
+                size_px: [2.0, 10.0, 2.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-1.1, 6.0, -5.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [8, 13],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [1.1, 6.0, -5.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [8, 13],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_fox_48x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Fox,
+        tex_width: 48,
+        tex_height: 32,
+        parts: vec![
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 7.5, 6.0],
+                offset_px: [-4.0, -2.5, -2.0],
+                size_px: [8.0, 6.0, 6.0],
+                uv_origin: [1, 5],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 7.5, 6.0],
+                offset_px: [-2.0, -2.5, 4.0],
+                size_px: [4.0, 2.0, 3.0],
+                uv_origin: [6, 18],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 7.5, 6.0],
+                offset_px: [-4.0, 3.5, 0.0],
+                size_px: [2.0, 2.0, 1.0],
+                uv_origin: [8, 1],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 7.5, 6.0],
+                offset_px: [2.0, 3.5, 0.0],
+                size_px: [2.0, 2.0, 1.0],
+                uv_origin: [15, 1],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 8.0, 0.0],
+                offset_px: [-3.0, -5.5, -3.0],
+                size_px: [6.0, 11.0, 6.0],
+                uv_origin: [24, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            // Bushy Fox tail (4x9x5)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 7.0, -9.5],
+                offset_px: [-2.0, -4.5, -2.5],
+                size_px: [4.0, 9.0, 5.0],
+                uv_origin: [30, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-2.0, 6.0, 4.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [4, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [2.0, 6.0, 4.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [13, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-2.0, 6.0, -4.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [4, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [2.0, 6.0, -4.0],
+                offset_px: [-1.0, -6.0, -1.0],
+                size_px: [2.0, 6.0, 2.0],
+                uv_origin: [13, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_panda_64x64() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Panda,
+        tex_width: 64,
+        tex_height: 64,
+        parts: vec![
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 12.5, 11.0],
+                offset_px: [-6.5, -5.0, -4.5],
+                size_px: [13.0, 10.0, 9.0],
+                uv_origin: [0, 6],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 12.5, 11.0],
+                offset_px: [-2.5, -4.0, 4.5],
+                size_px: [5.0, 4.0, 2.0],
+                uv_origin: [45, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 12.5, 11.0],
+                offset_px: [-8.5, 3.0, -1.0],
+                size_px: [5.0, 4.0, 1.0],
+                uv_origin: [52, 25],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 12.5, 11.0],
+                offset_px: [3.5, 3.0, -1.0],
+                size_px: [5.0, 4.0, 1.0],
+                uv_origin: [52, 25],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 14.0, 0.0],
+                offset_px: [-7.0, -9.0, -6.0],
+                size_px: [14.0, 18.0, 12.0],
+                uv_origin: [0, 25],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: FRAC_PI_2,
+            },
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-5.5, 9.0, 6.0],
+                offset_px: [-3.0, -9.0, -3.0],
+                size_px: [6.0, 9.0, 6.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [5.5, 9.0, 6.0],
+                offset_px: [-3.0, -9.0, -3.0],
+                size_px: [6.0, 9.0, 6.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-5.5, 9.0, -6.0],
+                offset_px: [-3.0, -9.0, -3.0],
+                size_px: [6.0, 9.0, 6.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [5.5, 9.0, -6.0],
+                offset_px: [-3.0, -9.0, -3.0],
+                size_px: [6.0, 9.0, 6.0],
+                uv_origin: [40, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_rabbit_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Rabbit,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 8.0, 4.0],
+                offset_px: [-2.5, -1.0, -2.5],
+                size_px: [5.0, 4.0, 5.0],
+                uv_origin: [32, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 8.0, 4.0],
+                offset_px: [-0.5, 0.5, 2.5],
+                size_px: [1.0, 1.0, 1.0],
+                uv_origin: [32, 9],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 8.0, 4.0],
+                offset_px: [-2.5, 3.0, -1.0],
+                size_px: [2.0, 5.0, 1.0],
+                uv_origin: [52, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.15,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 8.0, 4.0],
+                offset_px: [0.5, 3.0, -1.0],
+                size_px: [2.0, 5.0, 1.0],
+                uv_origin: [58, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.15,
+            },
+            // Angled rabbit torso (6x5x10) + cotton tail (3x3x2)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 5.5, 0.0],
+                offset_px: [-3.0, -2.5, -5.0],
+                size_px: [6.0, 5.0, 10.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.25,
+            },
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 4.5, -5.5],
+                offset_px: [-1.5, -1.5, -1.0],
+                size_px: [3.0, 3.0, 2.0],
+                uv_origin: [52, 6],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Front paws (2x6x2)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-2.0, 5.0, 3.0],
+                offset_px: [-1.0, -5.0, -1.0],
+                size_px: [2.0, 5.0, 2.0],
+                uv_origin: [0, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.18,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [2.0, 5.0, 3.0],
+                offset_px: [-1.0, -5.0, -1.0],
+                size_px: [2.0, 5.0, 2.0],
+                uv_origin: [8, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.18,
+            },
+            // Angled leaping hind haunches & feet
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-3.0, 5.0, -2.5],
+                offset_px: [-1.0, -3.5, -2.5],
+                size_px: [2.0, 4.0, 5.0],
+                uv_origin: [16, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.35,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [3.0, 5.0, -2.5],
+                offset_px: [-1.0, -3.5, -2.5],
+                size_px: [2.0, 4.0, 5.0],
+                uv_origin: [30, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: -0.35,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-3.0, 1.0, -2.0],
+                offset_px: [-1.0, -1.0, -2.0],
+                size_px: [2.0, 1.0, 7.0],
+                uv_origin: [8, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [3.0, 1.0, -2.0],
+                offset_px: [-1.0, -1.0, -2.0],
+                size_px: [2.0, 1.0, 7.0],
+                uv_origin: [26, 24],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_horse_64x64() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Horse,
+        tex_width: 64,
+        tex_height: 64,
+        parts: vec![
+            // Long horse torso (10x10x22)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 16.0, 0.0],
+                offset_px: [-5.0, -5.0, -11.0],
+                size_px: [10.0, 10.0, 22.0],
+                uv_origin: [0, 32],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Tall angled neck (4x12x7) + mane (2x16x2)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [-2.0, 0.0, -3.5],
+                size_px: [4.0, 12.0, 7.0],
+                uv_origin: [0, 35],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.45,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [-1.0, -2.0, -5.0],
+                size_px: [2.0, 16.0, 2.0],
+                uv_origin: [56, 36],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.45,
+            },
+            // Horse head (6x5x7) + muzzle (4x5x5) + twin ears (2x3x1)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [-3.0, 10.0, -1.0],
+                size_px: [6.0, 5.0, 7.0],
+                uv_origin: [0, 13],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.45,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [-2.0, 10.0, 6.0],
+                size_px: [4.0, 5.0, 5.0],
+                uv_origin: [0, 25],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.45,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [-2.5, 15.0, -1.0],
+                size_px: [2.0, 3.0, 1.0],
+                uv_origin: [19, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.45,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 20.0, 9.0],
+                offset_px: [0.5, 15.0, -1.0],
+                size_px: [2.0, 3.0, 1.0],
+                uv_origin: [19, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.45,
+            },
+            // Flowing tail (3x14x4)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 20.0, -11.0],
+                offset_px: [-1.5, -14.0, -2.0],
+                size_px: [3.0, 14.0, 4.0],
+                uv_origin: [42, 36],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.35,
+            },
+            // 4 tall striding legs (4x11x4)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-3.5, 11.0, 8.0],
+                offset_px: [-2.0, -11.0, -2.0],
+                size_px: [4.0, 11.0, 4.0],
+                uv_origin: [48, 21],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [3.5, 11.0, 8.0],
+                offset_px: [-2.0, -11.0, -2.0],
+                size_px: [4.0, 11.0, 4.0],
+                uv_origin: [48, 21],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-3.5, 11.0, -8.0],
+                offset_px: [-2.0, -11.0, -2.0],
+                size_px: [4.0, 11.0, 4.0],
+                uv_origin: [48, 21],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [3.5, 11.0, -8.0],
+                offset_px: [-2.0, -11.0, -2.0],
+                size_px: [4.0, 11.0, 4.0],
+                uv_origin: [48, 21],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_spider_64x32() -> EntityRig {
+    let mut parts = vec![
+        // Head (8x8x8)
+        ModelPartBox {
+            bone: BoneId::Head,
+            pivot_px: [0.0, 9.0, 3.0],
+            offset_px: [-4.0, -4.0, 0.0],
+            size_px: [8.0, 8.0, 8.0],
+            uv_origin: [32, 4],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+        // Thorax / Neck (6x6x6)
+        ModelPartBox {
+            bone: BoneId::Body,
+            pivot_px: [0.0, 9.0, 0.0],
+            offset_px: [-3.0, -3.0, -3.0],
+            size_px: [6.0, 6.0, 6.0],
+            uv_origin: [0, 0],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+        // Abdomen (10x8x12)
+        ModelPartBox {
+            bone: BoneId::Body,
+            pivot_px: [0.0, 9.0, -9.0],
+            offset_px: [-5.0, -4.0, -6.0],
+            size_px: [10.0, 8.0, 12.0],
+            uv_origin: [0, 12],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+    ];
+    // 8 articulated 16x2x2 legs (4 right on -X, 4 left on +X), fanned at +/-0.785 & +/-0.39 rad
+    let leg_z = [2.0_f32, 1.0, 0.0, -1.0];
+    let leg_bones_r = [
+        BoneId::RightArm,
+        BoneId::RightLeg,
+        BoneId::RightArm,
+        BoneId::RightLeg,
+    ];
+    let leg_bones_l = [
+        BoneId::LeftArm,
+        BoneId::LeftLeg,
+        BoneId::LeftArm,
+        BoneId::LeftLeg,
+    ];
+    for i in 0..4 {
+        parts.push(ModelPartBox {
+            bone: leg_bones_r[i],
+            pivot_px: [-4.0, 9.0, leg_z[i]],
+            offset_px: [-15.0, -1.0, -1.0],
+            size_px: [16.0, 2.0, 2.0],
+            uv_origin: [18, 0],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        });
+        parts.push(ModelPartBox {
+            bone: leg_bones_l[i],
+            pivot_px: [4.0, 9.0, leg_z[i]],
+            offset_px: [-1.0, -1.0, -1.0],
+            size_px: [16.0, 2.0, 2.0],
+            uv_origin: [18, 0],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: true,
+            base_pitch_rad: 0.0,
+        });
+    }
+    EntityRig {
+        kind: EntityRigKind::Spider,
+        tex_width: 64,
+        tex_height: 32,
+        parts,
+    }
+}
+
+pub(super) fn build_enderman_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Enderman,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            // Upper skull (8x8x8) — raises +5px when provoked (`ear_flap_rad > 0`)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 38.0, 0.0],
+                offset_px: [-4.0, 0.0, -4.0],
+                size_px: [8.0, 8.0, 8.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Lower jaw (8x8x8, uv [0, 16]) — stays anchored at y=38 when head lifts!
+            ModelPartBox {
+                bone: BoneId::Hat,
+                pivot_px: [0.0, 38.0, 0.0],
+                offset_px: [-4.0, 0.0, -4.0],
+                size_px: [8.0, 8.0, 8.0],
+                uv_origin: [0, 16],
+                inflate_px: -0.5,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Slender Torso (8x12x4)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 38.0, 0.0],
+                offset_px: [-4.0, -12.0, -2.0],
+                size_px: [8.0, 12.0, 4.0],
+                uv_origin: [32, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // 30px ultra-slender limbs (2x30x2)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-5.0, 36.0, 0.0],
+                offset_px: [-1.0, -28.0, -1.0],
+                size_px: [2.0, 30.0, 2.0],
+                uv_origin: [56, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [5.0, 36.0, 0.0],
+                offset_px: [-1.0, -28.0, -1.0],
+                size_px: [2.0, 30.0, 2.0],
+                uv_origin: [56, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-2.0, 30.0, 0.0],
+                offset_px: [-1.0, -30.0, -1.0],
+                size_px: [2.0, 30.0, 2.0],
+                uv_origin: [56, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [2.0, 30.0, 0.0],
+                offset_px: [-1.0, -30.0, -1.0],
+                size_px: [2.0, 30.0, 2.0],
+                uv_origin: [56, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: true,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_slime_64x32() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::Slime,
+        tex_width: 64,
+        tex_height: 32,
+        parts: vec![
+            // Opaque inner core (6x6x6)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 4.0, 0.0],
+                offset_px: [-3.0, -3.0, -3.0],
+                size_px: [6.0, 6.0, 6.0],
+                uv_origin: [0, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Right eye (2x2x2)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 4.0, 0.0],
+                offset_px: [-3.25, 0.0, 1.5],
+                size_px: [2.0, 2.0, 2.0],
+                uv_origin: [32, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Left eye (2x2x2)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 4.0, 0.0],
+                offset_px: [1.25, 0.0, 1.5],
+                size_px: [2.0, 2.0, 2.0],
+                uv_origin: [32, 4],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Mouth (1x1x1)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 4.0, 0.0],
+                offset_px: [0.0, -2.0, 2.5],
+                size_px: [1.0, 1.0, 1.0],
+                uv_origin: [32, 8],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Outer translucent gel cube (8x8x8)
+            ModelPartBox {
+                bone: BoneId::Jacket,
+                pivot_px: [0.0, 4.0, 0.0],
+                offset_px: [-4.0, -4.0, -4.0],
+                size_px: [8.0, 8.0, 8.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: true,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_magma_cube_64x32() -> EntityRig {
+    let mut parts = vec![
+        // Incandescent inner magma core (4x4x4, tagged Head so caller renders it fullbright emissive)
+        ModelPartBox {
+            bone: BoneId::Head,
+            pivot_px: [0.0, 4.0, 0.0],
+            offset_px: [-2.0, -2.0, -2.0],
+            size_px: [4.0, 4.0, 4.0],
+            uv_origin: [0, 16],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+    ];
+    // 8 horizontal 8x1x8 slices (bottom i=0 -> top i=7), spring-expanded on jump via `ear_flap_rad`
+    let slice_uvs: [[u16; 2]; 8] = [
+        [0, 7], // bottom slice
+        [0, 6],
+        [0, 5],
+        [0, 4],
+        [24, 19], // lower eye slice
+        [24, 10], // upper eye slice
+        [0, 1],
+        [0, 0], // top slice
+    ];
+    for (i, uv) in slice_uvs.iter().enumerate() {
+        parts.push(ModelPartBox {
+            bone: BoneId::Body,
+            pivot_px: [0.0, i as f32, 0.0],
+            offset_px: [-4.0, 0.0, -4.0],
+            size_px: [8.0, 1.0, 8.0],
+            uv_origin: *uv,
+            inflate_px: 0.0,
+            is_overlay: true,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        });
+    }
+    EntityRig {
+        kind: EntityRigKind::MagmaCube,
+        tex_width: 64,
+        tex_height: 32,
+        parts,
+    }
+}
+
+pub(super) fn build_iron_golem_128x128() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::IronGolem,
+        tex_width: 128,
+        tex_height: 128,
+        parts: vec![
+            // Head (8x10x8) + Nose (2x4x2)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 31.0, 2.0],
+                offset_px: [-4.0, 0.0, -4.0],
+                size_px: [8.0, 10.0, 8.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 31.0, 2.0],
+                offset_px: [-1.0, -1.0, 4.0],
+                size_px: [2.0, 4.0, 2.0],
+                uv_origin: [24, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Broad Iron Chest (18x12x11)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 31.0, 0.0],
+                offset_px: [-9.0, -12.0, -5.5],
+                size_px: [18.0, 12.0, 11.0],
+                uv_origin: [0, 40],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Narrow Waist (9x5x6)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 19.0, 0.0],
+                offset_px: [-4.5, -5.0, -3.0],
+                size_px: [9.0, 5.0, 6.0],
+                uv_origin: [0, 70],
+                inflate_px: 0.5,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Heavy Long Arms (4x30x6)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-11.0, 31.0, 0.0],
+                offset_px: [-2.0, -26.5, -3.0],
+                size_px: [4.0, 30.0, 6.0],
+                uv_origin: [60, 21],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [11.0, 31.0, 0.0],
+                offset_px: [-2.0, -26.5, -3.0],
+                size_px: [4.0, 30.0, 6.0],
+                uv_origin: [60, 58],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Heavy Legs (6x16x5)
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-4.5, 13.0, 0.0],
+                offset_px: [-3.0, -13.0, -2.5],
+                size_px: [6.0, 16.0, 5.0],
+                uv_origin: [37, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [4.5, 13.0, 0.0],
+                offset_px: [-3.0, -13.0, -2.5],
+                size_px: [6.0, 16.0, 5.0],
+                uv_origin: [60, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_copper_golem_64x64() -> EntityRig {
+    EntityRig {
+        kind: EntityRigKind::CopperGolem,
+        tex_width: 64,
+        tex_height: 64,
+        parts: vec![
+            // Head (8x5x10) + Nose (2x3x2)
+            ModelPartBox {
+                bone: BoneId::Head,
+                pivot_px: [0.0, 11.0, 0.0],
+                offset_px: [-4.0, 0.0, -5.0],
+                size_px: [8.0, 5.0, 10.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::Accessory,
+                pivot_px: [0.0, 11.0, 0.0],
+                offset_px: [-1.0, -1.0, 5.0],
+                size_px: [2.0, 3.0, 2.0],
+                uv_origin: [56, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Spinning copper lightning-rod stem (2x4x2) + antenna cube (4x4x4) on BoneId::LeftEar
+            ModelPartBox {
+                bone: BoneId::LeftEar,
+                pivot_px: [0.0, 16.0, 0.0],
+                offset_px: [-1.0, 0.0, -1.0],
+                size_px: [2.0, 4.0, 2.0],
+                uv_origin: [36, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftEar,
+                pivot_px: [0.0, 16.0, 0.0],
+                offset_px: [-2.0, 4.0, -2.0],
+                size_px: [4.0, 4.0, 4.0],
+                uv_origin: [36, 6],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Stout Torso (8x6x6)
+            ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [0.0, 11.0, 0.0],
+                offset_px: [-4.0, -6.0, -3.0],
+                size_px: [8.0, 6.0, 6.0],
+                uv_origin: [0, 15],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Arms (3x10x4)
+            ModelPartBox {
+                bone: BoneId::RightArm,
+                pivot_px: [-5.5, 10.0, 0.0],
+                offset_px: [-1.5, -8.5, -2.0],
+                size_px: [3.0, 10.0, 4.0],
+                uv_origin: [36, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftArm,
+                pivot_px: [5.5, 10.0, 0.0],
+                offset_px: [-1.5, -8.5, -2.0],
+                size_px: [3.0, 10.0, 4.0],
+                uv_origin: [50, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            // Legs (4x5x4)
+            ModelPartBox {
+                bone: BoneId::RightLeg,
+                pivot_px: [-2.0, 5.0, 0.0],
+                offset_px: [-2.0, -5.0, -2.0],
+                size_px: [4.0, 5.0, 4.0],
+                uv_origin: [0, 27],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+            ModelPartBox {
+                bone: BoneId::LeftLeg,
+                pivot_px: [2.0, 5.0, 0.0],
+                offset_px: [-2.0, -5.0, -2.0],
+                size_px: [4.0, 5.0, 4.0],
+                uv_origin: [16, 27],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            },
+        ],
+    }
+}
+
+pub(super) fn build_ghast_64x32() -> EntityRig {
+    let mut parts = vec![
+        // Main 16x16x16 floating body cube (scaled 4.0x in world -> 4x4x4 blocks)
+        ModelPartBox {
+            bone: BoneId::Body,
+            pivot_px: [0.0, 16.0, 0.0],
+            offset_px: [-8.0, -8.0, -8.0],
+            size_px: [16.0, 16.0, 16.0],
+            uv_origin: [0, 0],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+    ];
+    // 9 dangling tentacles (3x3 grid beneath the body, varying Vanilla lengths 9..13px)
+    let lengths: [f32; 9] = [9.0, 11.0, 10.0, 12.0, 13.0, 11.0, 10.0, 12.0, 9.0];
+    let mut idx = 0usize;
+    for rz in [-5.0_f32, 0.0, 5.0] {
+        for rx in [-5.0_f32, 0.0, 5.0] {
+            let len = lengths[idx];
+            parts.push(ModelPartBox {
+                bone: if idx % 2 == 0 {
+                    BoneId::RightLeg
+                } else {
+                    BoneId::LeftLeg
+                },
+                pivot_px: [rx, 8.5, rz],
+                offset_px: [-1.0, -len, -1.0],
+                size_px: [2.0, len, 2.0],
+                uv_origin: [0, 0],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            });
+            idx += 1;
+        }
+    }
+    EntityRig {
+        kind: EntityRigKind::Ghast,
+        tex_width: 64,
+        tex_height: 32,
+        parts,
+    }
+}
+
+pub(super) fn build_blaze_64x32() -> EntityRig {
+    let mut parts = vec![
+        // Flaming Blaze Head (8x8x8)
+        ModelPartBox {
+            bone: BoneId::Head,
+            pivot_px: [0.0, 24.0, 0.0],
+            offset_px: [-4.0, -4.0, -4.0],
+            size_px: [8.0, 8.0, 8.0],
+            uv_origin: [0, 0],
+            inflate_px: 0.0,
+            is_overlay: false,
+            mirror_uv: false,
+            base_pitch_rad: 0.0,
+        },
+    ];
+    // 3 tiers x 4 = 12 orbiting rising/falling Blaze Rods (2x8x2, uv [0, 16])
+    // Tier index encoded in pivot_px[1] (22.0 = upper, 16.0 = middle, 8.0 = lower) and rod index in pivot_px[0] (0..3)
+    let tier_y = [22.0_f32, 16.0, 8.0];
+    for &ty in &tier_y {
+        for r in 0..4 {
+            parts.push(ModelPartBox {
+                bone: BoneId::Body,
+                pivot_px: [r as f32, ty, 0.0],
+                offset_px: [-1.0, -4.0, -1.0],
+                size_px: [2.0, 8.0, 2.0],
+                uv_origin: [0, 16],
+                inflate_px: 0.0,
+                is_overlay: false,
+                mirror_uv: false,
+                base_pitch_rad: 0.0,
+            });
+        }
+    }
+    EntityRig {
+        kind: EntityRigKind::Blaze,
+        tex_width: 64,
+        tex_height: 32,
+        parts,
+    }
+}

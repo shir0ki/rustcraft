@@ -31,7 +31,11 @@ pub fn parse_java_lan_announcement(payload: &str, sender_ip: &str) -> Option<Lan
     }
     Some(LanServer {
         edition: ServerEdition::Java,
-        motd: if motd.is_empty() { "LAN World".to_owned() } else { motd },
+        motd: if motd.is_empty() {
+            "LAN World".to_owned()
+        } else {
+            motd
+        },
         host: sender_ip.to_owned(),
         port,
     })
@@ -59,7 +63,11 @@ pub fn parse_bedrock_lan_pong(buf: &[u8], sender_ip: &str) -> Option<LanServer> 
         .unwrap_or(19132);
     Some(LanServer {
         edition: ServerEdition::Bedrock,
-        motd: if motd.is_empty() { "Bedrock LAN World".to_owned() } else { motd },
+        motd: if motd.is_empty() {
+            "Bedrock LAN World".to_owned()
+        } else {
+            motd
+        },
         host: sender_ip.to_owned(),
         port,
     })
@@ -84,6 +92,9 @@ pub fn scan_lan_once(edition: ServerEdition, listen_window: Duration) -> Vec<Lan
                 }
             }
         }
+        #[cfg(not(feature = "bedrock-experimental"))]
+        ServerEdition::Bedrock => {}
+        #[cfg(feature = "bedrock-experimental")]
         ServerEdition::Bedrock => {
             let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
                 return found;
@@ -107,14 +118,78 @@ pub fn scan_lan_once(edition: ServerEdition, listen_window: Duration) -> Vec<Lan
     found
 }
 
+/// N58 (v227): Format a Vanilla Java Edition LAN multicast announcement packet.
+pub fn format_java_lan_announcement(motd: &str, port: u16) -> String {
+    let clean_motd = motd.replace(['\r', '\n'], " ");
+    format!("[MOTD]{clean_motd}[/MOTD][AD]{port}[/AD]")
+}
+
+/// N58 (v227): Periodic UDP multicast broadcaster sending `[MOTD]...[/MOTD][AD]<port>[/AD]`
+/// to `224.0.2.60:4445` every 1.5 seconds until stopped or dropped.
+pub struct JavaLanBroadcaster {
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pub port: u16,
+    pub motd: String,
+}
+
+impl JavaLanBroadcaster {
+    pub fn start(motd: String, port: u16) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_flag);
+        let payload = format_java_lan_announcement(&motd, port);
+        let handle = std::thread::Builder::new()
+            .name("rc-lan-broadcaster".to_owned())
+            .spawn(move || {
+                let target = SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 60), 4445);
+                if let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
+                    let _ = sock.set_multicast_ttl_v4(4);
+                    while !stop_c.load(Ordering::Acquire) {
+                        let _ = sock.send_to(payload.as_bytes(), target);
+                        for _ in 0..15 {
+                            if stop_c.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            stop_flag,
+            handle,
+            port,
+            motd,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for JavaLanBroadcaster {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_java_lan_multicast_string() {
-        let srv = parse_java_lan_announcement("[MOTD]Alex's World[/MOTD][AD]51234[/AD]", "192.168.1.42")
-            .expect("java lan");
+        let srv =
+            parse_java_lan_announcement("[MOTD]Alex's World[/MOTD][AD]51234[/AD]", "192.168.1.42")
+                .expect("java lan");
         assert_eq!(srv.edition, ServerEdition::Java);
         assert_eq!(srv.motd, "Alex's World");
         assert_eq!(srv.host, "192.168.1.42");
@@ -131,5 +206,14 @@ mod tests {
         assert_eq!(srv.edition, ServerEdition::Bedrock);
         assert_eq!(srv.motd, "Dorm Survival");
         assert_eq!(srv.port, 19132);
+    }
+
+    #[test]
+    fn n58_formats_and_roundtrips_java_lan_announcement() {
+        let pkt = format_java_lan_announcement("Steve - 我的世界", 45678);
+        assert_eq!(pkt, "[MOTD]Steve - 我的世界[/MOTD][AD]45678[/AD]");
+        let parsed = parse_java_lan_announcement(&pkt, "192.168.1.9").expect("roundtrip");
+        assert_eq!(parsed.motd, "Steve - 我的世界");
+        assert_eq!(parsed.port, 45678);
     }
 }

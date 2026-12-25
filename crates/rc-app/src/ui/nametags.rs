@@ -1,19 +1,26 @@
 //! 3D-to-2D screen-space projected floating nametags above remote players & entities.
 //!
 //! Projects `(x, y + 2.18, z)` through the active `Camera::view_proj`, culls behind-camera
-//! or >32-block entities, and renders with edition-authentic Java vs. Bedrock pill styling.
+//! or out-of-range entities, hides sneaking players when occluded behind solid blocks, and
+//! renders full `#RRGGBB` server rank prefixes via the W61 GPU Glyph Atlas.
 
 use glam::{Mat4, Vec4};
+use rc_proto::text_component::StyledTextSpan;
 
 use crate::renderer::HudVertex;
-use crate::ui::font::{draw_text_centered, push_rect};
+use crate::ui::font::{
+    draw_styled_spans_centered, draw_text_centered, push_rect, styled_spans_width, text_width,
+};
 use crate::ui::theme::UiTheme;
 
 #[derive(Clone, Debug)]
 pub struct NametagEntry {
     pub world_pos: [f32; 3],
     pub label: String,
+    pub spans: Vec<StyledTextSpan>,
     pub sneaking: bool,
+    /// True when the line-of-sight from the camera to the entity's head is blocked by a solid block.
+    pub occluded: bool,
 }
 
 /// Project & render floating nametags directly into `top_out` HUD vertices.
@@ -45,7 +52,11 @@ pub fn append_floating_nametags_with_distance(
     let safe_aspect = aspect.max(0.5);
 
     for tag in tags {
-        if tag.label.is_empty() {
+        if tag.label.is_empty() && tag.spans.is_empty() {
+            continue;
+        }
+        // Vanilla Java: sneaking players' nametags are completely hidden behind solid blocks
+        if tag.sneaking && tag.occluded {
             continue;
         }
         let dx = tag.world_pos[0] - cam_pos[0];
@@ -57,10 +68,11 @@ pub fn append_floating_nametags_with_distance(
         }
         let dist = dist_sq.sqrt();
 
+        let y_off = if tag.sneaking { 1.88 } else { 2.18 };
         let clip = view_proj
             * Vec4::new(
                 tag.world_pos[0],
-                tag.world_pos[1] + 2.18,
+                tag.world_pos[1] + y_off,
                 tag.world_pos[2],
                 1.0,
             );
@@ -75,22 +87,51 @@ pub fn append_floating_nametags_with_distance(
 
         // Subtle distance scaling clamped so far tags stay readable
         let scale = (0.0046 * (6.0 / dist.max(3.0)).clamp(0.68, 1.08)).clamp(0.0030, 0.0050);
-        let text = tag.label.to_ascii_uppercase();
-        let char_w = (scale * 6.0) / safe_aspect;
         let pad_x = 0.012 / safe_aspect;
-        let half_w = (text.len() as f32 * char_w) * 0.5 + pad_x;
+        let label_w = if !tag.spans.is_empty() {
+            styled_spans_width(&tag.spans, scale, safe_aspect)
+        } else {
+            text_width(&tag.label, scale, safe_aspect)
+        };
+        let half_w = label_w * 0.5 + pad_x;
         let half_h = scale * 4.8 + 0.006;
 
-        let alpha_mult = if tag.sneaking { 0.35 } else { 1.0 };
+        // Sneaking dims the nametag pill & text; behind-wall non-sneaking players also dim subtly like Vanilla
+        let alpha_mult = if tag.sneaking {
+            0.32
+        } else if tag.occluded {
+            0.42
+        } else {
+            1.0
+        };
         let bg_col = match theme {
             // Java Edition: classic 25% black translucent nametag backdrop
             UiTheme::Java => [0.0, 0.0, 0.0, 0.28 * alpha_mult],
             // Bedrock Edition: higher-contrast dark slate gamertag pill
             UiTheme::Bedrock => [0.05, 0.07, 0.10, 0.48 * alpha_mult],
         };
-        let txt_col = [0.96, 0.97, 1.0, 0.96 * alpha_mult];
 
-        push_rect(out, nx - half_w, ny - half_h, nx + half_w, ny + half_h, bg_col);
-        draw_text_centered(out, &text, nx, ny, scale, safe_aspect, txt_col);
+        push_rect(
+            out,
+            nx - half_w,
+            ny - half_h,
+            nx + half_w,
+            ny + half_h,
+            bg_col,
+        );
+        if !tag.spans.is_empty() {
+            draw_styled_spans_centered(
+                out,
+                &tag.spans,
+                nx,
+                ny,
+                scale,
+                safe_aspect,
+                0.96 * alpha_mult,
+            );
+        } else {
+            let txt_col = [0.96, 0.97, 1.0, 0.96 * alpha_mult];
+            draw_text_centered(out, &tag.label, nx, ny, scale, safe_aspect, txt_col);
+        }
     }
 }

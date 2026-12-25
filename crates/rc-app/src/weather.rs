@@ -68,6 +68,99 @@ pub fn resolve_lightning_strike(target: [i32; 3], rods: &[[i32; 3]]) -> [i32; 3]
     best.map_or(target, |(_, pos)| pos)
 }
 
+/// A single world `(x, z)` precipitation curtain column clamped by sky-blocking roofs.
+#[derive(Copy, Clone, Debug)]
+pub struct PrecipColumn {
+    pub x: i32,
+    pub z: i32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub is_snow: bool,
+    pub light: f32,
+}
+
+/// Build precipitation curtain columns around `camera_pos` within `radius` (10 for Fancy, 5 for Fast).
+/// Each `(wx, wz)` column independently queries its biome precipitation type (so biome borders show
+/// rain and snow side-by-side, while deserts stay dry) and clamps `y_min` to the top of the highest
+/// precipitation-blocking block so caves and eaves remain completely dry.
+pub fn build_precip_columns<B, S, L>(
+    camera_pos: Vec3,
+    radius: i32,
+    raining: bool,
+    mut biome_at: B,
+    mut precip_top_y: S,
+    mut light_at: L,
+) -> Vec<PrecipColumn>
+where
+    B: FnMut(i32, i32) -> BiomeKind,
+    S: FnMut(i32, i32) -> f32,
+    L: FnMut(i32, i32, f32) -> f32,
+{
+    if !raining || radius <= 0 {
+        return Vec::new();
+    }
+    let px = camera_pos.x.floor() as i32;
+    let pz = camera_pos.z.floor() as i32;
+    let y_bot_limit = camera_pos.y - 12.0;
+    let y_top = camera_pos.y + 12.0;
+    let side = (radius * 2 + 1) as usize;
+    let mut out = Vec::with_capacity(side * side);
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let wx = px + dx;
+            let wz = pz + dz;
+            let biome = biome_at(wx, wz);
+            let precip = precipitation_for_biome(biome, true);
+            if precip == PrecipitationKind::None {
+                continue;
+            }
+            let roof = precip_top_y(wx, wz);
+            let y_min = roof.max(y_bot_limit);
+            if y_min >= y_top {
+                continue;
+            }
+            let sample_y = y_min + 0.5;
+            let light = light_at(wx, wz, sample_y).clamp(0.08, 1.0);
+            out.push(PrecipColumn {
+                x: wx,
+                z: wz,
+                y_min,
+                y_max: y_top,
+                is_snow: precip == PrecipitationKind::Snow,
+                light,
+            });
+        }
+    }
+    out
+}
+
+/// W44: Active 3D forked lightning bolt (`0.15s` duration, flashes twice, illuminates sky & clouds).
+#[derive(Copy, Clone, Debug)]
+pub struct LightningBolt {
+    pub pos: Vec3,
+    pub seed: u64,
+    pub remaining: f32,
+    pub duration: f32,
+}
+
+impl LightningBolt {
+    /// Returns visible flash intensity (`0.0..=1.0`) for two crisp flashes across `0.15s`.
+    pub fn flash_intensity(&self) -> f32 {
+        if self.remaining <= 0.0 || self.duration <= 0.0 {
+            return 0.0;
+        }
+        let prog = 1.0 - (self.remaining / self.duration).clamp(0.0, 1.0);
+        // Flash 1: 0.00..0.42, brief dark gap 0.42..0.58, Flash 2: 0.58..1.00
+        if prog < 0.42 {
+            1.0 - (prog / 0.42) * 0.25
+        } else if prog < 0.58 {
+            0.0
+        } else {
+            1.0 - ((prog - 0.58) / 0.42) * 0.35
+        }
+    }
+}
+
 pub struct WeatherState {
     pub kind: WeatherKind,
     pub rain_strength: f32,
@@ -75,6 +168,8 @@ pub struct WeatherState {
     lightning_cooldown: f32,
     rng: u64,
     pub drops: Vec<Vec3>,
+    pub columns: Vec<PrecipColumn>,
+    pub lightning_bolts: Vec<LightningBolt>,
 }
 
 impl WeatherState {
@@ -86,6 +181,8 @@ impl WeatherState {
             lightning_cooldown: 4.5,
             rng: 0xD1B5_4A32_D192_ED03,
             drops: Vec::with_capacity(240),
+            columns: Vec::with_capacity(441),
+            lightning_bolts: Vec::new(),
         }
     }
 
@@ -103,11 +200,35 @@ impl WeatherState {
         self.kind
     }
 
+    /// Spawn a 3D forked lightning bolt at world `pos` (`0.15s` double flash) and light up the sky.
+    pub fn spawn_lightning_bolt(&mut self, pos: Vec3) {
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.lightning_bolts.push(LightningBolt {
+            pos,
+            seed: self.rng,
+            remaining: 0.15,
+            duration: 0.15,
+        });
+        self.thunder_flash = 1.0;
+    }
+
     pub fn step_thunder_flash(&mut self, dt: f32) -> bool {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
-        self.thunder_flash = (self.thunder_flash - dt * 3.8).max(0.0);
+        for bolt in &mut self.lightning_bolts {
+            bolt.remaining -= dt;
+        }
+        self.lightning_bolts.retain(|b| b.remaining > 0.0);
+        let bolt_flash = self
+            .lightning_bolts
+            .iter()
+            .map(LightningBolt::flash_intensity)
+            .fold(0.0f32, f32::max);
+        self.thunder_flash = ((self.thunder_flash - dt * 3.8).max(0.0)).max(bolt_flash);
         if self.kind == WeatherKind::Thunder {
             self.lightning_cooldown -= dt;
             if self.lightning_cooldown <= 0.0 {
@@ -119,8 +240,36 @@ impl WeatherState {
         false
     }
 
+    /// Rebuild per-column rain/snow curtains around `camera_pos` for the current frame.
+    pub fn rebuild_columns<B, S, L>(
+        &mut self,
+        camera_pos: Vec3,
+        radius: i32,
+        enabled: bool,
+        biome_at: B,
+        precip_top_y: S,
+        light_at: L,
+    ) where
+        B: FnMut(i32, i32) -> BiomeKind,
+        S: FnMut(i32, i32) -> f32,
+        L: FnMut(i32, i32, f32) -> f32,
+    {
+        if !enabled || self.rain_strength < 0.03 {
+            self.columns.clear();
+            return;
+        }
+        self.columns =
+            build_precip_columns(camera_pos, radius, true, biome_at, precip_top_y, light_at);
+    }
+
     /// Step weather rain/snow particles for `biome` and return `true` when a thunder lightning strike fires.
-    pub fn step_in_biome<F>(&mut self, dt: f32, camera_pos: Vec3, biome: BiomeKind, mut surface_y: F) -> bool
+    pub fn step_in_biome<F>(
+        &mut self,
+        dt: f32,
+        camera_pos: Vec3,
+        biome: BiomeKind,
+        mut surface_y: F,
+    ) -> bool
     where
         F: FnMut(i32, i32) -> f32,
     {
@@ -130,14 +279,22 @@ impl WeatherState {
             (WeatherKind::Rain, _) => 0.85,
             (WeatherKind::Thunder, _) => 1.0,
         };
-        let rate = if target_rain < self.rain_strength { 3.6 } else { 2.2 };
+        let rate = if target_rain < self.rain_strength {
+            3.6
+        } else {
+            2.2
+        };
         if dt.is_finite() && dt > 0.0 {
             self.rain_strength += (target_rain - self.rain_strength) * (dt * rate).min(1.0);
         }
         let struck = self.step_thunder_flash(dt);
 
         if self.rain_strength < 0.03 {
-            self.rain_strength = if target_rain == 0.0 { 0.0 } else { self.rain_strength };
+            self.rain_strength = if target_rain == 0.0 {
+                0.0
+            } else {
+                self.rain_strength
+            };
             self.drops.clear();
             return struck;
         }
@@ -152,7 +309,8 @@ impl WeatherState {
             let rz = (self.next_f32() - 0.5) * 26.0;
             let cand = camera_pos + Vec3::new(rx, ry, rz);
             let roof = surface_y(cand.x.floor() as i32, cand.z.floor() as i32);
-            self.drops.push(Vec3::new(cand.x, cand.y.max(roof + 0.6), cand.z));
+            self.drops
+                .push(Vec3::new(cand.x, cand.y.max(roof + 0.6), cand.z));
         }
 
         let fall_speed = 21.0 * dt;
@@ -163,7 +321,10 @@ impl WeatherState {
             p.y -= fall_speed;
             p.x += wind_x;
             let roof = surface_y(p.x.floor() as i32, p.z.floor() as i32);
-            if p.y <= roof + 0.35 || p.y < camera_pos.y - 6.0 || (p - camera_pos).length_squared() > 22.0 * 22.0 {
+            if p.y <= roof + 0.35
+                || p.y < camera_pos.y - 6.0
+                || (p - camera_pos).length_squared() > 22.0 * 22.0
+            {
                 let rx = (self.next_f32() - 0.5) * 26.0;
                 let ry = 10.0 + self.next_f32() * 10.0;
                 let rz = (self.next_f32() - 0.5) * 26.0;
@@ -179,20 +340,50 @@ impl WeatherState {
     }
 }
 
+impl Default for WeatherState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn precipitation_matches_biome_rules() {
-        assert_eq!(precipitation_for_biome(BiomeKind::Desert, true), PrecipitationKind::None);
-        assert_eq!(precipitation_for_biome(BiomeKind::Taiga, true), PrecipitationKind::Snow);
-        assert_eq!(precipitation_for_biome(BiomeKind::Plains, true), PrecipitationKind::Rain);
-        assert_eq!(precipitation_for_biome(BiomeKind::Forest, true), PrecipitationKind::Rain);
-        assert_eq!(precipitation_for_biome(BiomeKind::Ocean, true), PrecipitationKind::Rain);
-        assert_eq!(precipitation_for_biome(BiomeKind::PaleGarden, true), PrecipitationKind::Rain);
-        assert_eq!(precipitation_for_biome(BiomeKind::Taiga, false), PrecipitationKind::None);
-        assert_eq!(precipitation_for_biome(BiomeKind::Plains, false), PrecipitationKind::None);
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Desert, true),
+            PrecipitationKind::None
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Taiga, true),
+            PrecipitationKind::Snow
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Plains, true),
+            PrecipitationKind::Rain
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Forest, true),
+            PrecipitationKind::Rain
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Ocean, true),
+            PrecipitationKind::Rain
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::PaleGarden, true),
+            PrecipitationKind::Rain
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Taiga, false),
+            PrecipitationKind::None
+        );
+        assert_eq!(
+            precipitation_for_biome(BiomeKind::Plains, false),
+            PrecipitationKind::None
+        );
     }
 
     #[test]
@@ -205,7 +396,10 @@ mod tests {
         assert_eq!(resolve_lightning_strike(target, &[edge_rod]), edge_rod);
         let mid_rod = [40, 68, 30];
         let near_rod = [-10, 72, 10];
-        assert_eq!(resolve_lightning_strike(target, &[far_rod, mid_rod, near_rod]), near_rod);
+        assert_eq!(
+            resolve_lightning_strike(target, &[far_rod, mid_rod, near_rod]),
+            near_rod
+        );
     }
 
     #[test]

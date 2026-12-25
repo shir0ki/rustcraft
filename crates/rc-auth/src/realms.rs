@@ -1,7 +1,8 @@
 //! Official Minecraft Java Realms REST API client (`/worlds` and `/worlds/{id}/join`).
 
+use serde::Deserialize;
+
 use crate::http::{AuthHttpTransport, HttpRequest};
-use crate::json::parse_json;
 use crate::{AuthError, AuthStep, GameSession, RealmEndpoint};
 
 pub const DEFAULT_REALMS_BASE_URL: &str = "https://pc.realms.minecraft.net";
@@ -20,17 +21,51 @@ pub struct RealmWorld {
     pub minigame_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RealmsErrorPayload {
+    #[serde(rename = "errorCode")]
+    error_code: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RealmsWorldsResponse {
+    servers: Vec<RealmServerWire>,
+}
+
+#[derive(Deserialize)]
+struct RealmServerWire {
+    id: Option<u64>,
+    name: Option<String>,
+    motd: Option<String>,
+    owner: Option<String>,
+    state: Option<String>,
+    expired: Option<bool>,
+    #[serde(rename = "worldType")]
+    world_type: Option<String>,
+    #[serde(rename = "minigameName")]
+    minigame_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RealmJoinResponse {
+    address: Option<String>,
+}
+
 /// Build the official Java Realms `Cookie` header (`sid=token:<token>:<uuid_nodashes>;user=<name>;version=<ver>`).
-pub fn build_realms_cookie(session: &GameSession, client_version: &str) -> Result<String, AuthError> {
+pub fn build_realms_cookie(
+    session: &GameSession,
+    client_version: &str,
+) -> Result<String, AuthError> {
     let token = session
         .access_token
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or(AuthError::OfflineSessionUnsupported)?;
-    let has_cookie_ctrl = |s: &str| {
-        s.bytes().any(|b| b == b';' || b < 0x20 || b == 0x7f)
-    };
-    if has_cookie_ctrl(token) || has_cookie_ctrl(&session.username) || has_cookie_ctrl(client_version) {
+    let has_cookie_ctrl = |s: &str| s.bytes().any(|b| b == b';' || b < 0x20 || b == 0x7f);
+    if has_cookie_ctrl(token)
+        || has_cookie_ctrl(&session.username)
+        || has_cookie_ctrl(client_version)
+    {
         return Err(AuthError::InvalidResponse {
             step: AuthStep::ResolveRealmAddress,
             detail: "illegal character in Realms cookie field".to_owned(),
@@ -72,10 +107,12 @@ pub fn parse_host_port(address: &str) -> Result<(String, u16), AuthError> {
             });
         }
         let port = if let Some(port_str) = after.strip_prefix(':') {
-            port_str.parse::<u16>().map_err(|_| AuthError::InvalidResponse {
-                step: AuthStep::ResolveRealmAddress,
-                detail: format!("invalid port in '{trimmed}'"),
-            })?
+            port_str
+                .parse::<u16>()
+                .map_err(|_| AuthError::InvalidResponse {
+                    step: AuthStep::ResolveRealmAddress,
+                    detail: format!("invalid port in '{trimmed}'"),
+                })?
         } else if after.is_empty() {
             25565
         } else {
@@ -95,10 +132,12 @@ pub fn parse_host_port(address: &str) -> Result<(String, u16), AuthError> {
 
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
         if !host.contains(':') {
-            let port = port_str.parse::<u16>().map_err(|_| AuthError::InvalidResponse {
-                step: AuthStep::ResolveRealmAddress,
-                detail: format!("invalid port in '{trimmed}'"),
-            })?;
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| AuthError::InvalidResponse {
+                    step: AuthStep::ResolveRealmAddress,
+                    detail: format!("invalid port in '{trimmed}'"),
+                })?;
             if host.is_empty() || port == 0 {
                 return Err(AuthError::InvalidResponse {
                     step: AuthStep::ResolveRealmAddress,
@@ -130,9 +169,9 @@ fn map_realms_http_error(status: u16, body: &str, retry_after_secs: Option<u64>)
     }
     if status == 403 {
         let lower = body.to_ascii_lowercase();
-        let code_6002 = parse_json(body)
+        let code_6002 = serde_json::from_str::<RealmsErrorPayload>(body)
             .ok()
-            .and_then(|v| v.get_u64("errorCode"))
+            .and_then(|v| v.error_code)
             == Some(6002);
         if code_6002 || lower.contains("tos") || lower.contains("terms of service") {
             return AuthError::RealmsTosNotAccepted;
@@ -159,33 +198,31 @@ pub fn list_realms(
         .with_header("Accept", "application/json");
     let resp = transport.send(&req)?;
     if resp.status != 200 {
-        return Err(map_realms_http_error(resp.status, &resp.body, resp.retry_after_secs));
+        return Err(map_realms_http_error(
+            resp.status,
+            &resp.body,
+            resp.retry_after_secs,
+        ));
     }
-    let json = parse_json(&resp.body).map_err(|detail| AuthError::InvalidResponse {
-        step: AuthStep::ResolveRealmAddress,
-        detail,
-    })?;
-    let servers = json
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| AuthError::InvalidResponse {
+    let parsed: RealmsWorldsResponse =
+        serde_json::from_str(&resp.body).map_err(|e| AuthError::InvalidResponse {
             step: AuthStep::ResolveRealmAddress,
-            detail: "missing 'servers' array in Realms /worlds response".to_owned(),
+            detail: format!("invalid Realms /worlds payload: {e}"),
         })?;
-    let mut out = Vec::with_capacity(servers.len());
-    for item in servers {
-        let Some(id) = item.get_u64("id") else {
+    let mut out = Vec::with_capacity(parsed.servers.len());
+    for item in parsed.servers {
+        let Some(id) = item.id else {
             continue;
         };
         out.push(RealmWorld {
             id,
-            name: item.get_str("name").unwrap_or("Unnamed Realm").to_owned(),
-            motd: item.get_str("motd").unwrap_or("").to_owned(),
-            owner: item.get_str("owner").unwrap_or("").to_owned(),
-            state: item.get_str("state").unwrap_or("CLOSED").to_owned(),
-            expired: item.get_bool("expired").unwrap_or(false),
-            world_type: item.get_str("worldType").unwrap_or("NORMAL").to_owned(),
-            minigame_name: item.get_str("minigameName").map(str::to_owned),
+            name: item.name.unwrap_or_else(|| "Unnamed Realm".to_owned()),
+            motd: item.motd.unwrap_or_default(),
+            owner: item.owner.unwrap_or_default(),
+            state: item.state.unwrap_or_else(|| "CLOSED".to_owned()),
+            expired: item.expired.unwrap_or(false),
+            world_type: item.world_type.unwrap_or_else(|| "NORMAL".to_owned()),
+            minigame_name: item.minigame_name,
         });
     }
     Ok(out)
@@ -207,19 +244,22 @@ pub fn join_realm(
         .with_header("Accept", "application/json");
     let resp = transport.send(&req)?;
     if resp.status != 200 {
-        return Err(map_realms_http_error(resp.status, &resp.body, resp.retry_after_secs));
+        return Err(map_realms_http_error(
+            resp.status,
+            &resp.body,
+            resp.retry_after_secs,
+        ));
     }
-    let json = parse_json(&resp.body).map_err(|detail| AuthError::InvalidResponse {
-        step: AuthStep::ResolveRealmAddress,
-        detail,
-    })?;
-    let addr = json
-        .get_str("address")
-        .ok_or_else(|| AuthError::InvalidResponse {
+    let parsed: RealmJoinResponse =
+        serde_json::from_str(&resp.body).map_err(|e| AuthError::InvalidResponse {
             step: AuthStep::ResolveRealmAddress,
-            detail: "missing 'address' in Realms /join response".to_owned(),
+            detail: format!("invalid Realms /join payload: {e}"),
         })?;
-    let (host, port) = parse_host_port(addr)?;
+    let addr = parsed.address.ok_or_else(|| AuthError::InvalidResponse {
+        step: AuthStep::ResolveRealmAddress,
+        detail: "missing 'address' in Realms /join response".to_owned(),
+    })?;
+    let (host, port) = parse_host_port(&addr)?;
     Ok(RealmEndpoint {
         realm_id,
         name: realm_name.into(),
@@ -230,6 +270,7 @@ pub fn join_realm(
 
 /// Join a Realm with automatic retry on `503 Service Unavailable` (cold-starting Realm).
 /// `sleep_fn` is injected so tests run instantaneously without real sleeps.
+#[allow(clippy::too_many_arguments)]
 pub fn join_realm_with_retry<S>(
     transport: &dyn AuthHttpTransport,
     base_url: &str,
@@ -247,9 +288,19 @@ where
     let attempts = max_attempts.max(1);
     let mut last_err = None;
     for attempt in 0..attempts {
-        match join_realm(transport, base_url, session, realm_id, name.clone(), client_version) {
+        match join_realm(
+            transport,
+            base_url,
+            session,
+            realm_id,
+            name.clone(),
+            client_version,
+        ) {
             Ok(ep) => return Ok(ep),
-            Err(AuthError::RealmRetryable { retry_after_secs, message }) => {
+            Err(AuthError::RealmRetryable {
+                retry_after_secs,
+                message,
+            }) => {
                 if attempt + 1 < attempts {
                     sleep_fn(retry_after_secs);
                     last_err = Some(AuthError::RealmRetryable {

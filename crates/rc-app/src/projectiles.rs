@@ -14,10 +14,46 @@ pub struct ArrowEntity {
     pub is_ender_pearl: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProjectileKind {
+    Arrow,
+    SpectralArrow,
+    Trident,
+    EnderPearl,
+    EyeOfEnder,
+    Snowball,
+    Egg,
+    Potion,
+    Fireball,
+    SmallFireball,
+    WindCharge,
+    FishingBobber,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct ArrowRender {
     pub pos: Vec3,
     pub dir: Vec3,
+    pub kind: ProjectileKind,
+    pub age: f32,
+}
+
+/// Compute an orthonormal flight basis aligned with `dir` (`+Z` forward along velocity).
+pub fn projectile_basis_from_dir(dir: Vec3) -> glam::Mat3 {
+    let norm = dir.normalize_or_zero();
+    let forward = if norm.length_squared() < 0.001 {
+        Vec3::NEG_Z
+    } else {
+        norm
+    };
+    let up_ref = if forward.y.abs() > 0.95 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let right = up_ref.cross(forward).normalize_or_zero();
+    let up = forward.cross(right).normalize_or_zero();
+    glam::Mat3::from_cols(right, up, forward)
 }
 
 #[derive(Clone, Debug)]
@@ -46,8 +82,16 @@ impl ProjectileStore {
     /// Fire a vanilla arrow with explicit draw-scaled speed & damage.
     pub fn spawn_arrow_with_damage(&mut self, origin: Vec3, dir: Vec3, speed: f32, damage: f32) {
         let norm = dir.normalize_or_zero();
-        let d = if norm.length_squared() < 0.001 { Vec3::NEG_Z } else { norm };
-        let safe_speed = if speed.is_finite() { speed.clamp(12.0, 48.0) } else { 12.0 };
+        let d = if norm.length_squared() < 0.001 {
+            Vec3::NEG_Z
+        } else {
+            norm
+        };
+        let safe_speed = if speed.is_finite() {
+            speed.clamp(12.0, 48.0)
+        } else {
+            12.0
+        };
         self.arrows.push(ArrowEntity {
             pos: origin + d * 0.55,
             vel: d * safe_speed,
@@ -65,7 +109,11 @@ impl ProjectileStore {
     /// Throw a vanilla Ender Pearl projectile.
     pub fn spawn_ender_pearl(&mut self, origin: Vec3, dir: Vec3) {
         let norm = dir.normalize_or_zero();
-        let d = if norm.length_squared() < 0.001 { Vec3::NEG_Z } else { norm };
+        let d = if norm.length_squared() < 0.001 {
+            Vec3::NEG_Z
+        } else {
+            norm
+        };
         self.arrows.push(ArrowEntity {
             pos: origin + d * 0.55,
             vel: d * 24.0 + Vec3::Y * 3.0,
@@ -199,6 +247,12 @@ impl ProjectileStore {
             .map(|a| ArrowRender {
                 pos: a.pos,
                 dir: a.dir,
+                kind: if a.is_ender_pearl {
+                    ProjectileKind::EnderPearl
+                } else {
+                    ProjectileKind::Arrow
+                },
+                age: a.age,
             })
             .collect()
     }

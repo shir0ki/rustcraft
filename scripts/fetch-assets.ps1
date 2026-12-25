@@ -4,22 +4,42 @@
     public version manifest into the local (gitignored) `assets/` directory.
 
 .DESCRIPTION
-    This repository does NOT redistribute any Mojang copyrighted files.
-    This helper script is intended for users who legally own Minecraft: Java Edition
-    to populate their local `assets/minecraft.jar` (and optionally `assets/objects/`
-    audio files) directly from Mojang's official servers with SHA-1 verification.
+    NOTICE: RustCraft does NOT redistribute any Mojang copyrighted files.
+    This helper script is strictly intended for users who legally own
+    Minecraft: Java Edition (or prefer populating a local `assets/` directory
+    rather than reusing an existing `.minecraft` installation).
+
+    Downloading `server.jar` is disabled by default and requires explicitly
+    passing BOTH `-IncludeServer` and `-AcceptMinecraftEula`.
 
 .EXAMPLE
     .\scripts\fetch-assets.ps1
-    .\scripts\fetch-assets.ps1 -Version 1.21.4 -WithAudio
+    .\scripts\fetch-assets.ps1 -Version 26.4.1 -WithAudio
+    .\scripts\fetch-assets.ps1 -IncludeServer -AcceptMinecraftEula
 #>
 param(
     [string]$Version = "latest",
     [string]$OutDir = "",
-    [switch]$WithAudio
+    [switch]$WithAudio,
+    [switch]$IncludeServer,
+    [switch]$AcceptMinecraftEula
 )
 
 $ErrorActionPreference = "Stop"
+
+Write-Host "========================================================================" -ForegroundColor Yellow
+Write-Host " [NOTICE] Official Minecraft: Java Edition Ownership & EULA Reminder" -ForegroundColor Yellow
+Write-Host " RustCraft is an independent MIT-licensed client and does NOT bundle" -ForegroundColor Yellow
+Write-Host " Mojang assets. Only run this script if you legally own Minecraft:" -ForegroundColor Yellow
+Write-Host " Java Edition and agree to the Minecraft EULA (https://aka.ms/MinecraftEULA)." -ForegroundColor Yellow
+Write-Host " Tip: If the official launcher is already installed, RustCraft can" -ForegroundColor Yellow
+Write-Host " read your local .minecraft directory read-only with zero downloads." -ForegroundColor Yellow
+Write-Host "========================================================================" -ForegroundColor Yellow
+
+if ($IncludeServer -and -not $AcceptMinecraftEula) {
+    throw "Downloading server.jar requires explicitly passing -AcceptMinecraftEula to confirm acceptance of https://aka.ms/MinecraftEULA."
+}
+
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "assets"
@@ -64,33 +84,36 @@ if ($needDownload) {
     Write-Host "[assets] Verified minecraft.jar ($sizeMb MB)." -ForegroundColor Green
 }
 
-
-$serverInfo = $verMeta.downloads.server
-if ($serverInfo) {
-    $serverDir = Join-Path $OutDir "server"
-    New-Item -ItemType Directory -Force -Path $serverDir | Out-Null
-    $serverJarPath = Join-Path $serverDir "server.jar"
-    $needServer = $true
-    if (Test-Path $serverJarPath) {
-        $existingSrvHash = (Get-FileHash -Algorithm SHA1 -LiteralPath $serverJarPath).Hash.ToLowerInvariant()
-        if ($existingSrvHash -eq $serverInfo.sha1.ToLowerInvariant()) {
-            Write-Host "[assets] server/server.jar already up to date (SHA-1 verified)." -ForegroundColor Green
-            $needServer = $false
+if ($IncludeServer -and $AcceptMinecraftEula) {
+    $serverInfo = $verMeta.downloads.server
+    if ($serverInfo) {
+        $serverDir = Join-Path $OutDir "server"
+        New-Item -ItemType Directory -Force -Path $serverDir | Out-Null
+        $serverJarPath = Join-Path $serverDir "server.jar"
+        $needServer = $true
+        if (Test-Path $serverJarPath) {
+            $existingSrvHash = (Get-FileHash -Algorithm SHA1 -LiteralPath $serverJarPath).Hash.ToLowerInvariant()
+            if ($existingSrvHash -eq $serverInfo.sha1.ToLowerInvariant()) {
+                Write-Host "[assets] server/server.jar already up to date (SHA-1 verified)." -ForegroundColor Green
+                $needServer = $false
+            }
+        }
+        if ($needServer) {
+            $srvMb = [math]::Round($serverInfo.size / 1MB, 1)
+            Write-Host "[assets] Downloading Java server JAR ($srvMb MB) -> $serverJarPath" -ForegroundColor Cyan
+            $tmpSrv = "$serverJarPath.part"
+            Invoke-WebRequest -Uri $serverInfo.url -OutFile $tmpSrv -UseBasicParsing
+            $dlSrvHash = (Get-FileHash -Algorithm SHA1 -LiteralPath $tmpSrv).Hash.ToLowerInvariant()
+            if ($dlSrvHash -ne $serverInfo.sha1.ToLowerInvariant()) {
+                Remove-Item -Force $tmpSrv -ErrorAction SilentlyContinue
+                throw "SHA-1 mismatch for server.jar (expected $($serverInfo.sha1), got $dlSrvHash)"
+            }
+            Move-Item -Force $tmpSrv $serverJarPath
+            Write-Host "[assets] Verified server/server.jar ($srvMb MB)." -ForegroundColor Green
         }
     }
-    if ($needServer) {
-        $srvMb = [math]::Round($serverInfo.size / 1MB, 1)
-        Write-Host "[assets] Downloading Java server JAR ($srvMb MB) -> $serverJarPath" -ForegroundColor Cyan
-        $tmpSrv = "$serverJarPath.part"
-        Invoke-WebRequest -Uri $serverInfo.url -OutFile $tmpSrv -UseBasicParsing
-        $dlSrvHash = (Get-FileHash -Algorithm SHA1 -LiteralPath $tmpSrv).Hash.ToLowerInvariant()
-        if ($dlSrvHash -ne $serverInfo.sha1.ToLowerInvariant()) {
-            Remove-Item -Force $tmpSrv -ErrorAction SilentlyContinue
-            throw "SHA-1 mismatch for server.jar (expected $($serverInfo.sha1), got $dlSrvHash)"
-        }
-        Move-Item -Force $tmpSrv $serverJarPath
-        Write-Host "[assets] Verified server/server.jar ($srvMb MB)." -ForegroundColor Green
-    }
+} else {
+    Write-Host "[assets] Skipping server.jar (pass -IncludeServer -AcceptMinecraftEula to opt in)." -ForegroundColor DarkGray
 }
 
 if ($WithAudio) {

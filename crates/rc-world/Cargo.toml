@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+offline-sandbox = ["dep:flate2"]
+
 [dependencies]
-flate2 = "1"
+flate2 = { version = "1", optional = true }

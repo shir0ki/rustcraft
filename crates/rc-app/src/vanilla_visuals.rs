@@ -37,15 +37,74 @@ pub struct AnimatedAtlasDriver {
 impl Default for AnimatedAtlasDriver {
     fn default() -> Self {
         let mut specs = HashMap::new();
-        specs.insert(AnimatedTextureKind::WaterStill, McmetaAnimation { frame_count: 32, frametime_ticks: 2, interpolate: false });
-        specs.insert(AnimatedTextureKind::WaterFlow, McmetaAnimation { frame_count: 32, frametime_ticks: 1, interpolate: false });
-        specs.insert(AnimatedTextureKind::LavaStill, McmetaAnimation { frame_count: 20, frametime_ticks: 2, interpolate: true });
-        specs.insert(AnimatedTextureKind::LavaFlow, McmetaAnimation { frame_count: 16, frametime_ticks: 2, interpolate: true });
-        specs.insert(AnimatedTextureKind::Fire, McmetaAnimation { frame_count: 32, frametime_ticks: 1, interpolate: false });
-        specs.insert(AnimatedTextureKind::NetherPortal, McmetaAnimation { frame_count: 32, frametime_ticks: 1, interpolate: false });
-        specs.insert(AnimatedTextureKind::SeaLantern, McmetaAnimation { frame_count: 5, frametime_ticks: 4, interpolate: true });
-        specs.insert(AnimatedTextureKind::Magma, McmetaAnimation { frame_count: 3, frametime_ticks: 6, interpolate: true });
-        Self { tick_counter: 0, specs }
+        specs.insert(
+            AnimatedTextureKind::WaterStill,
+            McmetaAnimation {
+                frame_count: 32,
+                frametime_ticks: 2,
+                interpolate: false,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::WaterFlow,
+            McmetaAnimation {
+                frame_count: 32,
+                frametime_ticks: 1,
+                interpolate: false,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::LavaStill,
+            McmetaAnimation {
+                frame_count: 20,
+                frametime_ticks: 2,
+                interpolate: true,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::LavaFlow,
+            McmetaAnimation {
+                frame_count: 16,
+                frametime_ticks: 2,
+                interpolate: true,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::Fire,
+            McmetaAnimation {
+                frame_count: 32,
+                frametime_ticks: 1,
+                interpolate: false,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::NetherPortal,
+            McmetaAnimation {
+                frame_count: 32,
+                frametime_ticks: 1,
+                interpolate: false,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::SeaLantern,
+            McmetaAnimation {
+                frame_count: 5,
+                frametime_ticks: 4,
+                interpolate: true,
+            },
+        );
+        specs.insert(
+            AnimatedTextureKind::Magma,
+            McmetaAnimation {
+                frame_count: 3,
+                frametime_ticks: 6,
+                interpolate: true,
+            },
+        );
+        Self {
+            tick_counter: 0,
+            specs,
+        }
     }
 }
 
@@ -176,6 +235,8 @@ pub struct MapCanvas {
     pub locked: bool,
     /// 128 * 128 packed Vanilla map color indices.
     pub pixels: Vec<u8>,
+    /// W54: Decoded icon markers (player arrow, red X treasure mark, frame marker, etc.).
+    pub decorations: Vec<rc_proto::MapDecoration>,
 }
 
 impl MapCanvas {
@@ -185,6 +246,7 @@ impl MapCanvas {
             scale,
             locked,
             pixels: vec![0u8; 128 * 128],
+            decorations: Vec::new(),
         }
     }
 
@@ -224,6 +286,16 @@ impl MapCanvas {
         }
         out
     }
+
+    /// Convert the full 128×128 packed map canvas into an RGBA8 buffer using Vanilla's 64×4 MapColor palette.
+    pub fn to_rgba_128x128(&self) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(128 * 128 * 4);
+        for &packed in &self.pixels {
+            let c = decode_vanilla_map_color(packed);
+            rgba.extend_from_slice(&c);
+        }
+        rgba
+    }
 }
 
 /// Registry of all maps received from the server via `MapItemData`.
@@ -245,12 +317,31 @@ impl MapCanvasStore {
         h: u8,
         data: &[u8],
     ) {
+        self.update_map_with_decorations(map_id, scale, locked, Vec::new(), x, z, w, h, data);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_map_with_decorations(
+        &mut self,
+        map_id: i32,
+        scale: u8,
+        locked: bool,
+        decorations: Vec<rc_proto::MapDecoration>,
+        x: u8,
+        z: u8,
+        w: u8,
+        h: u8,
+        data: &[u8],
+    ) {
         let entry = self
             .maps
             .entry(map_id)
             .or_insert_with(|| MapCanvas::new(map_id, scale, locked));
         entry.scale = scale;
         entry.locked = locked;
+        if !decorations.is_empty() {
+            entry.decorations = decorations;
+        }
         if w > 0 && h > 0 {
             entry.apply_patch(x, z, w, h, data);
         }
@@ -278,7 +369,11 @@ pub enum SpecialBlockEntityKind {
 }
 
 /// Compute Enchanting Table floating book `(y_offset, yaw_rad, page_open)` at `time_secs`.
-pub fn enchanting_book_pose(table_pos: [i32; 3], player_pos: [f64; 3], time_secs: f32) -> (f32, f32, f32) {
+pub fn enchanting_book_pose(
+    table_pos: [i32; 3],
+    player_pos: [f64; 3],
+    time_secs: f32,
+) -> (f32, f32, f32) {
     let dx = player_pos[0] - (table_pos[0] as f64 + 0.5);
     let dz = player_pos[2] - (table_pos[2] as f64 + 0.5);
     let dist_sq = dx * dx + dz * dz;
@@ -297,7 +392,11 @@ pub fn beacon_beam_params(time_secs: f32) -> (f32, f32, f32) {
 /// (up to 2048 blocks) so distant beacons remain crisp and visible without sub-pixel aliasing.
 pub fn beacon_beam_params_at_distance(time_secs: f32, camera_dist: f32) -> (f32, f32, f32) {
     let dist_scale = (camera_dist / 96.0).clamp(1.0, 2048.0 / 96.0);
-    (0.20 * dist_scale, 0.28 * dist_scale, (time_secs * 1.25) % std::f32::consts::TAU)
+    (
+        0.20 * dist_scale,
+        0.28 * dist_scale,
+        (time_secs * 1.25) % std::f32::consts::TAU,
+    )
 }
 
 #[cfg(test)]

@@ -6,11 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-# Optional latest MC 26.4 integration (requires Rust Nightly + cmake for aws-lc-sys):
-# Enable with: cargo check -p rc-auth --features azalea
-azalea-auth = { version = "0.17.0", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", "proxy-from-env"] }
 
 [features]
 default = []
-azalea = ["dep:azalea-auth", "dep:tokio"]
+realms = []

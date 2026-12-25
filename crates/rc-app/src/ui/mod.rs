@@ -5,24 +5,31 @@
 //! - `hud`: Loading screen, Survival/Creative HUD, Status Effects, Chat & F3 Debug
 //! - `screens`: Main Menu, Pause Menu, Language, Options, Shader Packs, Multiplayer, Inventory, Crafting, Furnace & Chest
 
-pub mod unicode_font;
+#[cfg(feature = "bedrock-experimental")]
+pub mod bedrock_native;
+#[cfg(feature = "bedrock-experimental")]
+pub mod bedrock_recipe_book;
 pub mod font;
 pub mod hud;
-pub mod screens;
+pub mod modern_startup;
+pub mod modern_ui;
+pub mod modern_video;
 pub mod multiplayer_hud;
-pub mod bedrock_recipe_book;
 pub mod nametags;
-pub mod subtitles;
 pub mod scoreboard;
+pub mod screens;
+pub mod subtitles;
 pub mod theme;
+pub mod unicode_font;
 pub mod vanilla_modals;
-pub mod bedrock_native;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ScreenState {
     MainMenu,
     SingleplayerWorlds,
     CreateWorld,
+    EditWorld,
+    AssetSetupWizard,
     ConnectingLocalServer,
     InGame,
     PauseMenu,
@@ -58,11 +65,11 @@ pub enum ScreenState {
     FontSettings,
     Language,
     ShaderPacks,
-    #[cfg(feature = "optifine")]
-    OptiFine,
     Multiplayer,
     EditServer,
     DirectConnect,
+    Advancements,
+    Statistics,
     Chat,
     Dead,
 }
@@ -98,10 +105,6 @@ pub enum UiAction {
     QuitGame,
     OpenShaderPacks,
     SelectShaderPack(usize),
-    #[cfg(feature = "optifine")]
-    OpenOptiFine,
-    #[cfg(feature = "optifine")]
-    OptiFine(crate::optifine::OptiFineAction),
     ToggleGamemode,
     CycleWeather,
     SaveWorld,
@@ -122,11 +125,65 @@ pub enum UiAction {
     OpenChatSettings,
     OpenAccessibilitySettings,
     OpenResourcePacks,
+    ResourcePackSelect(usize),
+    ResourcePackUnselect(usize),
+    ResourcePackMoveUp(usize),
+    ResourcePackMoveDown(usize),
+    ResourcePackApplyAndBack,
     OpenOnlineOptions,
     OpenCreditsAttribution,
     OpenToLan,
+    // N54 (v223): First-launch visual asset setup wizard
+    RetryAssetSync,
+    ToggleWizardProxyEditor,
+    CycleWizardProxyMode,
+    ApplyWizardProxyAndRetry,
+    // N57 (v226): Singleplayer world manager
+    OpenEditWorld,
+    SaveEditWorldName,
+    BackupSelectedWorld,
+    OpenSelectedWorldFolder,
+    RecreateSelectedWorld,
+    // N58 (v227): Open to LAN controls
+    CycleLanGameMode,
+    ToggleLanCheats,
+    CycleLanPortPreset,
+    StartLanWorld,
+    // N59 (v228): Main menu multi-account badge & switcher
+    ToggleAccountSwitcher,
+    SwitchAccountByIndex(usize),
+    ClearAllAuthTokens,
     OpenAdvancementsModal,
     OpenStatisticsModal,
+    AdvancementsSelectTab(usize),
+    StatisticsSelectCategory(usize),
+    // N27 (v196): Server Links panel in Pause Menu
+    OpenServerLinksModal,
+    CloseServerLinksModal,
+    /// R57 (v57): Safe external URL confirmation modal triggered by chat ClickEvent::OpenUrl.
+    ChatConfirmOpenUrl,
+    ChatCopyPendingUrl,
+    ChatCancelOpenUrl,
+    CopyServerLink(usize),
+    // N28 (v197): Server Resource Pack confirmation modal
+    AcceptServerResourcePack,
+    DeclineServerResourcePack,
+    // N29 (v198): Disconnected screen one-click reconnect
+    ReconnectServer,
+    // N25 (v194): Dual-sided Sign Editor & Book/Lectern actions
+    SignSelectLine(usize),
+    SignDone,
+    BookPrevPage,
+    BookNextPage,
+    BookSetPage(usize),
+    BookClickCommand(usize),
+    BookAddPage,
+    BookStartSign,
+    BookSignCancel,
+    BookSignConfirm,
+    BookSaveDone,
+    BookClose,
+    LecternTakeBook,
     OpenVideoSettings,
     OpenFontSettings,
     ToggleForceUnicode,
@@ -154,14 +211,42 @@ pub enum UiAction {
     ConnectServer(usize),
     ToggleBloom,
     CycleUpscaler,
-    SodiumSelectTab(u8),
-    SodiumClickOption(u8),
+    VideoSelectTab(u8),
+    VideoOption(crate::settings::VideoOption),
+    VideoDragSlider {
+        option: crate::settings::VideoOption,
+        track_x0: f32,
+        track_x1: f32,
+    },
+    AudioDragSlider {
+        opt_id: u8,
+        track_x0: f32,
+        track_x1: f32,
+    },
     StationAction(u8),
     ToggleMutePlayer(u64),
-    SodiumResetDefaults,
-    SodiumApply,
-    IrisToggleShaders,
-    IrisOpenShaderFolder,
+    SocialScroll(i32),
+    SocialSetBlockedFilter(bool),
+    CommandBlockCycleMode,
+    CommandBlockToggleConditional,
+    CommandBlockToggleAlwaysActive,
+    CommandBlockToggleTrackOutput,
+    CommandBlockCommit,
+    CommandBlockCancel,
+    StructureBlockCycleMode,
+    StructureBlockCycleRotation,
+    StructureBlockCycleMirror,
+    StructureBlockToggleIgnoreEntities,
+    StructureBlockToggleShowBounds,
+    StructureBlockCommit(i32),
+    StructureBlockCancel,
+    VideoResetDefaults,
+    VideoApply,
+    ToggleShaders,
+    OpenShaderFolder,
+    ShaderOptionStep(usize, i8),
+    ShaderOptionsPage(i8),
+    ShaderOptionsReset,
     OpenMusicSounds,
     OpenControls,
     OpenMouseSettings,
@@ -179,10 +264,18 @@ pub enum UiAction {
     ToggleRecipeBook,
     RecipeBookCategory(usize),
     RecipeBookToggleCraftable,
+    RecipeBookFocusSearch,
+    PlaceServerRecipe {
+        recipe_id: i32,
+        craft_idx: Option<usize>,
+        make_all: bool,
+    },
     CraftRecipeAll(usize),
     SplitHotbarSlot(usize),
     QuickMoveHotbarSlot(usize),
     ClickStorageSlot(usize),
+    ClickArmorSlot(usize),
+    ClickOffhandSlot,
     ExecuteTrade(usize),
     BrewPotion(usize),
     Noop,
@@ -198,7 +291,29 @@ pub struct UiHitbox {
 }
 
 impl UiHitbox {
+    #[inline]
     pub fn contains(&self, nx: f32, ny: f32) -> bool {
         nx >= self.x0 && nx <= self.x1 && ny >= self.y0 && ny <= self.y1
+    }
+
+    /// Top-most (last-drawn) hitbox hit-test in NDC space.
+    #[inline]
+    pub fn hit_test_ndc(hitboxes: &[UiHitbox], ndc: (f32, f32)) -> Option<UiHitbox> {
+        hitboxes
+            .iter()
+            .rev()
+            .find(|b| b.contains(ndc.0, ndc.1))
+            .copied()
+    }
+
+    /// Top-most hitbox hit-test directly from physical window coordinates using the shared [`theme::GuiViewport`].
+    #[inline]
+    pub fn hit_test_physical(
+        hitboxes: &[UiHitbox],
+        physical_pos: (f32, f32),
+        vp: &theme::GuiViewport,
+    ) -> Option<UiHitbox> {
+        let ndc = vp.physical_to_ndc(physical_pos.0, physical_pos.1);
+        Self::hit_test_ndc(hitboxes, ndc)
     }
 }

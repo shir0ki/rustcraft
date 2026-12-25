@@ -157,11 +157,7 @@ pub struct DamageTypeEntry {
 
 impl DamageTypeEntry {
     pub fn vanilla_default(id: String, network_id: i32) -> Self {
-        let message_id = id
-            .split(':')
-            .next_back()
-            .unwrap_or(&id)
-            .to_owned();
+        let message_id = id.split(':').next_back().unwrap_or(&id).to_owned();
         Self {
             network_id,
             id,
@@ -170,6 +166,32 @@ impl DamageTypeEntry {
             scaling: "when_caused_by_living_non_player".to_owned(),
             effects: None,
             death_message_type: None,
+        }
+    }
+}
+
+/// R46: Dynamic `minecraft:painting_variant` entry indexed by Configuration network ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintingVariantEntry {
+    pub network_id: i32,
+    pub id: String,
+    pub asset_id: String,
+    pub width: i32,
+    pub height: i32,
+    pub title: Option<String>,
+    pub author: Option<String>,
+}
+
+impl PaintingVariantEntry {
+    pub fn vanilla_default(id: String, network_id: i32) -> Self {
+        Self {
+            network_id,
+            asset_id: id.clone(),
+            id,
+            width: 1,
+            height: 1,
+            title: None,
+            author: None,
         }
     }
 }
@@ -226,6 +248,8 @@ pub struct VanillaRegistryStore {
     pub enchantment_id_by_name: HashMap<String, i32>,
     pub damage_types: Vec<DamageTypeEntry>,
     pub damage_type_id_by_name: HashMap<String, i32>,
+    pub painting_variants: Vec<PaintingVariantEntry>,
+    pub painting_variant_id_by_name: HashMap<String, i32>,
 }
 
 impl VanillaRegistryStore {
@@ -324,8 +348,58 @@ impl VanillaRegistryStore {
         self.damage_types[idx] = entry;
     }
 
+    /// Register a `minecraft:painting_variant` entry by network ID and canonical name.
+    pub fn register_painting_variant(&mut self, entry: PaintingVariantEntry) {
+        if entry.network_id < 0 || (entry.network_id as usize) >= Self::MAX_NETWORK_ID {
+            return;
+        }
+        let key = normalize_resource_id(&entry.id);
+        let idx = entry.network_id as usize;
+        if self.painting_variants.len() <= idx {
+            let start = self.painting_variants.len();
+            for i in start..=idx {
+                self.painting_variants
+                    .push(PaintingVariantEntry::vanilla_default(
+                        String::new(),
+                        i as i32,
+                    ));
+            }
+        } else if !self.painting_variants[idx].id.is_empty() {
+            let prev = normalize_resource_id(&self.painting_variants[idx].id);
+            if prev != key {
+                self.painting_variant_id_by_name.remove(&prev);
+            }
+        }
+        self.painting_variant_id_by_name
+            .insert(key, entry.network_id);
+        self.painting_variants[idx] = entry;
+    }
+
+    /// Look up a painting variant by its Configuration-phase network integer ID.
+    pub fn painting_variant_by_network_id(&self, network_id: i32) -> Option<&PaintingVariantEntry> {
+        let idx = usize::try_from(network_id).ok()?;
+        let entry = self.painting_variants.get(idx)?;
+        if entry.id.is_empty() {
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
+    /// Look up a painting variant by identifier (with or without `minecraft:` prefix).
+    pub fn painting_variant_by_name(&self, id: &str) -> Option<&PaintingVariantEntry> {
+        let net_id = self.painting_variant_id_by_name.get(id).or_else(|| {
+            self.painting_variant_id_by_name
+                .get(&normalize_resource_id(id))
+        })?;
+        self.painting_variant_by_network_id(*net_id)
+    }
+
     pub fn registry_entry_count(&self, registry_id: &str) -> usize {
-        self.registry_entries.get(registry_id).map(|v| v.len()).unwrap_or(0)
+        self.registry_entries
+            .get(registry_id)
+            .map(|v| v.len())
+            .unwrap_or(0)
     }
 
     /// Look up a dynamic biome by identifier (with or without `minecraft:` prefix).
@@ -489,6 +563,7 @@ impl VanillaRegistryStore {
         let mut staged_dims: Vec<DimensionTypeEntry> = Vec::new();
         let mut staged_enchs: Vec<EnchantmentEntry> = Vec::new();
         let mut staged_dmgs: Vec<DamageTypeEntry> = Vec::new();
+        let mut staged_paintings: Vec<PaintingVariantEntry> = Vec::new();
 
         for idx in 0..count {
             let raw_entry_id = read_string(body, &mut c, 256)?;
@@ -509,19 +584,28 @@ impl VanillaRegistryStore {
                 if root_tag == 10 {
                     match kind {
                         RegistryKind::Biome => {
-                            staged_biomes.push(parse_biome_entry_nbt(body, &mut c, &entry_id, net_id)?);
+                            staged_biomes
+                                .push(parse_biome_entry_nbt(body, &mut c, &entry_id, net_id)?);
                             parsed_nbt_count += 1;
                         }
                         RegistryKind::DimensionType => {
-                            staged_dims.push(parse_dimension_type_nbt(body, &mut c, &entry_id, net_id)?);
+                            staged_dims
+                                .push(parse_dimension_type_nbt(body, &mut c, &entry_id, net_id)?);
                             parsed_nbt_count += 1;
                         }
                         RegistryKind::Enchantment => {
-                            staged_enchs.push(parse_enchantment_nbt(body, &mut c, &entry_id, net_id)?);
+                            staged_enchs
+                                .push(parse_enchantment_nbt(body, &mut c, &entry_id, net_id)?);
                             parsed_nbt_count += 1;
                         }
                         RegistryKind::DamageType => {
-                            staged_dmgs.push(parse_damage_type_nbt(body, &mut c, &entry_id, net_id)?);
+                            staged_dmgs
+                                .push(parse_damage_type_nbt(body, &mut c, &entry_id, net_id)?);
+                            parsed_nbt_count += 1;
+                        }
+                        RegistryKind::PaintingVariant => {
+                            staged_paintings
+                                .push(parse_painting_variant_nbt(body, &mut c, &entry_id, net_id)?);
                             parsed_nbt_count += 1;
                         }
                         RegistryKind::Other => {
@@ -531,20 +615,40 @@ impl VanillaRegistryStore {
                 } else {
                     skip_nbt_payload(body, &mut c, root_tag, 0)?;
                     match kind {
-                        RegistryKind::Biome => staged_biomes.push(BiomeRegistryEntry::vanilla_default(entry_id.clone(), net_id)),
-                        RegistryKind::DimensionType => staged_dims.push(DimensionTypeEntry::vanilla_default(entry_id.clone(), net_id)),
-                        RegistryKind::Enchantment => staged_enchs.push(EnchantmentEntry::vanilla_default(entry_id.clone(), net_id)),
-                        RegistryKind::DamageType => staged_dmgs.push(DamageTypeEntry::vanilla_default(entry_id.clone(), net_id)),
+                        RegistryKind::Biome => staged_biomes.push(
+                            BiomeRegistryEntry::vanilla_default(entry_id.clone(), net_id),
+                        ),
+                        RegistryKind::DimensionType => staged_dims.push(
+                            DimensionTypeEntry::vanilla_default(entry_id.clone(), net_id),
+                        ),
+                        RegistryKind::Enchantment => staged_enchs
+                            .push(EnchantmentEntry::vanilla_default(entry_id.clone(), net_id)),
+                        RegistryKind::DamageType => staged_dmgs
+                            .push(DamageTypeEntry::vanilla_default(entry_id.clone(), net_id)),
+                        RegistryKind::PaintingVariant => staged_paintings.push(
+                            PaintingVariantEntry::vanilla_default(entry_id.clone(), net_id),
+                        ),
                         RegistryKind::Other => {}
                     }
                 }
             } else {
                 // KnownPacks negotiated: server omitted NBT payload, keep network ID mapping intact.
                 match kind {
-                    RegistryKind::Biome => staged_biomes.push(BiomeRegistryEntry::vanilla_default(entry_id.clone(), net_id)),
-                    RegistryKind::DimensionType => staged_dims.push(DimensionTypeEntry::vanilla_default(entry_id.clone(), net_id)),
-                    RegistryKind::Enchantment => staged_enchs.push(EnchantmentEntry::vanilla_default(entry_id.clone(), net_id)),
-                    RegistryKind::DamageType => staged_dmgs.push(DamageTypeEntry::vanilla_default(entry_id.clone(), net_id)),
+                    RegistryKind::Biome => staged_biomes.push(BiomeRegistryEntry::vanilla_default(
+                        entry_id.clone(),
+                        net_id,
+                    )),
+                    RegistryKind::DimensionType => staged_dims.push(
+                        DimensionTypeEntry::vanilla_default(entry_id.clone(), net_id),
+                    ),
+                    RegistryKind::Enchantment => staged_enchs
+                        .push(EnchantmentEntry::vanilla_default(entry_id.clone(), net_id)),
+                    RegistryKind::DamageType => {
+                        staged_dmgs.push(DamageTypeEntry::vanilla_default(entry_id.clone(), net_id))
+                    }
+                    RegistryKind::PaintingVariant => staged_paintings.push(
+                        PaintingVariantEntry::vanilla_default(entry_id.clone(), net_id),
+                    ),
                     RegistryKind::Other => {}
                 }
             }
@@ -583,6 +687,13 @@ impl VanillaRegistryStore {
                     self.register_damage_type(dmg);
                 }
             }
+            RegistryKind::PaintingVariant => {
+                self.painting_variants.clear();
+                self.painting_variant_id_by_name.clear();
+                for pv in staged_paintings {
+                    self.register_painting_variant(pv);
+                }
+            }
             RegistryKind::Other => {}
         }
 
@@ -595,10 +706,7 @@ impl VanillaRegistryStore {
     }
 
     pub fn register_tag(&mut self, tag_name: String, ids: Vec<i32>) {
-        self.block_tags
-            .entry(tag_name)
-            .or_default()
-            .extend(ids);
+        self.block_tags.entry(tag_name).or_default().extend(ids);
     }
 
     pub fn block_has_tag(&self, tag_name: &str, block_id: i32) -> bool {
@@ -608,7 +716,20 @@ impl VanillaRegistryStore {
             .unwrap_or(false)
     }
 
+    /// Maximum cookies held in the session `cookie_jar` (N27).
+    pub const MAX_COOKIES: usize = 64;
+    /// Maximum single cookie payload size in bytes (Vanilla 5 KiB limit).
+    pub const MAX_COOKIE_BYTES: usize = 5120;
+
     pub fn store_cookie(&mut self, key: String, payload: Vec<u8>) {
+        if payload.len() > Self::MAX_COOKIE_BYTES {
+            return;
+        }
+        if !self.cookies.contains_key(&key) && self.cookies.len() >= Self::MAX_COOKIES {
+            if let Some(evict_key) = self.cookies.keys().next().cloned() {
+                self.cookies.remove(&evict_key);
+            }
+        }
         self.cookies.insert(key, payload);
     }
 
@@ -623,6 +744,7 @@ enum RegistryKind {
     DimensionType,
     Enchantment,
     DamageType,
+    PaintingVariant,
     Other,
 }
 
@@ -634,6 +756,7 @@ impl RegistryKind {
             "dimension_type" => Self::DimensionType,
             "enchantment" => Self::Enchantment,
             "damage_type" => Self::DamageType,
+            "painting_variant" => Self::PaintingVariant,
             _ => Self::Other,
         }
     }
@@ -644,12 +767,12 @@ impl RegistryKind {
 // ---------------------------------------------------------------------------
 
 fn read_nbt_key<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a str, ProtoError> {
-    if cursor.checked_add(2).map_or(true, |end| end > buf.len()) {
+    if cursor.checked_add(2).is_none_or(|end| end > buf.len()) {
         return Err(ProtoError::UnexpectedEof);
     }
     let len = u16::from_be_bytes([buf[*cursor], buf[*cursor + 1]]) as usize;
     *cursor += 2;
-    if cursor.checked_add(len).map_or(true, |end| end > buf.len()) {
+    if cursor.checked_add(len).is_none_or(|end| end > buf.len()) {
         return Err(ProtoError::UnexpectedEof);
     }
     let s = std::str::from_utf8(&buf[*cursor..*cursor + len]).unwrap_or("");
@@ -657,7 +780,11 @@ fn read_nbt_key<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a str, ProtoE
     Ok(s)
 }
 
-fn read_nbt_string_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<String>, ProtoError> {
+fn read_nbt_string_value(
+    buf: &[u8],
+    cursor: &mut usize,
+    tag: u8,
+) -> Result<Option<String>, ProtoError> {
     if tag == 8 {
         let s = read_nbt_key(buf, cursor)?;
         Ok(Some(s.to_owned()))
@@ -667,7 +794,11 @@ fn read_nbt_string_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Opti
     }
 }
 
-fn read_nbt_bool_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<bool>, ProtoError> {
+fn read_nbt_bool_value(
+    buf: &[u8],
+    cursor: &mut usize,
+    tag: u8,
+) -> Result<Option<bool>, ProtoError> {
     match tag {
         1 => {
             if *cursor >= buf.len() {
@@ -678,7 +809,7 @@ fn read_nbt_bool_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option
             Ok(Some(b))
         }
         3 => {
-            if cursor.checked_add(4).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(4).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = i32::from_be_bytes([
@@ -716,7 +847,7 @@ fn read_nbt_int_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<
             Ok(Some(v))
         }
         2 => {
-            if cursor.checked_add(2).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(2).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = i16::from_be_bytes([buf[*cursor], buf[*cursor + 1]]) as i32;
@@ -724,7 +855,7 @@ fn read_nbt_int_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<
             Ok(Some(v))
         }
         3 => {
-            if cursor.checked_add(4).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(4).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = i32::from_be_bytes([
@@ -737,7 +868,7 @@ fn read_nbt_int_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<
             Ok(Some(v))
         }
         4 => {
-            if cursor.checked_add(8).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(8).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = i64::from_be_bytes([
@@ -763,7 +894,7 @@ fn read_nbt_int_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<
 fn read_nbt_f64_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<f64>, ProtoError> {
     match tag {
         5 => {
-            if cursor.checked_add(4).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(4).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = f32::from_be_bytes([
@@ -776,7 +907,7 @@ fn read_nbt_f64_value(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<
             Ok(Some(v as f64))
         }
         6 => {
-            if cursor.checked_add(8).map_or(true, |end| end > buf.len()) {
+            if cursor.checked_add(8).is_none_or(|end| end > buf.len()) {
                 return Err(ProtoError::UnexpectedEof);
             }
             let v = f64::from_be_bytes([
@@ -831,52 +962,50 @@ pub fn parse_biome_entry_nbt(
                     }
                 }
             }
-            "effects" | "attributes" if child_tag == 10 => {
-                loop {
-                    if *cursor >= buf.len() {
-                        return Err(ProtoError::UnexpectedEof);
-                    }
-                    let etag = buf[*cursor];
-                    *cursor += 1;
-                    if etag == 0 {
-                        break;
-                    }
-                    let ekey = read_nbt_key(buf, cursor)?;
-                    match ekey {
-                        "sky_color" | "minecraft:visual/sky_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.sky_color = srgb_u32_to_linear(rgb);
-                            }
-                        }
-                        "fog_color" | "minecraft:visual/fog_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.fog_color = srgb_u32_to_linear(rgb);
-                            }
-                        }
-                        "water_color" | "minecraft:visual/water_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.water_color = srgb_u32_to_linear(rgb);
-                            }
-                        }
-                        "water_fog_color" | "minecraft:visual/water_fog_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.water_fog_color = srgb_u32_to_linear(rgb);
-                            }
-                        }
-                        "foliage_color" | "minecraft:visual/foliage_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.foliage_color = Some(srgb_u32_to_linear(rgb));
-                            }
-                        }
-                        "grass_color" | "minecraft:visual/grass_color" => {
-                            if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
-                                entry.grass_color = Some(srgb_u32_to_linear(rgb));
-                            }
-                        }
-                        _ => skip_nbt_payload(buf, cursor, etag, 2)?,
-                    }
+            "effects" | "attributes" if child_tag == 10 => loop {
+                if *cursor >= buf.len() {
+                    return Err(ProtoError::UnexpectedEof);
                 }
-            }
+                let etag = buf[*cursor];
+                *cursor += 1;
+                if etag == 0 {
+                    break;
+                }
+                let ekey = read_nbt_key(buf, cursor)?;
+                match ekey {
+                    "sky_color" | "minecraft:visual/sky_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.sky_color = srgb_u32_to_linear(rgb);
+                        }
+                    }
+                    "fog_color" | "minecraft:visual/fog_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.fog_color = srgb_u32_to_linear(rgb);
+                        }
+                    }
+                    "water_color" | "minecraft:visual/water_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.water_color = srgb_u32_to_linear(rgb);
+                        }
+                    }
+                    "water_fog_color" | "minecraft:visual/water_fog_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.water_fog_color = srgb_u32_to_linear(rgb);
+                        }
+                    }
+                    "foliage_color" | "minecraft:visual/foliage_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.foliage_color = Some(srgb_u32_to_linear(rgb));
+                        }
+                    }
+                    "grass_color" | "minecraft:visual/grass_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.grass_color = Some(srgb_u32_to_linear(rgb));
+                        }
+                    }
+                    _ => skip_nbt_payload(buf, cursor, etag, 2)?,
+                }
+            },
             _ => skip_nbt_payload(buf, cursor, child_tag, 1)?,
         }
     }
@@ -937,6 +1066,54 @@ pub fn parse_dimension_type_nbt(
                         entry.ambient_light = (v as f32).clamp(0.0, 1.0);
                     }
                 }
+            }
+            _ => skip_nbt_payload(buf, cursor, child_tag, 1)?,
+        }
+    }
+    Ok(entry)
+}
+
+/// R46: Parse a `minecraft:painting_variant` nameless root compound body (after tag `10`).
+pub fn parse_painting_variant_nbt(
+    buf: &[u8],
+    cursor: &mut usize,
+    entry_id: &str,
+    network_id: i32,
+) -> Result<PaintingVariantEntry, ProtoError> {
+    let mut entry = PaintingVariantEntry::vanilla_default(entry_id.to_owned(), network_id);
+    loop {
+        if *cursor >= buf.len() {
+            return Err(ProtoError::UnexpectedEof);
+        }
+        let child_tag = buf[*cursor];
+        *cursor += 1;
+        if child_tag == 0 {
+            break;
+        }
+        let key = read_nbt_key(buf, cursor)?;
+        match key {
+            "asset_id" => {
+                if let Some(v) = read_nbt_string_value(buf, cursor, child_tag)? {
+                    if !v.is_empty() {
+                        entry.asset_id = normalize_resource_id(&v);
+                    }
+                }
+            }
+            "width" => {
+                if let Some(v) = read_nbt_int_value(buf, cursor, child_tag)? {
+                    entry.width = v.clamp(1, 16);
+                }
+            }
+            "height" => {
+                if let Some(v) = read_nbt_int_value(buf, cursor, child_tag)? {
+                    entry.height = v.clamp(1, 16);
+                }
+            }
+            "title" => {
+                entry.title = read_text_component_summary(buf, cursor, child_tag)?;
+            }
+            "author" => {
+                entry.author = read_text_component_summary(buf, cursor, child_tag)?;
             }
             _ => skip_nbt_payload(buf, cursor, child_tag, 1)?,
         }
@@ -1256,8 +1433,14 @@ mod tests {
 
     #[test]
     fn sound_subtitle_and_cookie_registry_work() {
-        assert_eq!(map_vanilla_sound_subtitle("minecraft:entity.creeper.primed"), "Creeper hisses");
-        assert_eq!(map_vanilla_sound_subtitle("item.totem.use"), "Totem activates");
+        assert_eq!(
+            map_vanilla_sound_subtitle("minecraft:entity.creeper.primed"),
+            "Creeper hisses"
+        );
+        assert_eq!(
+            map_vanilla_sound_subtitle("item.totem.use"),
+            "Totem activates"
+        );
 
         let mut reg = VanillaRegistryStore::default();
         reg.register_tag("minecraft:climbable".to_owned(), vec![65, 106]);
@@ -1297,7 +1480,11 @@ mod tests {
         put_nbt_str(&mut desert_nbt, "minecraft:visual/sky_color", "#6EB1FF");
         put_nbt_str(&mut desert_nbt, "minecraft:visual/fog_color", "#C0D8FF");
         put_nbt_str(&mut desert_nbt, "minecraft:visual/water_color", "#3F76E4");
-        put_nbt_str(&mut desert_nbt, "minecraft:visual/water_fog_color", "#050533");
+        put_nbt_str(
+            &mut desert_nbt,
+            "minecraft:visual/water_fog_color",
+            "#050533",
+        );
         desert_nbt.push(0); // end attributes
         desert_nbt.push(0); // end root
 
@@ -1310,11 +1497,15 @@ mod tests {
         );
 
         let mut store = VanillaRegistryStore::default();
-        let report = store.apply_registry_data_packet(&pkt).expect("biome parse ok");
+        let report = store
+            .apply_registry_data_packet(&pkt)
+            .expect("biome parse ok");
         assert_eq!(report.entry_count, 2);
         assert_eq!(report.parsed_nbt_count, 2);
 
-        let pale = store.biome_by_name("pale_garden").expect("pale_garden found");
+        let pale = store
+            .biome_by_name("pale_garden")
+            .expect("pale_garden found");
         assert_eq!(pale.network_id, 0);
         assert!(pale.has_precipitation);
         assert!((pale.temperature - 0.7).abs() < 1e-5);
@@ -1364,7 +1555,9 @@ mod tests {
         );
 
         let mut store = VanillaRegistryStore::default();
-        let report = store.apply_registry_data_packet(&pkt).expect("dim parse ok");
+        let report = store
+            .apply_registry_data_packet(&pkt)
+            .expect("dim parse ok");
         assert_eq!(report.entry_count, 2);
 
         let nether = store.dimension_type_by_name("the_nether").expect("nether");
@@ -1391,7 +1584,11 @@ mod tests {
         let mut sharp_nbt = vec![10u8];
         sharp_nbt.push(10);
         put_nbt_name(&mut sharp_nbt, "description");
-        put_nbt_str(&mut sharp_nbt, "translate", "enchantment.minecraft.sharpness");
+        put_nbt_str(
+            &mut sharp_nbt,
+            "translate",
+            "enchantment.minecraft.sharpness",
+        );
         sharp_nbt.push(0);
         put_nbt_int(&mut sharp_nbt, "max_level", 5);
         put_nbt_int(&mut sharp_nbt, "weight", 10);
@@ -1425,7 +1622,9 @@ mod tests {
         );
 
         let mut store = VanillaRegistryStore::default();
-        store.apply_registry_data_packet(&ench_pkt).expect("ench ok");
+        store
+            .apply_registry_data_packet(&ench_pkt)
+            .expect("ench ok");
         store.apply_registry_data_packet(&dmg_pkt).expect("dmg ok");
 
         let sharp = store.enchantment_by_network_id(0).expect("sharpness id 0");
@@ -1433,7 +1632,9 @@ mod tests {
         assert_eq!(sharp.weight, 10);
         assert_eq!(store.format_enchantment_tooltip(0, 5), "Sharpness V");
 
-        let mending = store.enchantment_by_name("mending").expect("mending by name");
+        let mending = store
+            .enchantment_by_name("mending")
+            .expect("mending by name");
         assert_eq!(mending.network_id, 1);
         assert_eq!(store.format_enchantment_tooltip(1, 1), "Mending");
 
@@ -1441,9 +1642,11 @@ mod tests {
         assert_eq!(sonic.message_id, "sonic_boom");
         assert_eq!(sonic.scaling, "always");
         assert_eq!(sonic.effects.as_deref(), Some("hurt"));
-        assert!(store
-            .format_death_message(0, "Steve", Some("Warden"))
-            .contains("Warden"));
+        assert!(
+            store
+                .format_death_message(0, "Steve", Some("Warden"))
+                .contains("Warden")
+        );
 
         let lava = store.damage_type_by_name("minecraft:lava").expect("lava");
         assert_eq!(lava.network_id, 1);
@@ -1463,7 +1666,10 @@ mod tests {
 
         // Truncated inside NBT compound must fail atomically without wiping prior state
         let bad_nbt = vec![10u8, 5u8, 0u8, 11u8, b't', b'e', b'm'];
-        let pkt = build_registry_packet("minecraft:worldgen/biome", &[("minecraft:desert", Some(bad_nbt))]);
+        let pkt = build_registry_packet(
+            "minecraft:worldgen/biome",
+            &[("minecraft:desert", Some(bad_nbt))],
+        );
         assert!(store.apply_registry_data_packet(&pkt).is_err());
         assert!(store.biome_by_name("plains").is_some());
         assert!(store.biome_by_name("desert").is_none());
@@ -1474,5 +1680,45 @@ mod tests {
         write_varint(&mut huge, 999_999);
         assert!(store.apply_registry_data_packet(&huge).is_err());
         assert_eq!(parse_biome_color_str("#+00001"), None);
+    }
+
+    #[test]
+    fn painting_variant_registry_data_parses_dimensions_and_asset_id() {
+        let mut painting_nbt = vec![10u8]; // Root TAG_Compound
+        put_nbt_str(&mut painting_nbt, "asset_id", "custom_pack:starry_night");
+        put_nbt_int(&mut painting_nbt, "width", 4);
+        put_nbt_int(&mut painting_nbt, "height", 3);
+        put_nbt_str(&mut painting_nbt, "title", "Starry Night");
+        put_nbt_str(&mut painting_nbt, "author", "Painter");
+        painting_nbt.push(0); // TAG_End
+
+        let pkt = build_registry_packet(
+            "minecraft:painting_variant",
+            &[
+                ("custom_pack:starry_night", Some(painting_nbt)),
+                ("minecraft:kebab", None),
+            ],
+        );
+
+        let mut store = VanillaRegistryStore::default();
+        store
+            .apply_registry_data_packet(&pkt)
+            .expect("painting registry ok");
+
+        let custom = store
+            .painting_variant_by_network_id(0)
+            .expect("painting id 0");
+        assert_eq!(custom.asset_id, "custom_pack:starry_night");
+        assert_eq!(custom.width, 4);
+        assert_eq!(custom.height, 3);
+        assert_eq!(custom.title.as_deref(), Some("Starry Night"));
+        assert_eq!(custom.author.as_deref(), Some("Painter"));
+
+        let kebab = store
+            .painting_variant_by_name("kebab")
+            .expect("kebab by short name");
+        assert_eq!(kebab.network_id, 1);
+        assert_eq!(kebab.width, 1);
+        assert_eq!(kebab.height, 1);
     }
 }

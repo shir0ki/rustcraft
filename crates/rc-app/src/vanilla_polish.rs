@@ -27,7 +27,14 @@ pub struct SkinAtlasCache {
 }
 
 impl SkinAtlasCache {
-    pub fn insert_rgba(&mut self, uuid: [u8; 16], width: u32, height: u32, rgba: Vec<u8>, slim_arms: bool) {
+    pub fn insert_rgba(
+        &mut self,
+        uuid: [u8; 16],
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        slim_arms: bool,
+    ) {
         self.skins.insert(
             uuid,
             CachedPlayerSkin {
@@ -120,16 +127,37 @@ impl ScreenFilterState {
 #[derive(Clone, Debug, Default)]
 pub struct ImeInputState {
     pub preedit: String,
+    pub preedit_cursor: Option<(usize, usize)>,
     pub last_copied_tp: Option<String>,
 }
 
 impl ImeInputState {
-    pub fn set_preedit(&mut self, text: String) {
+    pub fn set_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
         self.preedit = text;
+        self.preedit_cursor = cursor;
     }
 
     pub fn clear_preedit(&mut self) {
         self.preedit.clear();
+        self.preedit_cursor = None;
+    }
+
+    /// Format preedit text with Vanilla underline (`§n§e...§r`) and optional mid-preedit caret.
+    pub fn format_preedit_with_cursor(&self) -> String {
+        if self.preedit.is_empty() {
+            return String::new();
+        }
+        if let Some((start, _end)) = self.preedit_cursor {
+            let mut idx = start.min(self.preedit.len());
+            while idx > 0 && !self.preedit.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            if idx < self.preedit.len() {
+                let (before, after) = self.preedit.split_at(idx);
+                return format!("§n§e{before}§r§f|§n§e{after}§r");
+            }
+        }
+        crate::ui::multiplayer_hud::format_ime_preedit_inline(&self.preedit)
     }
 
     /// Format exact Vanilla `F3+C` teleport command for clipboard copy.
@@ -195,11 +223,7 @@ impl DebugToolsState {
 }
 
 /// Draw the classic Java `F3+F4` 4-icon Game Mode Switcher Wheel in screen center.
-pub fn draw_f3_f4_gamemode_wheel(
-    verts: &mut Vec<HudVertex>,
-    state: &DebugToolsState,
-    aspect: f32,
-) {
+pub fn draw_f3_f4_gamemode_wheel(verts: &mut Vec<HudVertex>, state: &DebugToolsState, aspect: f32) {
     if !state.gamemode_wheel_open {
         return;
     }
@@ -211,16 +235,37 @@ pub fn draw_f3_f4_gamemode_wheel(
         [0.45, 0.76, 0.96, 1.0],
     ];
     push_rect(verts, -0.44, -0.22, 0.44, 0.24, [0.08, 0.09, 0.12, 0.90]);
-    draw_text_centered(verts, modes[state.selected_mode_idx], 0.0, 0.16, 0.0044, aspect, [1.0, 1.0, 1.0, 1.0]);
+    draw_text_centered(
+        verts,
+        modes[state.selected_mode_idx],
+        0.0,
+        0.16,
+        0.0044,
+        aspect,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    #[allow(clippy::needless_range_loop)]
     for i in 0..4 {
         let x0 = -0.38 + i as f32 * 0.20;
         let x1 = x0 + 0.16;
         let sel = i == state.selected_mode_idx;
-        let border = if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.28, 0.30, 0.34, 0.9] };
+        let border = if sel {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            [0.28, 0.30, 0.34, 0.9]
+        };
         push_rect(verts, x0 - 0.008, -0.088, x1 + 0.008, 0.088, border);
         push_rect(verts, x0, -0.08, x1, 0.08, colors[i]);
     }
-    draw_text_centered(verts, "[F4] NEXT  |  RELEASE [F3] TO SWITCH", 0.0, -0.17, 0.0034, aspect, [0.78, 0.82, 0.86, 1.0]);
+    draw_text_centered(
+        verts,
+        "[F4] NEXT  |  RELEASE [F3] TO SWITCH",
+        0.0,
+        -0.17,
+        0.0034,
+        aspect,
+        [0.78, 0.82, 0.86, 1.0],
+    );
 }
 
 /// Draw Java 1.9+ Crosshair Attack Cooldown Indicator bar right below the center crosshair.
@@ -243,23 +288,41 @@ pub fn draw_java_attack_cooldown_mode(
     if mode == 2 {
         // Hotbar mode: compact vertical sword-charge meter beside hotbar (opposite offhand)
         let safe_aspect = aspect.max(0.5);
-        let py = crate::ui::theme::VANILLA_GUI_PX;
+        let py = crate::ui::theme::vanilla_gui_px();
         let px = py / safe_aspect;
         let bar_half = 91.0 * px;
-        let x0 = if main_hand_left { -bar_half - 22.0 * px } else { bar_half + 6.0 * px };
+        let x0 = if main_hand_left {
+            -bar_half - 22.0 * px
+        } else {
+            bar_half + 6.0 * px
+        };
         let x1 = x0 + 16.0 * px;
         let y0 = -1.0 + 3.0 * py;
         let y1 = y0 + 18.0 * py;
         push_rect(verts, x0, y0, x1, y1, [0.08, 0.08, 0.08, 0.72]);
         let fill_y1 = y0 + (y1 - y0) * frac;
-        push_rect(verts, x0 + 2.0 * px, y0 + 2.0 * py, x1 - 2.0 * px, fill_y1.max(y0 + 2.0 * py), [0.95, 0.96, 0.98, 0.94]);
+        push_rect(
+            verts,
+            x0 + 2.0 * px,
+            y0 + 2.0 * py,
+            x1 - 2.0 * px,
+            fill_y1.max(y0 + 2.0 * py),
+            [0.95, 0.96, 0.98, 0.94],
+        );
         return;
     }
     let w = 0.055;
     let y0 = -0.052;
     let y1 = -0.042;
     push_rect(verts, -w, y0, w, y1, [0.08, 0.08, 0.08, 0.75]);
-    push_rect(verts, -w, y0, -w + (2.0 * w) * frac, y1, [0.95, 0.96, 0.98, 0.92]);
+    push_rect(
+        verts,
+        -w,
+        y0,
+        -w + (2.0 * w) * frac,
+        y1,
+        [0.95, 0.96, 0.98, 0.92],
+    );
 }
 
 /// Draw active OS IME composition preedit preview bar near the bottom chat line.
@@ -268,7 +331,15 @@ pub fn draw_ime_preedit_bar(verts: &mut Vec<HudVertex>, preedit: &str, aspect: f
         return;
     }
     push_rect(verts, -0.96, -0.86, 0.20, -0.78, [0.10, 0.14, 0.22, 0.92]);
-    draw_text_left(verts, &format!("IME: {preedit}"), -0.94, -0.83, 0.0038, aspect, [0.55, 0.92, 1.0, 1.0]);
+    draw_text_left(
+        verts,
+        &format!("IME: {preedit}"),
+        -0.94,
+        -0.83,
+        0.0038,
+        aspect,
+        [0.55, 0.92, 1.0, 1.0],
+    );
 }
 
 /// 1.21.9 Text input double-click word selection: returns `(start_byte, end_byte)` of the word at `cursor`.
@@ -310,8 +381,12 @@ mod tests {
 
     #[test]
     fn f3_c_formats_vanilla_tp_command() {
-        let cmd = ImeInputState::format_f3_c_tp("minecraft:overworld", [12.5, 64.0, -8.25], 90.0, 0.0);
-        assert_eq!(cmd, "/execute in minecraft:overworld run tp @s 12.50 64.00 -8.25 90.00 0.00");
+        let cmd =
+            ImeInputState::format_f3_c_tp("minecraft:overworld", [12.5, 64.0, -8.25], 90.0, 0.0);
+        assert_eq!(
+            cmd,
+            "/execute in minecraft:overworld run tp @s 12.50 64.00 -8.25 90.00 0.00"
+        );
     }
 
     #[test]
@@ -344,7 +419,10 @@ mod v68_polish_tests {
 
     #[test]
     fn darkness_pulsing_scale_zero_suppresses_overlay() {
-        let f = ScreenFilterState { darkness_pulse: 0.8, ..Default::default() };
+        let f = ScreenFilterState {
+            darkness_pulse: 0.8,
+            ..Default::default()
+        };
         let mut v_zero = Vec::new();
         f.append_overlays_with_scale(&mut v_zero, 0.0);
         assert!(v_zero.is_empty());

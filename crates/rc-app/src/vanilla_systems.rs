@@ -39,7 +39,14 @@ impl TeamRegistry {
         match mode {
             0 => {
                 // Create team
-                self.teams.insert(name.clone(), VanillaTeam { prefix, suffix, color });
+                self.teams.insert(
+                    name.clone(),
+                    VanillaTeam {
+                        prefix,
+                        suffix,
+                        color,
+                    },
+                );
                 for e in entities {
                     self.member_to_team.insert(e, name.clone());
                 }
@@ -66,7 +73,12 @@ impl TeamRegistry {
             4 => {
                 // Remove entities from team
                 for e in entities {
-                    if self.member_to_team.get(&e).map(|t| t == &name).unwrap_or(false) {
+                    if self
+                        .member_to_team
+                        .get(&e)
+                        .map(|t| t == &name)
+                        .unwrap_or(false)
+                    {
                         self.member_to_team.remove(&e);
                     }
                 }
@@ -91,6 +103,72 @@ impl TeamRegistry {
         };
         format!("§{code}{}{raw_name}{}§r", team.prefix, team.suffix)
     }
+
+    /// Map a Vanilla Minecraft scoreboard team formatting color index (`0..=15`) to sRGB `[r, g, b]`.
+    #[inline]
+    pub fn formatting_color_rgb(color: i32) -> Option<[f32; 3]> {
+        match color {
+            0 => Some([0.0, 0.0, 0.0]),                     // Black (#000000)
+            1 => Some([0.0, 0.0, 170.0 / 255.0]),           // Dark Blue (#0000AA)
+            2 => Some([0.0, 170.0 / 255.0, 0.0]),           // Dark Green (#00AA00)
+            3 => Some([0.0, 170.0 / 255.0, 170.0 / 255.0]), // Dark Aqua (#00AAAA)
+            4 => Some([170.0 / 255.0, 0.0, 0.0]),           // Dark Red (#AA0000)
+            5 => Some([170.0 / 255.0, 0.0, 170.0 / 255.0]), // Dark Purple (#AA00AA)
+            6 => Some([1.0, 170.0 / 255.0, 0.0]),           // Gold (#FFAA00)
+            7 => Some([170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0]), // Gray (#AAAAAA)
+            8 => Some([85.0 / 255.0, 85.0 / 255.0, 85.0 / 255.0]), // Dark Gray (#555555)
+            9 => Some([85.0 / 255.0, 85.0 / 255.0, 1.0]),   // Blue (#5555FF)
+            10 => Some([85.0 / 255.0, 1.0, 85.0 / 255.0]),  // Green (#55FF55)
+            11 => Some([85.0 / 255.0, 1.0, 1.0]),           // Aqua (#55FFFF)
+            12 => Some([1.0, 85.0 / 255.0, 85.0 / 255.0]),  // Red (#FF5555)
+            13 => Some([1.0, 85.0 / 255.0, 1.0]),           // Light Purple (#FF55FF)
+            14 => Some([1.0, 1.0, 85.0 / 255.0]),           // Yellow (#FFFF55)
+            15 => Some([1.0, 1.0, 1.0]),                    // White (#FFFFFF)
+            _ => None,
+        }
+    }
+
+    /// Look up the sRGB team color for a scoreboard member entry (player username or hyphenated entity UUID).
+    pub fn team_color_rgb(&self, member: &str) -> Option<[f32; 3]> {
+        let team_name = self.member_to_team.get(member)?;
+        let team = self.teams.get(team_name)?;
+        Self::formatting_color_rgb(team.color)
+    }
+
+    /// Resolve an entity's glowing outline sRGB color (`0x40` Spectral/Glowing effect):
+    /// checks player username first, then hyphenated lowercase entity UUID, defaulting to Vanilla white.
+    pub fn resolve_entity_glow_color(&self, player_name: Option<&str>, uuid: [u8; 16]) -> [f32; 3] {
+        if let Some(name) = player_name {
+            if let Some(rgb) = self.team_color_rgb(name) {
+                return rgb;
+            }
+        }
+        if uuid != [0u8; 16] {
+            let uuid_str = format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                uuid[0],
+                uuid[1],
+                uuid[2],
+                uuid[3],
+                uuid[4],
+                uuid[5],
+                uuid[6],
+                uuid[7],
+                uuid[8],
+                uuid[9],
+                uuid[10],
+                uuid[11],
+                uuid[12],
+                uuid[13],
+                uuid[14],
+                uuid[15],
+            );
+            if let Some(rgb) = self.team_color_rgb(&uuid_str) {
+                return rgb;
+            }
+        }
+        [1.0, 1.0, 1.0]
+    }
 }
 
 // ─────────────────────────── 2. World Border (0x25 / 0x51) ───────────────────────────
@@ -101,6 +179,9 @@ pub struct WorldBorderState {
     pub center_z: f64,
     pub diameter: f64,
     pub target_diameter: f64,
+    pub lerp_start_diameter: f64,
+    pub lerp_elapsed: f64,
+    pub lerp_duration_secs: f64,
     pub warning_blocks: f64,
     pub active: bool,
 }
@@ -112,6 +193,9 @@ impl Default for WorldBorderState {
             center_z: 0.0,
             diameter: 59_999_968.0,
             target_diameter: 59_999_968.0,
+            lerp_start_diameter: 59_999_968.0,
+            lerp_elapsed: 0.0,
+            lerp_duration_secs: 0.0,
             warning_blocks: 5.0,
             active: false,
         }
@@ -119,23 +203,79 @@ impl Default for WorldBorderState {
 }
 
 impl WorldBorderState {
-    pub fn init(&mut self, x: f64, z: f64, old_d: f64, new_d: f64, warning_blocks: i32) {
+    pub fn init(
+        &mut self,
+        x: f64,
+        z: f64,
+        old_d: f64,
+        new_d: f64,
+        speed_ms: i64,
+        warning_blocks: i32,
+    ) {
         self.center_x = x;
         self.center_z = z;
-        self.diameter = old_d.max(1.0);
-        self.target_diameter = new_d.max(1.0);
         self.warning_blocks = warning_blocks.max(1) as f64;
-        self.active = new_d < 50_000_000.0;
+        self.lerp_size(old_d, new_d, speed_ms);
+    }
+
+    pub fn set_center(&mut self, x: f64, z: f64) {
+        self.center_x = x;
+        self.center_z = z;
     }
 
     pub fn set_size(&mut self, d: f64) {
-        self.diameter = d.max(1.0);
-        self.target_diameter = d.max(1.0);
-        self.active = d < 50_000_000.0;
+        let clamped = d.max(1.0);
+        self.diameter = clamped;
+        self.target_diameter = clamped;
+        self.lerp_start_diameter = clamped;
+        self.lerp_elapsed = 0.0;
+        self.lerp_duration_secs = 0.0;
+        self.active = clamped < 50_000_000.0;
+    }
+
+    pub fn lerp_size(&mut self, old_d: f64, new_d: f64, speed_ms: i64) {
+        let start = old_d.max(1.0);
+        let end = new_d.max(1.0);
+        self.lerp_start_diameter = start;
+        self.target_diameter = end;
+        self.lerp_elapsed = 0.0;
+        if speed_ms > 0 && (start - end).abs() > 0.001 {
+            self.diameter = start;
+            self.lerp_duration_secs = (speed_ms as f64) / 1000.0;
+        } else {
+            self.diameter = end;
+            self.lerp_duration_secs = 0.0;
+        }
+        self.active = start < 50_000_000.0 || end < 50_000_000.0;
+    }
+
+    /// W45: Vanilla world border wall color:
+    /// - Shrinking: warning red `#FF3030`
+    /// - Expanding: emerald green `#40FF80`
+    /// - Stable: cyan-blue `#20A0FF`
+    pub fn wall_color_rgb(&self) -> [f32; 3] {
+        let delta = self.target_diameter - self.diameter;
+        if delta < -0.05 {
+            [1.0, 0.188, 0.188]
+        } else if delta > 0.05 {
+            [0.251, 1.0, 0.502]
+        } else {
+            [0.125, 0.627, 1.0]
+        }
     }
 
     pub fn step(&mut self, dt: f32) {
-        if (self.diameter - self.target_diameter).abs() > 0.01 {
+        if self.lerp_duration_secs > 0.0 {
+            self.lerp_elapsed += dt.max(0.0) as f64;
+            let t = (self.lerp_elapsed / self.lerp_duration_secs).clamp(0.0, 1.0);
+            self.diameter =
+                self.lerp_start_diameter + (self.target_diameter - self.lerp_start_diameter) * t;
+            if t >= 1.0 {
+                self.diameter = self.target_diameter;
+                self.lerp_duration_secs = 0.0;
+                self.active = self.target_diameter < 50_000_000.0;
+            }
+        } else if (self.diameter - self.target_diameter).abs() > 0.01 {
             let alpha = (dt as f64 * 0.5).clamp(0.0, 1.0);
             self.diameter += (self.target_diameter - self.diameter) * alpha;
         }
@@ -290,7 +430,14 @@ impl FrameTimeGraph {
             let h = 0.24;
             push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.72]);
             let line_60_y = y0 + (16.67 / 50.0) * h;
-            push_rect(out, x0, line_60_y, x0 + w, line_60_y + 0.003, [0.45, 0.90, 0.45, 0.65]);
+            push_rect(
+                out,
+                x0,
+                line_60_y,
+                x0 + w,
+                line_60_y + 0.003,
+                [0.45, 0.90, 0.45, 0.65],
+            );
 
             let bar_w = w / 120.0;
             let mut sum = 0.0f32;
@@ -326,7 +473,15 @@ impl FrameTimeGraph {
             let x0 = 0.97 - w;
             let y0 = if self.show_net { -0.69 } else { -0.97 };
             push_rect(out, x0, y0, x0 + w, y0 + h, [0.05, 0.06, 0.09, 0.78]);
-            draw_text_left(out, "F3+1 PROFILER [root.tick]", x0 + 0.012, y0 + h - 0.026, 0.0038, safe_aspect, [0.95, 0.97, 1.0, 0.96]);
+            draw_text_left(
+                out,
+                "F3+1 PROFILER [root.tick]",
+                x0 + 0.012,
+                y0 + h - 0.026,
+                0.0038,
+                safe_aspect,
+                [0.95, 0.97, 1.0, 0.96],
+            );
             let total_ms = self.world_ms + self.mesh_ms + self.sim_ms + self.ui_ms;
             let (fw, fm, fs, fu) = if total_ms > 0.001 {
                 (
@@ -340,9 +495,9 @@ impl FrameTimeGraph {
             };
             let slices: [(&str, f32, [f32; 4]); 4] = [
                 ("WORLD RENDER", fw, [0.28, 0.78, 0.42, 0.92]),
-                ("CHUNK MESH",   fm, [0.30, 0.62, 0.95, 0.92]),
-                ("ENTITIES/AI",  fs, [0.95, 0.72, 0.22, 0.92]),
-                ("HUD & UI",     fu, [0.85, 0.36, 0.78, 0.92]),
+                ("CHUNK MESH", fm, [0.30, 0.62, 0.95, 0.92]),
+                ("ENTITIES/AI", fs, [0.95, 0.72, 0.22, 0.92]),
+                ("HUD & UI", fu, [0.85, 0.36, 0.78, 0.92]),
             ];
             let bar_x0 = x0 + 0.014;
             let bar_w = w - 0.028;
@@ -356,7 +511,15 @@ impl FrameTimeGraph {
             for (idx, &(label, frac, col)) in slices.iter().enumerate() {
                 let ly = bar_y0 - 0.026 - idx as f32 * 0.028;
                 push_rect(out, bar_x0, ly - 0.008, bar_x0 + 0.016, ly + 0.008, col);
-                draw_text_left(out, &format!("{label} {:.0}%", frac * 100.0), bar_x0 + 0.026, ly, 0.0034, safe_aspect, [0.90, 0.93, 0.96, 0.94]);
+                draw_text_left(
+                    out,
+                    &format!("{label} {:.0}%", frac * 100.0),
+                    bar_x0 + 0.026,
+                    ly,
+                    0.0034,
+                    safe_aspect,
+                    [0.90, 0.93, 0.96, 0.94],
+                );
             }
         }
 
@@ -383,7 +546,11 @@ impl FrameTimeGraph {
                 let bx0 = x0 + i as f32 * bar_w;
                 push_rect(out, bx0, y0, bx0 + bar_w * 0.92, y0 + frac * h, col);
             }
-            let avg_ping = if self.net_ping_ms.is_empty() { 0.0 } else { sum / count as f32 };
+            let avg_ping = if self.net_ping_ms.is_empty() {
+                0.0
+            } else {
+                sum / count as f32
+            };
             draw_text_left(
                 out,
                 &format!("F3+3 PING {avg_ping:.0}MS (NET)"),
@@ -445,9 +612,13 @@ impl KeybindConfig {
             return cfg;
         };
         for line in raw.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let val = v.trim().to_owned();
-            if val.is_empty() { continue; }
+            if val.is_empty() {
+                continue;
+            }
             match k.trim() {
                 "forward" => cfg.forward = val,
                 "back" => cfg.back = val,
@@ -476,8 +647,20 @@ impl KeybindConfig {
         }
         let body = format!(
             "forward={}\nback={}\nleft={}\nright={}\njump={}\nsneak={}\nsprint={}\ninventory={}\ndrop={}\nswap_offhand={}\nchat={}\nperspective={}\nscreenshot={}\nhide_hud={}\n",
-            self.forward, self.back, self.left, self.right, self.jump, self.sneak, self.sprint,
-            self.inventory, self.drop, self.swap_offhand, self.chat, self.perspective, self.screenshot, self.hide_hud
+            self.forward,
+            self.back,
+            self.left,
+            self.right,
+            self.jump,
+            self.sneak,
+            self.sprint,
+            self.inventory,
+            self.drop,
+            self.swap_offhand,
+            self.chat,
+            self.perspective,
+            self.screenshot,
+            self.hide_hud
         );
         let _ = std::fs::write(path, body);
     }
@@ -519,7 +702,13 @@ impl Default for SoundMixerConfig {
 
 impl SoundMixerConfig {
     /// Compute Vanilla 3D distance-attenuated gain (16-block rolloff radius).
-    pub fn gain_3d(&self, cat: SoundCategory, listener: [f32; 3], src: [f32; 3], base_vol: f32) -> f32 {
+    pub fn gain_3d(
+        &self,
+        cat: SoundCategory,
+        listener: [f32; 3],
+        src: [f32; 3],
+        base_vol: f32,
+    ) -> f32 {
         let cat_vol = match cat {
             SoundCategory::Master => 1.0,
             SoundCategory::Music => self.music,
@@ -630,12 +819,66 @@ impl VillagerTrader {
         Self::new(
             VillagerProfession::Farmer,
             vec![
-                TradeOffer { cost_item: "wheat", cost_count: 15, result_item: "emerald", result_count: 1, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
-                TradeOffer { cost_item: "coal", cost_count: 15, result_item: "emerald", result_count: 1, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
-                TradeOffer { cost_item: "emerald", cost_count: 1, result_item: "bread", result_count: 4, uses: 0, max_uses: 16, demand: 0, xp_reward: 2 },
-                TradeOffer { cost_item: "emerald", cost_count: 3, result_item: "iron_pickaxe", result_count: 1, uses: 0, max_uses: 12, demand: 0, xp_reward: 5 },
-                TradeOffer { cost_item: "emerald", cost_count: 5, result_item: "ender_pearl", result_count: 1, uses: 0, max_uses: 12, demand: 0, xp_reward: 10 },
-                TradeOffer { cost_item: "emerald", cost_count: 8, result_item: "totem_of_undying", result_count: 1, uses: 0, max_uses: 3, demand: 0, xp_reward: 30 },
+                TradeOffer {
+                    cost_item: "wheat",
+                    cost_count: 15,
+                    result_item: "emerald",
+                    result_count: 1,
+                    uses: 0,
+                    max_uses: 16,
+                    demand: 0,
+                    xp_reward: 2,
+                },
+                TradeOffer {
+                    cost_item: "coal",
+                    cost_count: 15,
+                    result_item: "emerald",
+                    result_count: 1,
+                    uses: 0,
+                    max_uses: 16,
+                    demand: 0,
+                    xp_reward: 2,
+                },
+                TradeOffer {
+                    cost_item: "emerald",
+                    cost_count: 1,
+                    result_item: "bread",
+                    result_count: 4,
+                    uses: 0,
+                    max_uses: 16,
+                    demand: 0,
+                    xp_reward: 2,
+                },
+                TradeOffer {
+                    cost_item: "emerald",
+                    cost_count: 3,
+                    result_item: "iron_pickaxe",
+                    result_count: 1,
+                    uses: 0,
+                    max_uses: 12,
+                    demand: 0,
+                    xp_reward: 5,
+                },
+                TradeOffer {
+                    cost_item: "emerald",
+                    cost_count: 5,
+                    result_item: "ender_pearl",
+                    result_count: 1,
+                    uses: 0,
+                    max_uses: 12,
+                    demand: 0,
+                    xp_reward: 10,
+                },
+                TradeOffer {
+                    cost_item: "emerald",
+                    cost_count: 8,
+                    result_item: "totem_of_undying",
+                    result_count: 1,
+                    uses: 0,
+                    max_uses: 3,
+                    demand: 0,
+                    xp_reward: 30,
+                },
             ],
         )
     }
@@ -650,7 +893,11 @@ impl VillagerTrader {
         } else {
             0
         };
-        Some(base.saturating_add(demand_adj).saturating_sub(hero_discount).clamp(1, 64) as u8)
+        Some(
+            base.saturating_add(demand_adj)
+                .saturating_sub(hero_discount)
+                .clamp(1, 64) as u8,
+        )
     }
 
     pub fn execute_trade(&mut self, offer_idx: usize) -> Option<(&'static str, u8)> {
@@ -690,9 +937,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn team_registry_resolves_glow_colors_for_players_and_uuids() {
+        let mut reg = TeamRegistry::default();
+        let mob_uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let mob_uuid_str = "01234567-89ab-cdef-1032-547698badcfe".to_string();
+        reg.apply(
+            "red".into(),
+            0,
+            "".into(),
+            "".into(),
+            12,
+            vec!["Alex".into()],
+        );
+        reg.apply(
+            "aqua".into(),
+            0,
+            "".into(),
+            "".into(),
+            11,
+            vec![mob_uuid_str],
+        );
+        assert_eq!(
+            reg.resolve_entity_glow_color(Some("Alex"), [0u8; 16]),
+            [1.0, 85.0 / 255.0, 85.0 / 255.0]
+        );
+        assert_eq!(
+            reg.resolve_entity_glow_color(None, mob_uuid),
+            [85.0 / 255.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            reg.resolve_entity_glow_color(Some("Unknown"), [0u8; 16]),
+            [1.0, 1.0, 1.0]
+        );
+    }
+
+    #[test]
     fn team_registry_formats_colored_prefix_and_suffix() {
         let mut reg = TeamRegistry::default();
-        reg.apply("red".into(), 0, "[RED] ".into(), " *".into(), 12, vec!["Alex".into()]);
+        reg.apply(
+            "red".into(),
+            0,
+            "[RED] ".into(),
+            " *".into(),
+            12,
+            vec!["Alex".into()],
+        );
         assert_eq!(reg.format_name("Alex"), "§c[RED] Alex *§r");
         assert_eq!(reg.format_name("Steve"), "Steve");
     }
@@ -700,7 +992,7 @@ mod tests {
     #[test]
     fn world_border_warning_scales_near_edge() {
         let mut wb = WorldBorderState::default();
-        wb.init(0.0, 0.0, 100.0, 100.0, 10);
+        wb.init(0.0, 0.0, 100.0, 100.0, 0, 10);
         assert_eq!(wb.warning_intensity(0.0, 0.0), 0.0);
         assert!((wb.warning_intensity(45.0, 0.0) - 0.5).abs() < 0.01);
         assert_eq!(wb.warning_intensity(55.0, 0.0), 1.0);
@@ -723,7 +1015,10 @@ mod tests {
     fn sound_mixer_3d_rolloff_decays_to_zero_at_16_blocks() {
         let mix = SoundMixerConfig::default();
         assert!((mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [0.0; 3], 1.0) - 1.0).abs() < 1e-4);
-        assert_eq!(mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [20.0, 0.0, 0.0], 1.0), 0.0);
+        assert_eq!(
+            mix.gain_3d(SoundCategory::Blocks, [0.0; 3], [20.0, 0.0, 0.0], 1.0),
+            0.0
+        );
     }
 
     #[test]

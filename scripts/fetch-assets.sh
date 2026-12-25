@@ -3,22 +3,57 @@
 # public version manifest into the local (gitignored) `assets/` directory.
 #
 # Notice: This repository does NOT redistribute any Mojang copyrighted files.
-# Intended for personal use with a legally owned copy of Minecraft: Java Edition.
+# Intended strictly for personal use with a legally owned copy of Minecraft: Java Edition.
 #
 # Usage:
-#   ./scripts/fetch-assets.sh                  # latest release client.jar
-#   ./scripts/fetch-assets.sh 1.21.4           # specific version client.jar
-#   ./scripts/fetch-assets.sh latest --audio   # also sync vanilla OGG audio
+#   ./scripts/fetch-assets.sh                                            # latest release client.jar
+#   ./scripts/fetch-assets.sh 26.4.1                                     # specific version client.jar
+#   ./scripts/fetch-assets.sh latest --audio                             # also sync vanilla OGG audio
+#   ./scripts/fetch-assets.sh latest -IncludeServer -AcceptMinecraftEula # opt-in server.jar download
 
 set -euo pipefail
 
-VERSION="${1:-latest}"
+cat <<'NOTICE'
+========================================================================
+ [NOTICE] Official Minecraft: Java Edition Ownership & EULA Reminder
+ RustCraft is an independent MIT-licensed client and does NOT bundle
+ Mojang assets. Only run this script if you legally own Minecraft:
+ Java Edition and agree to the Minecraft EULA (https://aka.ms/MinecraftEULA).
+ Tip: If the official launcher is already installed, RustCraft can
+ read your local .minecraft directory read-only with zero downloads.
+========================================================================
+NOTICE
+
+VERSION="latest"
 WITH_AUDIO=0
+INCLUDE_SERVER=0
+ACCEPT_EULA=0
+
 for arg in "$@"; do
-  if [[ "$arg" == "--audio" ]]; then
-    WITH_AUDIO=1
-  fi
+  case "$arg" in
+    --audio|-WithAudio)
+      WITH_AUDIO=1
+      ;;
+    --include-server|-IncludeServer)
+      INCLUDE_SERVER=1
+      ;;
+    --accept-minecraft-eula|-AcceptMinecraftEula)
+      ACCEPT_EULA=1
+      ;;
+    -*)
+      echo "[assets] Unknown option: $arg" >&2
+      exit 1
+      ;;
+    *)
+      VERSION="$arg"
+      ;;
+  esac
 done
+
+if [[ "$INCLUDE_SERVER" -eq 1 && "$ACCEPT_EULA" -ne 1 ]]; then
+  echo "[assets] Error: downloading server.jar requires explicitly passing -AcceptMinecraftEula (or --accept-minecraft-eula) to confirm acceptance of https://aka.ms/MinecraftEULA." >&2
+  exit 1
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${RUSTCRAFT_ASSETS_DIR:-$REPO_ROOT/assets}"
@@ -29,10 +64,15 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-python3 - "$VERSION" "$OUT_DIR" "$WITH_AUDIO" <<'PY'
+python3 - "$VERSION" "$OUT_DIR" "$WITH_AUDIO" "$INCLUDE_SERVER" <<'PY'
 import hashlib, json, os, sys, urllib.request
 
-version_req, out_dir, with_audio = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+version_req, out_dir, with_audio, include_server = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3] == "1",
+    sys.argv[4] == "1",
+)
 manifest_url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 
 def fetch_json(url):
@@ -71,6 +111,28 @@ else:
         sys.exit(f"[assets] SHA-1 mismatch: expected {client['sha1']}, got {got}")
     os.replace(tmp, jar_path)
     print(f"[assets] Verified minecraft.jar ({size_mb:.1f} MB).")
+
+if include_server:
+    server = ver_meta.get("downloads", {}).get("server")
+    if server:
+        srv_dir = os.path.join(out_dir, "server")
+        os.makedirs(srv_dir, exist_ok=True)
+        srv_path = os.path.join(srv_dir, "server.jar")
+        if os.path.isfile(srv_path) and sha1_file(srv_path).lower() == server["sha1"].lower():
+            print("[assets] server/server.jar already up to date (SHA-1 verified).")
+        else:
+            srv_mb = server["size"] / (1024 * 1024)
+            print(f"[assets] Downloading Java server JAR ({srv_mb:.1f} MB) -> {srv_path}")
+            tmp_srv = srv_path + ".part"
+            urllib.request.urlretrieve(server["url"], tmp_srv)
+            got_srv = sha1_file(tmp_srv).lower()
+            if got_srv != server["sha1"].lower():
+                os.remove(tmp_srv)
+                sys.exit(f"[assets] SHA-1 mismatch for server.jar: expected {server['sha1']}, got {got_srv}")
+            os.replace(tmp_srv, srv_path)
+            print(f"[assets] Verified server/server.jar ({srv_mb:.1f} MB).")
+else:
+    print("[assets] Skipping server.jar (pass -IncludeServer -AcceptMinecraftEula to opt in).")
 
 if with_audio:
     idx_info = ver_meta["assetIndex"]

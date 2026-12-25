@@ -11,8 +11,8 @@ use crate::{BlockStateId, World};
 /// Bootstrap block IDs for Redstone components (synchronized with `rc_data::blocks`).
 pub use crate::blocks::{
     BEDROCK, ENCHANTING_TABLE, LEVER_OFF, LEVER_ON, NETHER_PORTAL, OAK_DOOR_CLOSED, OAK_DOOR_OPEN,
-    OBSIDIAN, PISTON_EXTENDED, PISTON_OFF, REDSTONE_LAMP_OFF, REDSTONE_LAMP_ON,
-    REDSTONE_REPEATER_OFF, REDSTONE_REPEATER_ON, REDSTONE_TORCH, REDSTONE_WIRE, RED_BED,
+    OBSIDIAN, PISTON_EXTENDED, PISTON_OFF, RED_BED, REDSTONE_LAMP_OFF, REDSTONE_LAMP_ON,
+    REDSTONE_REPEATER_OFF, REDSTONE_REPEATER_ON, REDSTONE_TORCH, REDSTONE_WIRE,
 };
 
 const NEIGHBORS_6: [[i32; 3]; 6] = [
@@ -124,12 +124,21 @@ pub fn step_repeater(state: &mut RepeaterState, back_power: u8, side_locked: boo
 }
 
 /// Computes Vanilla Redstone Comparator output (`0..=15`) from rear (`A`) and max side (`B`) inputs.
-pub fn comparator_output(mode: ComparatorMode, rear_signal: u8, side_left: u8, side_right: u8) -> u8 {
+pub fn comparator_output(
+    mode: ComparatorMode,
+    rear_signal: u8,
+    side_left: u8,
+    side_right: u8,
+) -> u8 {
     let a = rear_signal.min(15);
     let b = side_left.max(side_right).min(15);
     match mode {
         ComparatorMode::Compare => {
-            if a >= b { a } else { 0 }
+            if a >= b {
+                a
+            } else {
+                0
+            }
         }
         ComparatorMode::Subtract => a.saturating_sub(b),
     }
@@ -183,9 +192,9 @@ impl RedstoneNetwork {
         if self.power_at(pos) > 0 {
             return true;
         }
-        NEIGHBORS_6.iter().any(|[dx, dy, dz]| {
-            self.power_at([pos[0] + dx, pos[1] + dy, pos[2] + dz]) > 0
-        })
+        NEIGHBORS_6
+            .iter()
+            .any(|[dx, dy, dz]| self.power_at([pos[0] + dx, pos[1] + dy, pos[2] + dz]) > 0)
     }
 
     /// Returns `true` if the block participates in redstone circuits.
@@ -211,7 +220,12 @@ impl RedstoneNetwork {
     /// Mutates Redstone Lamps (`OFF <-> ON`) and Oak Doors (`CLOSED <-> OPEN`) in `world`,
     /// returning the list of world coordinates whose block state changed so the caller
     /// can mark their chunk sections dirty and relight them.
-    pub fn propagate_around(&mut self, world: &mut World, origin: [i32; 3], radius: i32) -> Vec<[i32; 3]> {
+    pub fn propagate_around(
+        &mut self,
+        world: &mut World,
+        origin: [i32; 3],
+        radius: i32,
+    ) -> Vec<[i32; 3]> {
         let r = radius.clamp(4, 24);
         let min_x = origin[0] - r;
         let max_x = origin[0] + r;
@@ -222,7 +236,12 @@ impl RedstoneNetwork {
 
         // 1. Clear cached power inside the recomputation window and collect sources/receivers.
         self.power.retain(|p, _| {
-            p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y || p[2] < min_z || p[2] > max_z
+            p[0] < min_x
+                || p[0] > max_x
+                || p[1] < min_y
+                || p[1] > max_y
+                || p[2] < min_z
+                || p[2] > max_z
         });
 
         let mut queue: VecDeque<([i32; 3], u8)> = VecDeque::new();
@@ -235,10 +254,12 @@ impl RedstoneNetwork {
                     match b {
                         REDSTONE_TORCH => {
                             let below = [x, y - 1, z];
-                            let support_powered = world.get_block(below[0], below[1], below[2]) == LEVER_ON
+                            let support_powered = world.get_block(below[0], below[1], below[2])
+                                == LEVER_ON
                                 || NEIGHBORS_6.iter().any(|[dx, dy, dz]| {
                                     let np = [below[0] + dx, below[1] + dy, below[2] + dz];
-                                    np != [x, y, z] && world.get_block(np[0], np[1], np[2]) == LEVER_ON
+                                    np != [x, y, z]
+                                        && world.get_block(np[0], np[1], np[2]) == LEVER_ON
                                 });
                             let level = redstone_torch_output(support_powered);
                             if level > 0 {
@@ -251,7 +272,11 @@ impl RedstoneNetwork {
                             queue.push_back(([x, y, z], 15));
                         }
                         REDSTONE_REPEATER_ON => {
-                            if self.repeaters.get(&[x, y, z]).is_some_and(|r| r.locked && r.output_on) {
+                            if self
+                                .repeaters
+                                .get(&[x, y, z])
+                                .is_some_and(|r| r.locked && r.output_on)
+                            {
                                 self.power.insert([x, y, z], 15);
                                 queue.push_back(([x, y, z], 15));
                             } else {
@@ -281,7 +306,13 @@ impl RedstoneNetwork {
             let next_level = level - 1;
             for [dx, dy, dz] in NEIGHBORS_6 {
                 let np = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                if np[0] < min_x || np[0] > max_x || np[1] < min_y || np[1] > max_y || np[2] < min_z || np[2] > max_z {
+                if np[0] < min_x
+                    || np[0] > max_x
+                    || np[1] < min_y
+                    || np[1] > max_y
+                    || np[2] < min_z
+                    || np[2] > max_z
+                {
                     continue;
                 }
                 let nb = world.get_block(np[0], np[1], np[2]);
@@ -306,7 +337,13 @@ impl RedstoneNetwork {
             for [dx, dz] in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
                 for dy in [-1, 1] {
                     let np = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                    if np[0] < min_x || np[0] > max_x || np[1] < min_y || np[1] > max_y || np[2] < min_z || np[2] > max_z {
+                    if np[0] < min_x
+                        || np[0] > max_x
+                        || np[1] < min_y
+                        || np[1] > max_y
+                        || np[2] < min_z
+                        || np[2] > max_z
+                    {
                         continue;
                     }
                     if world.get_block(np[0], np[1], np[2]) == REDSTONE_WIRE {
@@ -330,10 +367,14 @@ impl RedstoneNetwork {
                 (REDSTONE_LAMP_ON, false) => Some(REDSTONE_LAMP_OFF),
                 (OAK_DOOR_CLOSED, true) => Some(OAK_DOOR_OPEN),
                 (OAK_DOOR_OPEN, false) => Some(OAK_DOOR_CLOSED),
-                (REDSTONE_REPEATER_OFF, true) if !self.repeaters.get(&pos).is_some_and(|r| r.locked) => {
+                (REDSTONE_REPEATER_OFF, true)
+                    if !self.repeaters.get(&pos).is_some_and(|r| r.locked) =>
+                {
                     Some(REDSTONE_REPEATER_ON)
                 }
-                (REDSTONE_REPEATER_ON, false) if !self.repeaters.get(&pos).is_some_and(|r| r.locked) => {
+                (REDSTONE_REPEATER_ON, false)
+                    if !self.repeaters.get(&pos).is_some_and(|r| r.locked) =>
+                {
                     Some(REDSTONE_REPEATER_OFF)
                 }
                 (PISTON_OFF, true) => {
@@ -343,13 +384,15 @@ impl RedstoneNetwork {
                     let Some(above2_y) = pos[1].checked_add(2) else {
                         continue;
                     };
-                    if above_y >= -64 && above_y <= 319 && above2_y <= 319 {
+                    if (-64..=319).contains(&above_y) && above2_y <= 319 {
                         let above = world.get_block(pos[0], above_y, pos[2]);
                         let above2 = world.get_block(pos[0], above2_y, pos[2]);
                         if above == BlockStateId::AIR {
                             Some(PISTON_EXTENDED)
-                        } else if !matches!(above, BEDROCK | OBSIDIAN | NETHER_PORTAL | ENCHANTING_TABLE)
-                            && above != PISTON_EXTENDED
+                        } else if !matches!(
+                            above,
+                            BEDROCK | OBSIDIAN | NETHER_PORTAL | ENCHANTING_TABLE
+                        ) && above != PISTON_EXTENDED
                             && above2 == BlockStateId::AIR
                         {
                             world.set_block(pos[0], above2_y, pos[2], above);
@@ -449,7 +492,9 @@ mod tests {
     fn repeater_boosts_signal_to_15_and_piston_pushes_block_upward() {
         let mut world = World::new();
         world.set_block(0, 64, 0, REDSTONE_TORCH);
-        for x in 1..=10 { world.set_block(x, 64, 0, REDSTONE_WIRE); }
+        for x in 1..=10 {
+            world.set_block(x, 64, 0, REDSTONE_WIRE);
+        }
         world.set_block(11, 64, 0, REDSTONE_REPEATER_OFF);
         world.set_block(12, 64, 0, REDSTONE_WIRE);
         world.set_block(13, 64, 0, PISTON_OFF);

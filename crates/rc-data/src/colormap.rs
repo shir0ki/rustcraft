@@ -193,9 +193,19 @@ pub fn srgb_u32_to_linear(rgb: u32) -> [f32; 3] {
     ]
 }
 
+/// Returns true for Vanilla swamp biomes that apply per-coordinate two-tone grass noise.
+#[inline]
+pub fn is_swamp_biome_id(biome_id: &str) -> bool {
+    let key = biome_id
+        .trim()
+        .strip_prefix("minecraft:")
+        .unwrap_or(biome_id.trim());
+    matches!(key, "swamp" | "mangrove_swamp")
+}
+
 /// Deterministic smooth low-frequency swamp two-tone selector (`0x4C763C` vs `0x6A7039`).
 #[inline]
-fn swamp_warm_patch(world_x: i32, world_z: i32) -> bool {
+pub fn swamp_warm_patch(world_x: i32, world_z: i32) -> bool {
     let fx = world_x as f32 * 0.0225;
     let fz = world_z as f32 * 0.0225;
     let n = (fx.sin() * fz.cos()) + 0.5 * ((fx * 2.1 + 0.7).cos() * (fz * 1.9 - 0.4).sin());
@@ -236,9 +246,15 @@ fn analytic_triangle_srgb(kind: ColormapKind, x: usize, y: usize) -> u32 {
         ),
     };
 
-    let r = (wet_rgb[0] * ww + dry_rgb[0] * wd + cold_rgb[0] * wc).round().clamp(0.0, 255.0) as u32;
-    let g = (wet_rgb[1] * ww + dry_rgb[1] * wd + cold_rgb[1] * wc).round().clamp(0.0, 255.0) as u32;
-    let b = (wet_rgb[2] * ww + dry_rgb[2] * wd + cold_rgb[2] * wc).round().clamp(0.0, 255.0) as u32;
+    let r = (wet_rgb[0] * ww + dry_rgb[0] * wd + cold_rgb[0] * wc)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let g = (wet_rgb[1] * ww + dry_rgb[1] * wd + cold_rgb[1] * wc)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let b = (wet_rgb[2] * ww + dry_rgb[2] * wd + cold_rgb[2] * wc)
+        .round()
+        .clamp(0.0, 255.0) as u32;
     (r << 16) | (g << 8) | b
 }
 
@@ -255,7 +271,10 @@ mod tests {
         // Plains (temp=0.8, down=0.4): exact Vanilla Java IEEE-754 truncation -> (50, 173)
         assert_eq!(BiomeColormap::climate_to_pixel(0.8, 0.4), (50, 173));
         // NaN guarded safely
-        assert_eq!(BiomeColormap::climate_to_pixel(f32::NAN, f32::INFINITY), (127, 191));
+        assert_eq!(
+            BiomeColormap::climate_to_pixel(f32::NAN, f32::INFINITY),
+            (127, 191)
+        );
     }
 
     #[test]
@@ -271,7 +290,10 @@ mod tests {
         rgba[idx + 3] = 0xFF;
 
         let map = BiomeColormap::from_rgba_256(ColormapKind::Grass, &rgba).expect("valid 256x256");
-        assert_eq!(map.sample_biome_srgb("minecraft:plains", 0.8, 0.4, 0, 0), 0x91BD59);
+        assert_eq!(
+            map.sample_biome_srgb("minecraft:plains", 0.8, 0.4, 0, 0),
+            0x91BD59
+        );
 
         // Dark forest formula: ((0x91BD59 & 0xFEFEFE) + 0x28340A) >> 1
         let expected_dark = ((0x91BD59u32 & 0xFEFEFE) + 0x28340A) >> 1;
@@ -288,15 +310,36 @@ mod tests {
         let dry = BiomeColormap::analytic_fallback(ColormapKind::DryFoliage);
 
         // Badlands fixed colors
-        assert_eq!(grass.sample_biome_srgb("badlands", 2.0, 0.0, 0, 0), 0x90814D);
-        assert_eq!(foliage.sample_biome_srgb("minecraft:wooded_badlands", 2.0, 0.0, 0, 0), 0x9E814D);
+        assert_eq!(
+            grass.sample_biome_srgb("badlands", 2.0, 0.0, 0, 0),
+            0x90814D
+        );
+        assert_eq!(
+            foliage.sample_biome_srgb("minecraft:wooded_badlands", 2.0, 0.0, 0, 0),
+            0x9E814D
+        );
 
         // Cherry grove & Pale garden 26.4.1 fixed colors
-        assert_eq!(grass.sample_biome_srgb("cherry_grove", 0.5, 0.8, 0, 0), 0xB6DB61);
-        assert_eq!(foliage.sample_biome_srgb("minecraft:cherry_grove", 0.5, 0.8, 0, 0), 0xB6DB61);
-        assert_eq!(grass.sample_biome_srgb("pale_garden", 0.7, 0.8, 0, 0), 0x778272);
-        assert_eq!(foliage.sample_biome_srgb("pale_garden", 0.7, 0.8, 0, 0), 0x878D76);
-        assert_eq!(dry.sample_biome_srgb("minecraft:pale_garden", 0.7, 0.8, 0, 0), 0xA0A69C);
+        assert_eq!(
+            grass.sample_biome_srgb("cherry_grove", 0.5, 0.8, 0, 0),
+            0xB6DB61
+        );
+        assert_eq!(
+            foliage.sample_biome_srgb("minecraft:cherry_grove", 0.5, 0.8, 0, 0),
+            0xB6DB61
+        );
+        assert_eq!(
+            grass.sample_biome_srgb("pale_garden", 0.7, 0.8, 0, 0),
+            0x778272
+        );
+        assert_eq!(
+            foliage.sample_biome_srgb("pale_garden", 0.7, 0.8, 0, 0),
+            0x878D76
+        );
+        assert_eq!(
+            dry.sample_biome_srgb("minecraft:pale_garden", 0.7, 0.8, 0, 0),
+            0xA0A69C
+        );
 
         // Swamp produces both vanilla tones across coordinates
         let mut saw_warm = false;
@@ -310,10 +353,19 @@ mod tests {
                 }
             }
         }
-        assert!(saw_warm && saw_cool, "swamp must produce both vanilla tones");
-        assert_eq!(foliage.sample_biome_srgb("mangrove_swamp", 0.8, 0.9, 0, 0), 0x8DB127);
+        assert!(
+            saw_warm && saw_cool,
+            "swamp must produce both vanilla tones"
+        );
+        assert_eq!(
+            foliage.sample_biome_srgb("mangrove_swamp", 0.8, 0.9, 0, 0),
+            0x8DB127
+        );
 
         let lin = grass.sample_biome_linear("pale_garden", 0.7, 0.8, 0, 0);
-        assert!(lin.iter().all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)));
+        assert!(
+            lin.iter()
+                .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c))
+        );
     }
 }

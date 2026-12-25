@@ -27,10 +27,7 @@ pub enum BedrockFormKind {
         button2: String,
     },
     /// Custom form (`"type":"custom_form"`).
-    Custom {
-        title: String,
-        fields: Vec<String>,
-    },
+    Custom { title: String, fields: Vec<String> },
 }
 
 /// Active Bedrock native UI state (Paper Doll timer, Modal Form, Emote Wheel).
@@ -63,9 +60,14 @@ impl BedrockNativeUiState {
         } else {
             self.paper_doll_hold_secs = (self.paper_doll_hold_secs - dt).max(0.0);
         }
-        let target = if self.paper_doll_hold_secs > 0.0 { 1.0 } else { 0.0 };
+        let target = if self.paper_doll_hold_secs > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
         self.paper_doll_alpha += (target - self.paper_doll_alpha) * (dt * 7.5).clamp(0.0, 1.0);
-        self.paper_doll_walk_phase = (self.paper_doll_walk_phase + dt * (2.5 + speed * 3.0)) % std::f32::consts::TAU;
+        self.paper_doll_walk_phase =
+            (self.paper_doll_walk_phase + dt * (2.5 + speed * 3.0)) % std::f32::consts::TAU;
 
         if let Some((_, ref mut ttl)) = self.last_emote_label {
             *ttl -= dt;
@@ -190,25 +192,88 @@ pub fn draw_bedrock_paper_doll(
     let crouch_y = if sneaking { -0.016 } else { 0.0 };
 
     // Subtle Bedrock OreUI card backing
-    push_rect(verts, cx - 0.06 * s, cy - 0.11, cx + 0.06 * s, cy + 0.11, [0.06, 0.08, 0.10, 0.42 * a]);
+    push_rect(
+        verts,
+        cx - 0.06 * s,
+        cy - 0.11,
+        cx + 0.06 * s,
+        cy + 0.11,
+        [0.06, 0.08, 0.10, 0.42 * a],
+    );
 
     if gliding {
         // Horizontal Elytra silhouette
-        push_rect(verts, cx - 0.045 * s, cy - 0.015, cx + 0.045 * s, cy + 0.015, [0.22, 0.68, 0.72, a]);
-        push_rect(verts, cx - 0.032 * s, cy + 0.015, cx + 0.032 * s, cy + 0.042, [0.58, 0.60, 0.68, a]);
+        push_rect(
+            verts,
+            cx - 0.045 * s,
+            cy - 0.015,
+            cx + 0.045 * s,
+            cy + 0.015,
+            [0.22, 0.68, 0.72, a],
+        );
+        push_rect(
+            verts,
+            cx - 0.032 * s,
+            cy + 0.015,
+            cx + 0.032 * s,
+            cy + 0.042,
+            [0.58, 0.60, 0.68, a],
+        );
         return;
     }
 
     // Head
-    push_rect(verts, cx - 0.022 * s, cy + 0.042 + crouch_y, cx + 0.022 * s, cy + 0.088 + crouch_y, [0.86, 0.68, 0.54, a]);
+    push_rect(
+        verts,
+        cx - 0.022 * s,
+        cy + 0.042 + crouch_y,
+        cx + 0.022 * s,
+        cy + 0.088 + crouch_y,
+        [0.86, 0.68, 0.54, a],
+    );
     // Torso
-    push_rect(verts, cx - 0.022 * s, cy - 0.018 + crouch_y, cx + 0.022 * s, cy + 0.040 + crouch_y, [0.16, 0.64, 0.72, a]);
+    push_rect(
+        verts,
+        cx - 0.022 * s,
+        cy - 0.018 + crouch_y,
+        cx + 0.022 * s,
+        cy + 0.040 + crouch_y,
+        [0.16, 0.64, 0.72, a],
+    );
     // Swinging arms
-    push_rect(verts, cx - 0.036 * s, cy - 0.014 + swing + crouch_y, cx - 0.023 * s, cy + 0.038 + swing + crouch_y, [0.80, 0.62, 0.48, a]);
-    push_rect(verts, cx + 0.023 * s, cy - 0.014 - swing + crouch_y, cx + 0.036 * s, cy + 0.038 - swing + crouch_y, [0.80, 0.62, 0.48, a]);
+    push_rect(
+        verts,
+        cx - 0.036 * s,
+        cy - 0.014 + swing + crouch_y,
+        cx - 0.023 * s,
+        cy + 0.038 + swing + crouch_y,
+        [0.80, 0.62, 0.48, a],
+    );
+    push_rect(
+        verts,
+        cx + 0.023 * s,
+        cy - 0.014 - swing + crouch_y,
+        cx + 0.036 * s,
+        cy + 0.038 - swing + crouch_y,
+        [0.80, 0.62, 0.48, a],
+    );
     // Swinging legs
-    push_rect(verts, cx - 0.021 * s, cy - 0.082 - swing, cx - 0.002 * s, cy - 0.020, [0.22, 0.24, 0.56, a]);
-    push_rect(verts, cx + 0.002 * s, cy - 0.082 + swing, cx + 0.021 * s, cy - 0.020, [0.22, 0.24, 0.56, a]);
+    push_rect(
+        verts,
+        cx - 0.021 * s,
+        cy - 0.082 - swing,
+        cx - 0.002 * s,
+        cy - 0.020,
+        [0.22, 0.24, 0.56, a],
+    );
+    push_rect(
+        verts,
+        cx + 0.002 * s,
+        cy - 0.082 + swing,
+        cx + 0.021 * s,
+        cy - 0.020,
+        [0.22, 0.24, 0.56, a],
+    );
 }
 
 /// Draw an open Bedrock `ModalFormRequest` dialog in authentic OreUI emerald-accented style.
@@ -226,40 +291,132 @@ pub fn draw_bedrock_modal_form(
     push_rect(verts, -0.56, 0.56, 0.56, 0.62, [0.18, 0.72, 0.36, 1.0]);
 
     match kind {
-        BedrockFormKind::Simple { title, content, buttons } => {
-            draw_text_left(verts, title, -0.50, 0.575, 0.0044, aspect, [1.0, 1.0, 1.0, 1.0]);
+        BedrockFormKind::Simple {
+            title,
+            content,
+            buttons,
+        } => {
+            draw_text_left(
+                verts,
+                title,
+                -0.50,
+                0.575,
+                0.0044,
+                aspect,
+                [1.0, 1.0, 1.0, 1.0],
+            );
             if !content.is_empty() {
-                draw_text_left(verts, content, -0.50, 0.46, 0.0036, aspect, [0.86, 0.88, 0.90, 1.0]);
+                draw_text_left(
+                    verts,
+                    content,
+                    -0.50,
+                    0.46,
+                    0.0036,
+                    aspect,
+                    [0.86, 0.88, 0.90, 1.0],
+                );
             }
             for (i, label) in buttons.iter().take(7).enumerate() {
                 let y = 0.34 - i as f32 * 0.12;
                 let selected = i == state.form_selected_idx;
-                let bg = if selected { [0.18, 0.72, 0.36, 0.96] } else { [0.23, 0.25, 0.29, 0.94] };
+                let bg = if selected {
+                    [0.18, 0.72, 0.36, 0.96]
+                } else {
+                    [0.23, 0.25, 0.29, 0.94]
+                };
                 push_rect(verts, -0.48, y - 0.035, 0.48, y + 0.055, bg);
                 let text = format!("[{}] {}", i + 1, label);
                 draw_text_left(verts, &text, -0.44, y, 0.0040, aspect, [1.0, 1.0, 1.0, 1.0]);
             }
         }
-        BedrockFormKind::Modal { title, content, button1, button2 } => {
-            draw_text_left(verts, title, -0.50, 0.575, 0.0044, aspect, [1.0, 1.0, 1.0, 1.0]);
-            draw_text_left(verts, content, -0.50, 0.36, 0.0038, aspect, [0.90, 0.92, 0.94, 1.0]);
-            let c1 = if state.form_selected_idx == 0 { [0.18, 0.72, 0.36, 1.0] } else { [0.24, 0.26, 0.30, 1.0] };
-            let c2 = if state.form_selected_idx == 1 { [0.76, 0.24, 0.24, 1.0] } else { [0.24, 0.26, 0.30, 1.0] };
+        BedrockFormKind::Modal {
+            title,
+            content,
+            button1,
+            button2,
+        } => {
+            draw_text_left(
+                verts,
+                title,
+                -0.50,
+                0.575,
+                0.0044,
+                aspect,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            draw_text_left(
+                verts,
+                content,
+                -0.50,
+                0.36,
+                0.0038,
+                aspect,
+                [0.90, 0.92, 0.94, 1.0],
+            );
+            let c1 = if state.form_selected_idx == 0 {
+                [0.18, 0.72, 0.36, 1.0]
+            } else {
+                [0.24, 0.26, 0.30, 1.0]
+            };
+            let c2 = if state.form_selected_idx == 1 {
+                [0.76, 0.24, 0.24, 1.0]
+            } else {
+                [0.24, 0.26, 0.30, 1.0]
+            };
             push_rect(verts, -0.48, -0.20, -0.04, -0.06, c1);
             push_rect(verts, 0.04, -0.20, 0.48, -0.06, c2);
-            draw_text_left(verts, button1, -0.42, -0.145, 0.0040, aspect, [1.0, 1.0, 1.0, 1.0]);
-            draw_text_left(verts, button2, 0.10, -0.145, 0.0040, aspect, [1.0, 1.0, 1.0, 1.0]);
+            draw_text_left(
+                verts,
+                button1,
+                -0.42,
+                -0.145,
+                0.0040,
+                aspect,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            draw_text_left(
+                verts,
+                button2,
+                0.10,
+                -0.145,
+                0.0040,
+                aspect,
+                [1.0, 1.0, 1.0, 1.0],
+            );
         }
         BedrockFormKind::Custom { title, fields } => {
-            draw_text_left(verts, title, -0.50, 0.575, 0.0044, aspect, [1.0, 1.0, 1.0, 1.0]);
+            draw_text_left(
+                verts,
+                title,
+                -0.50,
+                0.575,
+                0.0044,
+                aspect,
+                [1.0, 1.0, 1.0, 1.0],
+            );
             for (i, f) in fields.iter().take(6).enumerate() {
                 let y = 0.40 - i as f32 * 0.12;
-                push_rect(verts, -0.48, y - 0.03, 0.48, y + 0.05, [0.20, 0.22, 0.26, 0.92]);
+                push_rect(
+                    verts,
+                    -0.48,
+                    y - 0.03,
+                    0.48,
+                    y + 0.05,
+                    [0.20, 0.22, 0.26, 0.92],
+                );
                 draw_text_left(verts, f, -0.44, y, 0.0038, aspect, [0.92, 0.94, 0.96, 1.0]);
             }
         }
     }
-    draw_text_left(verts, "[↑/↓] 选择  |  [回车] 提交  |  [ESC] 关闭", -0.48, -0.56, 0.0034, aspect, [0.75, 0.80, 0.84, 1.0]);
+    draw_text_left(
+        verts,
+        "[↑/↓] 选择  |  [回车] 提交  |  [ESC] 关闭",
+        -0.48,
+        -0.56,
+        0.0034,
+        aspect,
+        [0.75, 0.80, 0.84, 1.0],
+    );
 }
 
 /// Draw the 4-way Bedrock Emote Wheel (`B` key).
@@ -271,10 +428,33 @@ pub fn draw_bedrock_emote_wheel(verts: &mut Vec<HudVertex>, aspect: f32) {
         (0.06, -0.18, "[4] 鼓掌"),
     ];
     push_rect(verts, -0.44, -0.28, 0.44, 0.36, [0.10, 0.12, 0.15, 0.86]);
-    draw_text_left(verts, "基岩版表情 [B]", -0.22, 0.30, 0.0042, aspect, [0.22, 0.86, 0.48, 1.0]);
+    draw_text_left(
+        verts,
+        "基岩版表情 [B]",
+        -0.22,
+        0.30,
+        0.0042,
+        aspect,
+        [0.22, 0.86, 0.48, 1.0],
+    );
     for (x, y, label) in emotes {
-        push_rect(verts, x, y - 0.04, x + 0.32, y + 0.06, [0.18, 0.22, 0.26, 0.94]);
-        draw_text_left(verts, label, x + 0.02, y, 0.0036, aspect, [0.96, 0.98, 1.0, 1.0]);
+        push_rect(
+            verts,
+            x,
+            y - 0.04,
+            x + 0.32,
+            y + 0.06,
+            [0.18, 0.22, 0.26, 0.94],
+        );
+        draw_text_left(
+            verts,
+            label,
+            x + 0.02,
+            y,
+            0.0036,
+            aspect,
+            [0.96, 0.98, 1.0, 1.0],
+        );
     }
 }
 

@@ -113,7 +113,11 @@ impl ShaderOptionValues {
                 step,
                 default,
             } => {
-                let (lo, hi) = if min <= max { (*min, *max) } else { (*max, *min) };
+                let (lo, hi) = if min <= max {
+                    (*min, *max)
+                } else {
+                    (*max, *min)
+                };
                 let step_clean = (*step).max(1);
                 let raw = match ov {
                     Some(ShaderOptionValue::Int(v)) => *v,
@@ -174,9 +178,7 @@ impl ShaderOptionValues {
 
 fn is_valid_option_name(name: &str) -> bool {
     !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !name.as_bytes()[0].is_ascii_digit()
 }
 
@@ -231,14 +233,14 @@ pub fn parse_shader_pack_properties(text: &str) -> Result<ShaderPackMeta, String
                     Some(val.to_owned())
                 };
             }
-            _ if key.strip_prefix("label.").is_some() => {
-                let name = key.strip_prefix("label.").unwrap().trim();
+            _ if let Some(rest) = key.strip_prefix("label.") => {
+                let name = rest.trim();
                 if is_valid_option_name(name) {
                     labels.insert(name.to_ascii_uppercase(), val.to_owned());
                 }
             }
-            _ if key.strip_prefix("option.").is_some() => {
-                let name = key.strip_prefix("option.").unwrap().trim();
+            _ if let Some(rest) = key.strip_prefix("option.") => {
+                let name = rest.trim();
                 if !is_valid_option_name(name) {
                     return Err(format!(
                         "line {}: invalid option identifier '{name}'",
@@ -360,7 +362,9 @@ fn parse_property_option_spec(spec: &str, line: usize) -> Result<ShaderOptionKin
                 .filter(|s| !s.is_empty())
                 .collect();
             if choices.is_empty() {
-                return Err(format!("line {line}: enum option requires at least 1 choice"));
+                return Err(format!(
+                    "line {line}: enum option requires at least 1 choice"
+                ));
             }
             let default = parts[2].to_owned();
             let resolved_default = if choices.contains(&default) {
@@ -390,10 +394,26 @@ pub fn parse_shader_pack_json(json: &str) -> Result<ShaderPackMeta, String> {
         .ok_or_else(|| "shader pack JSON root must be an object".to_owned())?;
 
     let mut meta = ShaderPackMeta {
-        id: obj.get("id").and_then(JsonVal::as_str).unwrap_or("").to_owned(),
-        name: obj.get("name").and_then(JsonVal::as_str).unwrap_or("").to_owned(),
-        author: obj.get("author").and_then(JsonVal::as_str).unwrap_or("").to_owned(),
-        version: obj.get("version").and_then(JsonVal::as_str).unwrap_or("").to_owned(),
+        id: obj
+            .get("id")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        name: obj
+            .get("name")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        author: obj
+            .get("author")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        version: obj
+            .get("version")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_owned(),
         description: obj
             .get("description")
             .and_then(JsonVal::as_str)
@@ -760,7 +780,9 @@ impl<'a> JsonParser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
         match b {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),

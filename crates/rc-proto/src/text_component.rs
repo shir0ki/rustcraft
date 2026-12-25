@@ -9,6 +9,30 @@ use std::collections::BTreeMap;
 /// Maximum allowed nesting depth for JSON / NBT text components to prevent stack overflow.
 pub const MAX_COMPONENT_DEPTH: usize = 32;
 
+/// Rich-text click action attached to a [`TextComponent`] / [`StyledTextSpan`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClickEvent {
+    OpenUrl(String),
+    RunCommand(String),
+    SuggestCommand(String),
+    CopyToClipboard(String),
+}
+
+/// Rich-text hover tooltip payload attached to a [`TextComponent`] / [`StyledTextSpan`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HoverEvent {
+    ShowText(String),
+    ShowItem {
+        id: String,
+        count: Option<i32>,
+    },
+    ShowEntity {
+        name: Option<String>,
+        entity_type: String,
+        uuid: Option<String>,
+    },
+}
+
 /// Optional style overrides attached to a [`TextComponent`] node.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TextStyle {
@@ -21,6 +45,8 @@ pub struct TextStyle {
     pub underlined: Option<bool>,
     pub strikethrough: Option<bool>,
     pub obfuscated: Option<bool>,
+    pub click_event: Option<ClickEvent>,
+    pub hover_event: Option<HoverEvent>,
 }
 
 impl TextStyle {
@@ -35,6 +61,14 @@ impl TextStyle {
             underlined: self.underlined.or(parent.underlined),
             strikethrough: self.strikethrough.or(parent.strikethrough),
             obfuscated: self.obfuscated.or(parent.obfuscated),
+            click_event: self
+                .click_event
+                .clone()
+                .or_else(|| parent.click_event.clone()),
+            hover_event: self
+                .hover_event
+                .clone()
+                .or_else(|| parent.hover_event.clone()),
         }
     }
 }
@@ -96,6 +130,8 @@ pub struct StyledTextSpan {
     pub underlined: bool,
     pub strikethrough: bool,
     pub obfuscated: bool,
+    pub click_event: Option<ClickEvent>,
+    pub hover_event: Option<HoverEvent>,
 }
 
 impl StyledTextSpan {
@@ -112,6 +148,8 @@ impl StyledTextSpan {
             underlined: style.underlined.unwrap_or(false),
             strikethrough: style.strikethrough.unwrap_or(false),
             obfuscated: style.obfuscated.unwrap_or(false),
+            click_event: style.click_event.clone(),
+            hover_event: style.hover_event.clone(),
         }
     }
 
@@ -124,6 +162,8 @@ impl StyledTextSpan {
             && self.underlined == other.underlined
             && self.strikethrough == other.strikethrough
             && self.obfuscated == other.obfuscated
+            && self.click_event == other.click_event
+            && self.hover_event == other.hover_event
     }
 }
 
@@ -154,7 +194,12 @@ pub fn parse_vanilla_color(spec: &str) -> Option<[u8; 4]> {
     if let Some(hex) = s.strip_prefix('#') {
         if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             let v = u32::from_str_radix(hex, 16).ok()?;
-            return Some([((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8, 255]);
+            return Some([
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+                255,
+            ]);
         }
         return None;
     }
@@ -256,7 +301,10 @@ fn emit_literal_with_section_codes(
     out: &mut Vec<StyledTextSpan>,
 ) {
     if !text.contains('§') {
-        push_span_merged(out, StyledTextSpan::from_resolved(text.to_owned(), base_style));
+        push_span_merged(
+            out,
+            StyledTextSpan::from_resolved(text.to_owned(), base_style),
+        );
         return;
     }
 
@@ -269,7 +317,10 @@ fn emit_literal_with_section_codes(
             if let Some(&code) = chars.peek() {
                 chars.next();
                 if !buf.is_empty() {
-                    push_span_merged(out, StyledTextSpan::from_resolved(std::mem::take(&mut buf), &cur));
+                    push_span_merged(
+                        out,
+                        StyledTextSpan::from_resolved(std::mem::take(&mut buf), &cur),
+                    );
                 }
                 if let Some(col) = legacy_color_from_code(code) {
                     // Per Vanilla StringDecomposer, a legacy color code resets formatting flags
@@ -609,8 +660,12 @@ fn json_val_to_component(val: &JsonVal, depth: usize) -> Result<TextComponent, S
                                 0
                             }
                         };
-                        style.shadow_color =
-                            Some([to_u8(&arr[0]), to_u8(&arr[1]), to_u8(&arr[2]), to_u8(&arr[3])]);
+                        style.shadow_color = Some([
+                            to_u8(&arr[0]),
+                            to_u8(&arr[1]),
+                            to_u8(&arr[2]),
+                            to_u8(&arr[3]),
+                        ]);
                     }
                 }
             }
@@ -619,6 +674,20 @@ fn json_val_to_component(val: &JsonVal, depth: usize) -> Result<TextComponent, S
             style.underlined = obj.get("underlined").and_then(JsonVal::as_bool);
             style.strikethrough = obj.get("strikethrough").and_then(JsonVal::as_bool);
             style.obfuscated = obj.get("obfuscated").and_then(JsonVal::as_bool);
+            if let Some(ce) = obj
+                .get("click_event")
+                .or_else(|| obj.get("clickEvent"))
+                .and_then(JsonVal::as_object)
+            {
+                style.click_event = parse_click_event_json(ce);
+            }
+            if let Some(he) = obj
+                .get("hover_event")
+                .or_else(|| obj.get("hoverEvent"))
+                .and_then(JsonVal::as_object)
+            {
+                style.hover_event = parse_hover_event_json(he, depth + 1);
+            }
 
             let mut extra = Vec::new();
             if let Some(arr) = obj.get("extra").and_then(JsonVal::as_array) {
@@ -634,6 +703,273 @@ fn json_val_to_component(val: &JsonVal, depth: usize) -> Result<TextComponent, S
             })
         }
     }
+}
+
+fn parse_click_event_json(obj: &BTreeMap<String, JsonVal>) -> Option<ClickEvent> {
+    let action = obj.get("action").and_then(JsonVal::as_str)?;
+    match action {
+        "open_url" => {
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("value"))
+                .and_then(JsonVal::as_str)?;
+            Some(ClickEvent::OpenUrl(url.to_owned()))
+        }
+        "run_command" => {
+            let cmd = obj
+                .get("command")
+                .or_else(|| obj.get("value"))
+                .and_then(JsonVal::as_str)?;
+            Some(ClickEvent::RunCommand(cmd.to_owned()))
+        }
+        "suggest_command" => {
+            let cmd = obj
+                .get("command")
+                .or_else(|| obj.get("value"))
+                .and_then(JsonVal::as_str)?;
+            Some(ClickEvent::SuggestCommand(cmd.to_owned()))
+        }
+        "copy_to_clipboard" => {
+            let val = obj.get("value").and_then(JsonVal::as_str)?;
+            Some(ClickEvent::CopyToClipboard(val.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn parse_hover_event_json(obj: &BTreeMap<String, JsonVal>, depth: usize) -> Option<HoverEvent> {
+    if depth > MAX_COMPONENT_DEPTH {
+        return None;
+    }
+    let action = obj.get("action").and_then(JsonVal::as_str)?;
+    match action {
+        "show_text" => {
+            let payload = obj.get("value").or_else(|| obj.get("contents"))?;
+            let comp = json_val_to_component(payload, depth + 1).ok()?;
+            Some(HoverEvent::ShowText(component_to_plain(&comp)))
+        }
+        "show_item" => {
+            let src_obj = obj
+                .get("contents")
+                .and_then(JsonVal::as_object)
+                .unwrap_or(obj);
+            let id = src_obj.get("id").and_then(JsonVal::as_str)?.to_owned();
+            let count = src_obj
+                .get("count")
+                .and_then(JsonVal::as_f64)
+                .map(|n| n as i32);
+            Some(HoverEvent::ShowItem { id, count })
+        }
+        "show_entity" => {
+            let src_obj = obj
+                .get("contents")
+                .and_then(JsonVal::as_object)
+                .unwrap_or(obj);
+            let entity_type = src_obj
+                .get("id")
+                .or_else(|| src_obj.get("type"))
+                .and_then(JsonVal::as_str)
+                .unwrap_or("minecraft:entity")
+                .to_owned();
+            let name = src_obj
+                .get("name")
+                .and_then(|v| json_val_to_component(v, depth + 1).ok())
+                .map(|c| component_to_plain(&c))
+                .filter(|s| !s.is_empty());
+            let uuid = src_obj
+                .get("uuid")
+                .and_then(JsonVal::as_str)
+                .map(ToOwned::to_owned);
+            Some(HoverEvent::ShowEntity {
+                name,
+                entity_type,
+                uuid,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Extract concatenated plain text from flattened styled spans.
+pub fn spans_plain_text(spans: &[StyledTextSpan]) -> String {
+    let mut out = String::new();
+    for s in spans {
+        out.push_str(&s.text);
+    }
+    out
+}
+
+/// Parse either a JSON text component string (`{...}` / `[...]`) or a plain / legacy `§` string.
+pub fn parse_legacy_or_json_component(raw: &str) -> TextComponent {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        if let Ok(comp) = parse_text_component_json(trimmed) {
+            return comp;
+        }
+    }
+    TextComponent::literal(raw)
+}
+
+/// Decode a Protocol 769/779 network text component (Anonymous NBT, JSON string, or lossy fallback),
+/// advancing `c` and returning `(TextComponent, plain_text_summary)`.
+pub fn decode_network_text_component(buf: &[u8], c: &mut usize) -> (TextComponent, String) {
+    let start = *c;
+    if start < buf.len() {
+        if let Ok((comp, consumed)) = parse_text_component_nbt(&buf[start..]) {
+            *c = start + consumed;
+            let plain = spans_plain_text(&flatten_text_component(&comp, &|_| None));
+            return (comp, plain);
+        }
+        let mut sc = start;
+        if let Ok(raw_str) = crate::read_string(buf, &mut sc, 262_144) {
+            *c = sc;
+            let comp = parse_legacy_or_json_component(&raw_str);
+            let plain = spans_plain_text(&flatten_text_component(&comp, &|_| None));
+            return (comp, plain);
+        }
+    }
+    *c = start;
+    let lossy = decode_text_component_lossy(buf, c);
+    let comp = parse_legacy_or_json_component(&lossy);
+    let plain = spans_plain_text(&flatten_text_component(&comp, &|_| None));
+    (comp, if plain.is_empty() { lossy } else { plain })
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility Plain-Text & Legacy-Code Helpers (migrated from legacy text.rs)
+// ---------------------------------------------------------------------------
+
+/// Strip legacy Minecraft `§<code>` formatting sequences.
+pub fn strip_legacy_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Map a Minecraft legacy color code (`0`–`9`, `a`–`f`) to linear-friendly RGBA.
+pub fn mc_color_from_code(code: char, alpha: f32) -> Option<[f32; 4]> {
+    let rgb = match code.to_ascii_lowercase() {
+        '0' => [0.05, 0.05, 0.05], // Black
+        '1' => [0.00, 0.00, 0.67], // Dark Blue
+        '2' => [0.00, 0.67, 0.00], // Dark Green
+        '3' => [0.00, 0.67, 0.67], // Dark Aqua
+        '4' => [0.67, 0.00, 0.00], // Dark Red
+        '5' => [0.67, 0.00, 0.67], // Dark Purple
+        '6' => [1.00, 0.67, 0.00], // Gold
+        '7' => [0.67, 0.67, 0.67], // Gray
+        '8' => [0.33, 0.33, 0.33], // Dark Gray
+        '9' => [0.33, 0.33, 1.00], // Blue
+        'a' => [0.33, 1.00, 0.33], // Green
+        'b' => [0.33, 1.00, 1.00], // Aqua
+        'c' => [1.00, 0.33, 0.33], // Red
+        'd' => [1.00, 0.33, 1.00], // Light Purple
+        'e' => [1.00, 1.00, 0.33], // Yellow
+        'f' => [1.00, 1.00, 1.00], // White
+        _ => return None,
+    };
+    Some([rgb[0], rgb[1], rgb[2], alpha])
+}
+
+fn default_plain_translation(key: &str) -> Option<String> {
+    let tmpl = match key {
+        "chat.type.text" => "<%s> %s",
+        "multiplayer.player.joined" => "%s joined the game",
+        "multiplayer.player.left" => "%s left the game",
+        "death.attack.fall" => "%s hit the ground too hard",
+        "death.attack.mob" | "death.attack.player" => "%s was slain by %s",
+        _ => return None,
+    };
+    Some(tmpl.to_owned())
+}
+
+fn component_to_plain(comp: &TextComponent) -> String {
+    let spans = flatten_text_component(comp, &default_plain_translation);
+    strip_legacy_codes(&spans_plain_text(&spans))
+}
+
+/// Decode a single Network NBT Text Component at `buf[*c..]` into plain text, advancing `*c`.
+pub fn read_nbt_text_component(buf: &[u8], c: &mut usize) -> Result<String, crate::ProtoError> {
+    let start = *c;
+    if start >= buf.len() {
+        return Err(crate::ProtoError::UnexpectedEof);
+    }
+    if buf[start] == 0 {
+        *c = start + 1;
+        return Ok(String::new());
+    }
+    if let Ok((comp, consumed)) = parse_text_component_nbt(&buf[start..]) {
+        *c = start + consumed;
+        return Ok(component_to_plain(&comp));
+    }
+    *c = start;
+    let raw = crate::read_string(buf, c, 32767)?;
+    let comp = parse_legacy_or_json_component(&raw);
+    Ok(component_to_plain(&comp))
+}
+
+/// Best-effort plain-text decode for packets carrying Network NBT or a plain/JSON string.
+pub fn decode_text_component_lossy(buf: &[u8], c: &mut usize) -> String {
+    let start = *c;
+    if let Ok(s) = read_nbt_text_component(buf, c) {
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    *c = start;
+    if let Ok(s) = crate::read_string(buf, c, 32767) {
+        let comp = parse_legacy_or_json_component(&s);
+        return component_to_plain(&comp);
+    }
+    format!("<text {}B>", buf.len().saturating_sub(start))
+}
+
+/// Lightweight extractor for JSON TextComponent strings (`{"text":"Hello","extra":[{"text":"!"}]}`).
+pub fn extract_json_text_field(json: &str) -> Option<String> {
+    let mut out = String::new();
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i + 7 < bytes.len() {
+        if &bytes[i..i + 6] == b"\"text\"" {
+            let mut j = i + 6;
+            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b':') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                let mut esc = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    j += 1;
+                    if esc {
+                        match b {
+                            b'n' => out.push(' '),
+                            b'\\' => out.push('\\'),
+                            b'"' => out.push('"'),
+                            _ => out.push(b as char),
+                        }
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        break;
+                    } else {
+                        out.push(b as char);
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 // ---------------------------------------------------------------------------
@@ -722,12 +1058,24 @@ fn read_nbt_component_payload(
     }
     match tag {
         8 => Ok(TextComponent::literal(nbt_read_string(buf, cursor)?)),
-        1 => Ok(TextComponent::literal(nbt_read_i8(buf, cursor)?.to_string())),
-        2 => Ok(TextComponent::literal(nbt_read_i16(buf, cursor)?.to_string())),
-        3 => Ok(TextComponent::literal(nbt_read_i32(buf, cursor)?.to_string())),
-        4 => Ok(TextComponent::literal(nbt_read_i64(buf, cursor)?.to_string())),
-        5 => Ok(TextComponent::literal(format_nbt_f64(nbt_read_f32(buf, cursor)? as f64))),
-        6 => Ok(TextComponent::literal(format_nbt_f64(nbt_read_f64(buf, cursor)?))),
+        1 => Ok(TextComponent::literal(
+            nbt_read_i8(buf, cursor)?.to_string(),
+        )),
+        2 => Ok(TextComponent::literal(
+            nbt_read_i16(buf, cursor)?.to_string(),
+        )),
+        3 => Ok(TextComponent::literal(
+            nbt_read_i32(buf, cursor)?.to_string(),
+        )),
+        4 => Ok(TextComponent::literal(
+            nbt_read_i64(buf, cursor)?.to_string(),
+        )),
+        5 => Ok(TextComponent::literal(format_nbt_f64(
+            nbt_read_f32(buf, cursor)? as f64,
+        ))),
+        6 => Ok(TextComponent::literal(format_nbt_f64(nbt_read_f64(
+            buf, cursor,
+        )?))),
         9 => {
             if *cursor >= buf.len() {
                 return Err("unexpected EOF reading NBT list elem tag".to_owned());
@@ -735,7 +1083,7 @@ fn read_nbt_component_payload(
             let elem_tag = buf[*cursor];
             *cursor += 1;
             let count = nbt_read_i32(buf, cursor)?;
-            if count < 0 || count > 4096 {
+            if !(0..=4096).contains(&count) {
                 return Err(format!("invalid NBT list length {count}"));
             }
             if elem_tag == 0 && count > 0 {
@@ -743,7 +1091,12 @@ fn read_nbt_component_payload(
             }
             let mut items = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                items.push(read_nbt_component_payload(buf, cursor, elem_tag, depth + 1)?);
+                items.push(read_nbt_component_payload(
+                    buf,
+                    cursor,
+                    elem_tag,
+                    depth + 1,
+                )?);
             }
             if items.is_empty() {
                 Ok(TextComponent::literal(""))
@@ -829,7 +1182,7 @@ fn read_nbt_compound_component(
                     }
                     style.shadow_color = Some(rgba);
                 } else {
-                    if len < 0 || len > 4096 {
+                    if !(0..=4096).contains(&len) {
                         return Err("invalid shadow_color list length".to_owned());
                     }
                     for _ in 0..len {
@@ -844,7 +1197,7 @@ fn read_nbt_compound_component(
                 let etag = buf[*cursor];
                 *cursor += 1;
                 let len = nbt_read_i32(buf, cursor)?;
-                if len < 0 || len > 4096 || (etag == 0 && len > 0) {
+                if !(0..=4096).contains(&len) || (etag == 0 && len > 0) {
                     return Err(format!("invalid NBT extra list length {len}"));
                 }
                 for _ in 0..len {
@@ -858,12 +1211,18 @@ fn read_nbt_compound_component(
                 let etag = buf[*cursor];
                 *cursor += 1;
                 let len = nbt_read_i32(buf, cursor)?;
-                if len < 0 || len > 256 || (etag == 0 && len > 0) {
+                if !(0..=256).contains(&len) || (etag == 0 && len > 0) {
                     return Err(format!("invalid NBT with list length {len}"));
                 }
                 for _ in 0..len {
                     with.push(read_nbt_component_payload(buf, cursor, etag, depth + 1)?);
                 }
+            }
+            ("click_event" | "clickEvent", 10) => {
+                style.click_event = read_nbt_click_event(buf, cursor, depth + 1)?;
+            }
+            ("hover_event" | "hoverEvent", 10) => {
+                style.hover_event = read_nbt_hover_event(buf, cursor, depth + 1)?;
             }
             _ => skip_nbt_tag(buf, cursor, child_tag, depth + 1)?,
         }
@@ -936,6 +1295,168 @@ fn format_nbt_f64(v: f64) -> String {
     }
 }
 
+fn read_nbt_click_event(
+    buf: &[u8],
+    cursor: &mut usize,
+    depth: usize,
+) -> Result<Option<ClickEvent>, String> {
+    if depth > MAX_COMPONENT_DEPTH {
+        return Err("NBT click_event depth exceeded".to_owned());
+    }
+    let mut action: Option<String> = None;
+    let mut value: Option<String> = None;
+    loop {
+        if *cursor >= buf.len() {
+            return Err("unterminated NBT click_event compound".to_owned());
+        }
+        let child_tag = buf[*cursor];
+        *cursor += 1;
+        if child_tag == 0 {
+            break;
+        }
+        let key = nbt_read_string(buf, cursor)?;
+        match (key.as_str(), child_tag) {
+            ("action", 8) => action = Some(nbt_read_string(buf, cursor)?),
+            ("value" | "url" | "command", 8) => value = Some(nbt_read_string(buf, cursor)?),
+            _ => skip_nbt_tag(buf, cursor, child_tag, depth + 1)?,
+        }
+    }
+    let Some(act) = action.as_deref() else {
+        return Ok(None);
+    };
+    let Some(val) = value else {
+        return Ok(None);
+    };
+    Ok(match act {
+        "open_url" => Some(ClickEvent::OpenUrl(val)),
+        "run_command" => Some(ClickEvent::RunCommand(val)),
+        "suggest_command" => Some(ClickEvent::SuggestCommand(val)),
+        "copy_to_clipboard" => Some(ClickEvent::CopyToClipboard(val)),
+        _ => None,
+    })
+}
+
+fn read_nbt_hover_event(
+    buf: &[u8],
+    cursor: &mut usize,
+    depth: usize,
+) -> Result<Option<HoverEvent>, String> {
+    if depth > MAX_COMPONENT_DEPTH {
+        return Err("NBT hover_event depth exceeded".to_owned());
+    }
+    let mut action: Option<String> = None;
+    let mut text_val: Option<String> = None;
+    let mut item_id: Option<String> = None;
+    let mut item_count: Option<i32> = None;
+    let mut entity_name: Option<String> = None;
+    let mut entity_type: Option<String> = None;
+    let mut entity_uuid: Option<String> = None;
+    loop {
+        if *cursor >= buf.len() {
+            return Err("unterminated NBT hover_event compound".to_owned());
+        }
+        let child_tag = buf[*cursor];
+        *cursor += 1;
+        if child_tag == 0 {
+            break;
+        }
+        let key = nbt_read_string(buf, cursor)?;
+        match (key.as_str(), child_tag) {
+            ("action", 8) => action = Some(nbt_read_string(buf, cursor)?),
+            ("value" | "contents", 8..=10) => {
+                if action.as_deref() == Some("show_text") || child_tag == 8 {
+                    let comp = read_nbt_component_payload(buf, cursor, child_tag, depth + 1)?;
+                    text_val = Some(component_to_plain(&comp));
+                } else if child_tag == 10 {
+                    // Nested contents compound for show_item / show_entity or show_text
+                    let start = *cursor;
+                    let mut sub_id: Option<String> = None;
+                    let mut sub_type: Option<String> = None;
+                    let mut sub_count: Option<i32> = None;
+                    let mut sub_name: Option<String> = None;
+                    let mut sub_uuid: Option<String> = None;
+                    let mut sub_text: Option<String> = None;
+                    loop {
+                        if *cursor >= buf.len() {
+                            return Err("unterminated NBT hover contents".to_owned());
+                        }
+                        let st = buf[*cursor];
+                        *cursor += 1;
+                        if st == 0 {
+                            break;
+                        }
+                        let sk = nbt_read_string(buf, cursor)?;
+                        match (sk.as_str(), st) {
+                            ("text", 8) => sub_text = Some(nbt_read_string(buf, cursor)?),
+                            ("id", 8) => sub_id = Some(nbt_read_string(buf, cursor)?),
+                            ("type", 8) => sub_type = Some(nbt_read_string(buf, cursor)?),
+                            ("count", 3) => sub_count = Some(nbt_read_i32(buf, cursor)?),
+                            ("name", 8 | 10) => {
+                                let c = read_nbt_component_payload(buf, cursor, st, depth + 2)?;
+                                sub_name = Some(component_to_plain(&c));
+                            }
+                            ("uuid", 8) => sub_uuid = Some(nbt_read_string(buf, cursor)?),
+                            _ => skip_nbt_tag(buf, cursor, st, depth + 2)?,
+                        }
+                    }
+                    let _ = start;
+                    if sub_text.is_some() {
+                        text_val = sub_text;
+                    }
+                    if sub_id.is_some() {
+                        item_id = sub_id.clone();
+                        if entity_type.is_none() {
+                            entity_type = sub_id;
+                        }
+                    }
+                    if sub_type.is_some() {
+                        entity_type = sub_type;
+                    }
+                    if sub_count.is_some() {
+                        item_count = sub_count;
+                    }
+                    if sub_name.is_some() {
+                        entity_name = sub_name;
+                    }
+                    if sub_uuid.is_some() {
+                        entity_uuid = sub_uuid;
+                    }
+                } else {
+                    skip_nbt_tag(buf, cursor, child_tag, depth + 1)?;
+                }
+            }
+            ("id", 8) => {
+                let s = nbt_read_string(buf, cursor)?;
+                item_id = Some(s.clone());
+                if entity_type.is_none() {
+                    entity_type = Some(s);
+                }
+            }
+            ("type", 8) => entity_type = Some(nbt_read_string(buf, cursor)?),
+            ("count", 3) => item_count = Some(nbt_read_i32(buf, cursor)?),
+            ("name", 8 | 10) => {
+                let c = read_nbt_component_payload(buf, cursor, child_tag, depth + 1)?;
+                entity_name = Some(component_to_plain(&c));
+            }
+            ("uuid", 8) => entity_uuid = Some(nbt_read_string(buf, cursor)?),
+            _ => skip_nbt_tag(buf, cursor, child_tag, depth + 1)?,
+        }
+    }
+    Ok(match action.as_deref() {
+        Some("show_text") => text_val.map(HoverEvent::ShowText),
+        Some("show_item") => item_id.map(|id| HoverEvent::ShowItem {
+            id,
+            count: item_count,
+        }),
+        Some("show_entity") => Some(HoverEvent::ShowEntity {
+            name: entity_name.filter(|s| !s.is_empty()),
+            entity_type: entity_type.unwrap_or_else(|| "minecraft:entity".to_owned()),
+            uuid: entity_uuid,
+        }),
+        _ => None,
+    })
+}
+
 fn skip_nbt_tag(buf: &[u8], cursor: &mut usize, tag: u8, depth: usize) -> Result<(), String> {
     if depth > MAX_COMPONENT_DEPTH {
         return Err("NBT skip depth exceeded".to_owned());
@@ -971,7 +1492,7 @@ fn skip_nbt_tag(buf: &[u8], cursor: &mut usize, tag: u8, depth: usize) -> Result
             let etag = buf[*cursor];
             *cursor += 1;
             let len = nbt_read_i32(buf, cursor)?;
-            if len < 0 || len > 16384 {
+            if !(0..=16384).contains(&len) {
                 return Err("invalid NBT list length".to_owned());
             }
             for _ in 0..len {
@@ -1031,6 +1552,13 @@ enum JsonVal {
 }
 
 impl JsonVal {
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonVal>> {
+        match self {
+            JsonVal::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
     fn as_array(&self) -> Option<&[JsonVal]> {
         match self {
             Self::Array(a) => Some(a),
@@ -1082,7 +1610,9 @@ impl<'a> JsonParser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
         match b {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -1337,7 +1867,11 @@ mod tests {
         let spans = flatten_text_component(&comp, &|_| None);
         let full: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(full, "100% Bob -> Alice (Alice)");
-        assert!(spans.iter().any(|s| s.text.contains("Alice") && s.color_srgb == [0x55, 0xFF, 0xFF, 255]));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text.contains("Alice") && s.color_srgb == [0x55, 0xFF, 0xFF, 255])
+        );
     }
 
     #[test]
@@ -1382,7 +1916,9 @@ mod tests {
 
         // Cross-span word wrapping: "Hello " (white) + "World" (red) with 54px limit -> wraps "World" intact
         let mut cross = TextComponent::literal("Hello ").with_color([255, 255, 255]);
-        cross.extra.push(TextComponent::literal("World").with_color([255, 85, 85]));
+        cross
+            .extra
+            .push(TextComponent::literal("World").with_color([255, 85, 85]));
         let cross_spans = flatten_text_component(&cross, &|_| None);
         let cross_lines = wrap_styled_spans(&cross_spans, 54.0, |_, _| 6.0);
         assert_eq!(cross_lines.len(), 2);
@@ -1395,7 +1931,10 @@ mod tests {
     fn parses_protocol_779_heterogeneous_nbt_wrapper_and_rejects_malformed_hex() {
         // Reject signed hex "+12345"
         assert_eq!(parse_vanilla_color("#+12345"), None);
-        assert_eq!(parse_vanilla_color("#FF8800"), Some([0xFF, 0x88, 0x00, 255]));
+        assert_eq!(
+            parse_vanilla_color("#FF8800"),
+            Some([0xFF, 0x88, 0x00, 255])
+        );
 
         // Protocol 779 heterogeneous NBT extra list: { text: "Score: ", extra: [ { "": "42" } ] }
         let mut nbt = vec![10u8];
@@ -1421,5 +1960,38 @@ mod tests {
         // Reject malformed TAG_List of TAG_End with count > 0
         let bad_list = [9u8, 0u8, 0, 0, 0, 5];
         assert!(parse_text_component_nbt(&bad_list).is_err());
+    }
+
+    #[test]
+    fn compat_read_nbt_text_component_strips_legacy_codes_and_translates() {
+        let mut buf = vec![8u8];
+        push_nbt_str(&mut buf, "§aWelcome §lSteve!");
+        let mut c = 0;
+        let out = read_nbt_text_component(&buf, &mut c).unwrap();
+        assert_eq!(out, "Welcome Steve!");
+        assert_eq!(c, buf.len());
+
+        let mut comp_buf = vec![10u8];
+        comp_buf.push(8u8);
+        push_nbt_str(&mut comp_buf, "translate");
+        push_nbt_str(&mut comp_buf, "multiplayer.player.joined");
+        comp_buf.push(9u8);
+        push_nbt_str(&mut comp_buf, "with");
+        comp_buf.push(8u8);
+        comp_buf.extend_from_slice(&1i32.to_be_bytes());
+        push_nbt_str(&mut comp_buf, "Alex");
+        comp_buf.push(9u8);
+        push_nbt_str(&mut comp_buf, "extra");
+        comp_buf.push(10u8);
+        comp_buf.extend_from_slice(&1i32.to_be_bytes());
+        comp_buf.push(8u8);
+        push_nbt_str(&mut comp_buf, "text");
+        push_nbt_str(&mut comp_buf, " [VIP]");
+        comp_buf.push(0u8);
+        comp_buf.push(0u8);
+
+        let mut c2 = 0;
+        let out2 = read_nbt_text_component(&comp_buf, &mut c2).unwrap();
+        assert_eq!(out2, "Alex joined the game [VIP]");
     }
 }

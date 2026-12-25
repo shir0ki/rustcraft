@@ -1,0 +1,109 @@
+name: RustCraft CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compliance-scan:
+    name: License, Asset & Keyword Compliance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GPL-3.0-only license & workspace version
+        run: |
+          set -euo pipefail
+          grep -q "GNU GENERAL PUBLIC LICENSE" LICENSE
+          grep -q "Version 3, 29 June 2007" LICENSE
+          grep -q "Not an official Minecraft product" LICENSE
+          grep -q 'license = "GPL-3.0-only"' Cargo.toml
+          grep -q 'version = "0.2.0-alpha.1"' Cargo.toml
+          for f in crates/*/Cargo.toml; do
+            grep -q 'license.workspace = true' "$f"
+            grep -q 'version.workspace = true' "$f"
+          done
+
+      - name: Verify zero copyrighted binary assets committed
+        run: |
+          set -euo pipefail
+          BAD_ASSETS=$(find . -path ./.git -prune -o -path ./target -prune -o \
+            \( -iname '*.jar' -o -iname '*.mca' -o -iname '*.ogg' -o -iname '*.nbt' \) -print)
+          if [ -n "$BAD_ASSETS" ]; then
+            echo "ERROR: Prohibited binary asset files found in repository:"
+            echo "$BAD_ASSETS"
+            exit 1
+          fi
+
+      - name: Scan for prohibited credentials, token scraping & trademark misuse
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import pathlib, re, sys
+
+          # Patterns strictly forbidden in source code:
+          # 1. Official/third-party launcher hardcoded Client IDs (e.g. classic Microsoft/Mojang UUIDs)
+          # 2. Launcher account/token file scanning (launcher_accounts.json, accounts.json, etc.)
+          # 3. Hardcoded real private key headers outside redaction unit tests
+          forbidden = [
+              ("Official/known hardcoded Client ID", re.compile(r"00000000402b5328|c36a9fb6-4f2a-41ff-90ed-ae7cccf9d391", re.I)),
+              ("Launcher account/token file scraping", re.compile(r"launcher_accounts\.json|launcher_profiles\.json|hmcl\.json.*accessToken", re.I)),
+              ("Hardcoded OAuth client_secret literal", re.compile(r'client_secret\s*=\s*"[A-Za-z0-9._~-]{12,}"')),
+          ]
+
+          failures = []
+          for path in sorted(pathlib.Path("crates").rglob("*.rs")):
+              text = path.read_text(encoding="utf-8", errors="replace")
+              for label, pat in forbidden:
+                  for m in pat.finditer(text):
+                      line_no = text.count("\n", 0, m.start()) + 1
+                      failures.append(f"{path}:{line_no}: [{label}] matched `{m.group(0)}`")
+
+          if failures:
+              print("Compliance scan FAILED:")
+              for item in failures:
+                  print("  -", item)
+              sys.exit(1)
+          print("Compliance scan PASSED (0 violations across crates/**/*.rs).")
+          PY
+
+  check-and-test:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio/window dev headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwayland-dev libxkbcommon-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check workspace (0 warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo test workspace
+        run: cargo test --workspace
+
+      - name: Cargo test headless E2E & WGSL validation
+        run: cargo test -p rc-app --test e2e_headless

@@ -19,6 +19,7 @@ pub fn decode_bedrock_level_chunk(body: &[u8]) -> Result<DecodedChunk, ProtoErro
             chunk_x,
             chunk_z,
             sections: Vec::new(),
+            block_entities: Vec::new(),
         });
     }
     if c >= body.len() {
@@ -44,6 +45,7 @@ pub fn decode_bedrock_level_chunk(body: &[u8]) -> Result<DecodedChunk, ProtoErro
         chunk_x,
         chunk_z,
         sections,
+        block_entities: Vec::new(),
     })
 }
 
@@ -109,6 +111,7 @@ pub fn decode_bedrock_subchunks(
         out.push(DecodedSection {
             block_count,
             primary_biome: None,
+            biomes_4x4x4: None,
             states: primary_states,
         });
     }
@@ -129,7 +132,9 @@ fn decode_paletted_storage(buf: &[u8], c: &mut usize) -> Result<Vec<u32>, ProtoE
 
     let blocks_per_word = 32 / bits_per_block;
     if blocks_per_word == 0 {
-        return Err(ProtoError::Io(format!("invalid Bedrock bits_per_block: {bits_per_block}")));
+        return Err(ProtoError::Io(format!(
+            "invalid Bedrock bits_per_block: {bits_per_block}"
+        )));
     }
     let word_count = 4096usize.div_ceil(blocks_per_word);
     if *c + word_count * 4 > buf.len() {

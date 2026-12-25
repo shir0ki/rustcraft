@@ -14,8 +14,23 @@ pub struct DroppedItem {
     pub item_id: String,
     pub count: u8,
     pub color: [f32; 3],
+    pub enchanted: bool,
     pub age: f32,
     pub pickup_delay: f32,
+}
+
+/// Vanilla dropped item stack render copy count (`ItemEntityRenderer.getRenderedAmount`):
+/// `1 -> 1`, `2..=15 -> 2`, `16..=31 -> 3`, `32..=47 -> 4`, `48..=64 -> 5`.
+#[inline]
+pub fn vanilla_item_render_copies(count: u8) -> usize {
+    match count {
+        0 => 0,
+        1 => 1,
+        2..=15 => 2,
+        16..=31 => 3,
+        32..=47 => 4,
+        _ => 5,
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -23,6 +38,17 @@ pub struct DroppedItemRender {
     pub pos: Vec3,
     pub yaw: f32,
     pub color: [f32; 3],
+    pub count: u8,
+    pub enchanted: bool,
+    pub tile_idx: u32,
+    pub is_extruded_item: bool,
+    pub has_block_faces: bool,
+    /// `[top, bottom, +X, -X, +Z, -Z]` atlas tiles for `0.25x` 3D block drops.
+    pub block_tiles: [u32; 6],
+    pub top_tint: [f32; 3],
+    pub side_tint: [f32; 3],
+    pub height_ratio: f32,
+    pub stack_seed: u32,
 }
 
 pub struct DroppedItemStore {
@@ -39,7 +65,10 @@ impl DroppedItemStore {
     }
 
     fn next_f32(&mut self) -> f32 {
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.rng >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
@@ -57,6 +86,7 @@ impl DroppedItemStore {
             item_id: item_id.to_string(),
             count,
             color,
+            enchanted: false,
             age: 0.0,
             pickup_delay: 0.25,
         });
@@ -67,6 +97,10 @@ impl DroppedItemStore {
 
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     /// Pull 1 dropped item resting above a hopper block at `block_pos` (Vanilla 1-block intake box).
@@ -168,7 +202,70 @@ impl DroppedItemStore {
         picked
     }
 
-    /// Snapshot spinning & bobbing 3D render transforms for `renderer.rs`.
+    /// Build a deterministic hash seed from item id and count for stack copy offsets.
+    pub fn seed_for_item(item_id: &str, count: u8) -> u32 {
+        let mut h = 0x811C_9DC5u32 ^ (count as u32);
+        for b in item_id.bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+
+    /// Snapshot spinning & bobbing 3D render transforms with full block/extruded item resolution.
+    pub fn render_snapshots_with_inventory(
+        &self,
+        inv: &crate::inventory::PlayerInventory,
+    ) -> Vec<DroppedItemRender> {
+        self.items
+            .iter()
+            .map(|it| {
+                let bob = (it.age * 3.2).sin() * 0.08;
+                let mut render = DroppedItemRender {
+                    pos: it.pos + Vec3::new(0.0, bob + 0.08, 0.0),
+                    yaw: it.age * 2.1,
+                    color: it.color,
+                    count: it.count,
+                    enchanted: it.enchanted,
+                    tile_idx: 0,
+                    is_extruded_item: false,
+                    has_block_faces: false,
+                    block_tiles: [0; 6],
+                    top_tint: [1.0; 3],
+                    side_tint: [1.0; 3],
+                    height_ratio: 1.0,
+                    stack_seed: Self::seed_for_item(&it.item_id, it.count),
+                };
+                if let Some(cat_idx) = inv.find_catalog_idx(&it.item_id) {
+                    let def = &inv.catalog[cat_idx];
+                    let tile = inv.tile_for_catalog(cat_idx);
+                    render.tile_idx = tile;
+                    if let Some(faces) = inv.block_icon_faces(cat_idx) {
+                        render.has_block_faces = true;
+                        render.block_tiles = [
+                            faces.top_tile,
+                            faces.top_tile,
+                            faces.right_tile,
+                            faces.left_tile,
+                            faces.left_tile,
+                            faces.right_tile,
+                        ];
+                        render.top_tint = faces.top_tint;
+                        render.side_tint = faces.side_tint;
+                        render.height_ratio = faces.height_ratio.clamp(0.125, 1.0);
+                    } else if def.is_tool_shape || tile > 0 {
+                        render.is_extruded_item = true;
+                        render.top_tint = def.tint;
+                        render.side_tint = def.tint;
+                    }
+                }
+                render
+            })
+            .collect()
+    }
+
+    /// Snapshot spinning & bobbing 3D render transforms without inventory atlas lookup.
+    #[allow(dead_code)]
     pub fn render_snapshots(&self) -> Vec<DroppedItemRender> {
         self.items
             .iter()
@@ -178,9 +275,25 @@ impl DroppedItemStore {
                     pos: it.pos + Vec3::new(0.0, bob + 0.08, 0.0),
                     yaw: it.age * 2.1,
                     color: it.color,
+                    count: it.count,
+                    enchanted: it.enchanted,
+                    tile_idx: 0,
+                    is_extruded_item: false,
+                    has_block_faces: false,
+                    block_tiles: [0; 6],
+                    top_tint: [1.0; 3],
+                    side_tint: [1.0; 3],
+                    height_ratio: 1.0,
+                    stack_seed: Self::seed_for_item(&it.item_id, it.count),
                 }
             })
             .collect()
+    }
+}
+
+impl Default for DroppedItemStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -206,5 +319,19 @@ mod tests {
         }
         assert_eq!(collected, vec![("cobblestone".to_string(), 1)]);
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn vanilla_stack_copy_thresholds() {
+        assert_eq!(vanilla_item_render_copies(0), 0);
+        assert_eq!(vanilla_item_render_copies(1), 1);
+        assert_eq!(vanilla_item_render_copies(2), 2);
+        assert_eq!(vanilla_item_render_copies(15), 2);
+        assert_eq!(vanilla_item_render_copies(16), 3);
+        assert_eq!(vanilla_item_render_copies(31), 3);
+        assert_eq!(vanilla_item_render_copies(32), 4);
+        assert_eq!(vanilla_item_render_copies(47), 4);
+        assert_eq!(vanilla_item_render_copies(48), 5);
+        assert_eq!(vanilla_item_render_copies(64), 5);
     }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "rc-shader-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = ["glsl-in"]
+glsl-in = ["naga/glsl-in"]
+
+[dependencies]
+log = "0.4"
+naga = { version = "24", default-features = false, features = ["wgsl-out"] }
+rc-data = { path = "../rc-data" }
+zip = { version = "2", default-features = false, features = ["deflate"] }

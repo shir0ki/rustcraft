@@ -22,13 +22,22 @@ pub(crate) fn read_uuid(buf: &[u8], cursor: &mut usize) -> Result<[u8; 16], Prot
     Ok(out)
 }
 
-pub(crate) fn read_nbt_color_field(buf: &[u8], cursor: &mut usize, tag: u8) -> Result<Option<u32>, ProtoError> {
+pub(crate) fn read_nbt_color_field(
+    buf: &[u8],
+    cursor: &mut usize,
+    tag: u8,
+) -> Result<Option<u32>, ProtoError> {
     match tag {
         3 => {
             if *cursor + 4 > buf.len() {
                 return Err(ProtoError::UnexpectedEof);
             }
-            let v = i32::from_be_bytes([buf[*cursor], buf[*cursor + 1], buf[*cursor + 2], buf[*cursor + 3]]);
+            let v = i32::from_be_bytes([
+                buf[*cursor],
+                buf[*cursor + 1],
+                buf[*cursor + 2],
+                buf[*cursor + 3],
+            ]);
             *cursor += 4;
             Ok(Some((v as u32) & 0x00FF_FFFF))
         }
@@ -92,7 +101,12 @@ pub(crate) fn parse_biome_nbt_compound(
             if *cursor + 4 > buf.len() {
                 return Err(ProtoError::UnexpectedEof);
             }
-            atmo.temperature = f32::from_be_bytes([buf[*cursor], buf[*cursor + 1], buf[*cursor + 2], buf[*cursor + 3]]);
+            atmo.temperature = f32::from_be_bytes([
+                buf[*cursor],
+                buf[*cursor + 1],
+                buf[*cursor + 2],
+                buf[*cursor + 3],
+            ]);
             *cursor += 4;
         } else if (key == "effects" || key == "attributes") && child_tag == 10 {
             loop {
@@ -150,12 +164,17 @@ pub(crate) fn parse_biome_nbt_compound(
     Ok(atmo)
 }
 
-pub(crate) fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) -> Result<(), ProtoError> {
+pub(crate) fn skip_nbt_payload(
+    buf: &[u8],
+    c: &mut usize,
+    tag: u8,
+    depth: u8,
+) -> Result<(), ProtoError> {
     if depth > 24 {
         return Err(ProtoError::Io("NBT skip depth exceeded".to_owned()));
     }
     let advance = |buf: &[u8], c: &mut usize, n: usize| -> Result<(), ProtoError> {
-        if (*c).checked_add(n).map_or(true, |end| end > buf.len()) {
+        if (*c).checked_add(n).is_none_or(|end| end > buf.len()) {
             return Err(ProtoError::UnexpectedEof);
         }
         *c += n;
@@ -198,7 +217,9 @@ pub(crate) fn skip_nbt_payload(buf: &[u8], c: &mut usize, tag: u8, depth: u8) ->
             let elem_tag = read_u8(buf, c)?;
             let n = read_i32_be(buf, c)?;
             if n < 0 || (elem_tag == 0 && n > 0) || (n as usize) > buf.len().saturating_sub(*c) {
-                return Err(ProtoError::Io(format!("invalid NBT list len: {n} (elem={elem_tag})")));
+                return Err(ProtoError::Io(format!(
+                    "invalid NBT list len: {n} (elem={elem_tag})"
+                )));
             }
             for _ in 0..(n as usize) {
                 skip_nbt_payload(buf, c, elem_tag, depth + 1)?;
@@ -246,4 +267,3 @@ pub(crate) fn skip_anonymous_nbt(buf: &[u8], c: &mut usize) -> Result<(), ProtoE
     *c += 1;
     skip_nbt_payload(buf, c, tag, 0)
 }
-

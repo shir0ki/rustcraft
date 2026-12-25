@@ -48,14 +48,20 @@ impl ChestStore {
         ];
         for (i, (id, count)) in starter_loot.iter().enumerate() {
             if let Some(cat_idx) = inv.find_catalog_idx(id) {
-                slots[i] = Some(ItemStack { catalog_idx: cat_idx, count: *count });
+                slots[i] = Some(ItemStack {
+                    catalog_idx: cat_idx,
+                    count: *count,
+                    components: None,
+                });
             }
         }
         self.chests.insert(pos, slots);
     }
 
     pub fn open(&mut self, pos: [i32; 3]) {
-        self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        self.chests
+            .entry(pos)
+            .or_insert_with(|| std::array::from_fn(|_| None));
         self.active_pos = Some(pos);
     }
 
@@ -112,7 +118,10 @@ impl ChestStore {
 
     /// Insert 1 item of `catalog_idx` into the chest at `pos` (stacking first, then empty slot).
     pub fn insert_one_at(&mut self, pos: [i32; 3], catalog_idx: usize, max_stack: u8) -> bool {
-        let slots = self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        let slots = self
+            .chests
+            .entry(pos)
+            .or_insert_with(|| std::array::from_fn(|_| None));
         let cap = max_stack.max(1);
         for slot in slots.iter_mut() {
             if let Some(st) = slot.as_mut() {
@@ -124,7 +133,11 @@ impl ChestStore {
         }
         for slot in slots.iter_mut() {
             if slot.is_none() {
-                *slot = Some(ItemStack { catalog_idx, count: 1 });
+                *slot = Some(ItemStack {
+                    catalog_idx,
+                    count: 1,
+                    components: None,
+                });
                 return true;
             }
         }
@@ -135,7 +148,10 @@ impl ChestStore {
     pub fn store_selected(&mut self, inv: &mut PlayerInventory) -> Option<String> {
         let pos = self.active_pos?;
         let stack = inv.hotbar[inv.selected_slot].clone()?;
-        let slots = self.chests.entry(pos).or_insert_with(|| std::array::from_fn(|_| None));
+        let slots = self
+            .chests
+            .entry(pos)
+            .or_insert_with(|| std::array::from_fn(|_| None));
         let empty_idx = slots.iter().position(|s| s.is_none())?;
         let name = inv.catalog[stack.catalog_idx].name;
         slots[empty_idx] = Some(stack);
@@ -152,6 +168,23 @@ impl ChestStore {
         let name = def.name;
         let id = def.id;
         inv.give_item(id, stack.count);
-        Some(format!("TOOK {}X {}", stack.count, name.to_ascii_uppercase()))
+        Some(format!(
+            "TOOK {}X {}",
+            stack.count,
+            name.to_ascii_uppercase()
+        ))
     }
+}
+
+/// Compute the connected partner block coordinate for a Vanilla double chest half (`left` / `right`),
+/// or `None` for single chests.
+#[inline]
+pub fn double_chest_partner(
+    pos: [i32; 3],
+    join: crate::block_entities::ChestJoin,
+    facing: rc_mesh::BlockFacing,
+) -> Option<[i32; 3]> {
+    let kind = join.to_mesh_kind(crate::block_entities::ChestVariant::Normal);
+    let off = kind.connected_partner_offset(facing)?;
+    Some([pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]])
 }

@@ -2,12 +2,13 @@
 //! biome-specific Oak & Taiga Pine trees, Desert oasis wells, meadow foliage/flowers,
 //! and a torch-lit starter cottage with crafting table, furnace, chest, and glowstone near spawn.
 
-pub use rc_data::blocks::{
-    BEDROCK, BRICKS, CHEST, COAL_ORE, COBBLESTONE, CRAFTING_TABLE, DIAMOND_ORE, DIRT, ENCHANTING_TABLE, FURNACE,
-    GLASS, GLOWSTONE, GOLD_ORE, GRASS, IRON_ORE, OAK_LEAVES, OAK_LOG, OAK_PLANKS, OAK_SLAB, POPPY,
-    NETHER_PORTAL, NETHERRACK, OBSIDIAN, SAND, SOUL_SAND, STONE, END_STONE, TALL_GRASS, TORCH, WATER,
-};
 use rc_data::biomes::{BiomeKind, sample_biome};
+pub use rc_data::blocks::{
+    BEDROCK, BRICKS, CHEST, COAL_ORE, COBBLESTONE, CRAFTING_TABLE, DIAMOND_ORE, DIRT,
+    ENCHANTING_TABLE, END_STONE, FURNACE, GLASS, GLOWSTONE, GOLD_ORE, GRASS, IRON_ORE,
+    NETHER_PORTAL, NETHERRACK, OAK_LEAVES, OAK_LOG, OAK_PLANKS, OAK_SLAB, OBSIDIAN, POPPY, SAND,
+    SOUL_SAND, STONE, TALL_GRASS, TORCH, WATER,
+};
 use rc_world::{BlockStateId, World};
 
 pub const CHUNK_RADIUS: i32 = 5; // 11x11 chunks = 176x176 blocks
@@ -30,9 +31,8 @@ fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 fn surface_height(x: i32, z: i32) -> i32 {
     let fx = x as f32;
     let fz = z as f32;
-    let h = ((fx * 0.065).sin() * (fz * 0.06).cos()) * 8.0
-        + (fx * 0.16 + fz * 0.12).sin() * 2.8
-        + 12.0;
+    let h =
+        ((fx * 0.065).sin() * (fz * 0.06).cos()) * 8.0 + (fx * 0.16 + fz * 0.12).sin() * 2.8 + 12.0;
     // Keep spawn meadow gently flattened around (0, 0).
     let d = ((fx * fx + fz * fz).sqrt() / 14.0).clamp(0.0, 1.0);
     let blended = 13.0 * (1.0 - d) + h * d + OVERWORLD_Y_SHIFT as f32;
@@ -65,9 +65,17 @@ pub fn generate_world() -> World {
                 }
 
                 let block = if y == top_y {
-                    if top_y <= sea_level + 1 { SAND } else { biome.surface_block }
+                    if top_y <= sea_level + 1 {
+                        SAND
+                    } else {
+                        biome.surface_block
+                    }
                 } else if y >= top_y - 2 {
-                    if top_y <= sea_level + 1 { SAND } else { biome.subsurface_block }
+                    if top_y <= sea_level + 1 {
+                        SAND
+                    } else {
+                        biome.subsurface_block
+                    }
                 } else {
                     STONE
                 };
@@ -99,7 +107,10 @@ pub fn generate_world() -> World {
                 && z.rem_euclid(29) == 7
             {
                 place_desert_well(&mut world, x, top_y, z);
-            } else if top_y > sea_level + 1 && biome.grass_threshold > 0 && (x.abs() > 3 || z.abs() > 3) {
+            } else if top_y > sea_level + 1
+                && biome.grass_threshold > 0
+                && (x.abs() > 3 || z.abs() > 3)
+            {
                 let f = hash3(x, top_y, z, 31);
                 if f < biome.grass_threshold {
                     world.set_block(x, top_y + 1, z, TALL_GRASS);
@@ -149,8 +160,12 @@ pub fn generate_nether_world() -> World {
         for x in min..max {
             let fx = x as f32;
             let fz = z as f32;
-            let floor_h = (11.0 + (fx * 0.08).sin() * 2.5 + (fz * 0.07).cos() * 2.5).round().clamp(6.0, 17.0) as i32;
-            let ceil_h = (33.0 + (fx * 0.06).cos() * 3.0 + (fz * 0.09).sin() * 2.5).round().clamp(28.0, 39.0) as i32;
+            let floor_h = (11.0 + (fx * 0.08).sin() * 2.5 + (fz * 0.07).cos() * 2.5)
+                .round()
+                .clamp(6.0, 17.0) as i32;
+            let ceil_h = (33.0 + (fx * 0.06).cos() * 3.0 + (fz * 0.09).sin() * 2.5)
+                .round()
+                .clamp(28.0, 39.0) as i32;
 
             world.set_block(x, 0, z, BEDROCK);
             world.set_block(x, 42, z, BEDROCK);
@@ -239,7 +254,7 @@ pub fn generate_end_world() -> World {
         let ang = (i as f32) * std::f32::consts::TAU / 8.0;
         let px = (ang.cos() * 19.0).round() as i32;
         let pz = (ang.sin() * 19.0).round() as i32;
-        let pillar_h = 14 + (i % 4) as i32 * 3;
+        let pillar_h = 14 + (i % 4) * 3;
         for dy in 0..pillar_h {
             for ox in -1..=1 {
                 for oz in -1..=1 {
@@ -283,13 +298,7 @@ fn triangular_ore_weight(y: i32, min_y: i32, peak_y: i32, max_y: i32) -> f32 {
 }
 
 fn place_ore_veins(world: &mut World, min: i32, max: i32) {
-    const VEIN_OFFSETS: [[i32; 3]; 5] = [
-        [0, 0, 0],
-        [1, 0, 0],
-        [0, 1, 0],
-        [0, 0, 1],
-        [1, 1, 0],
-    ];
+    const VEIN_OFFSETS: [[i32; 3]; 5] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0]];
     for z in (min + 2..max - 2).step_by(4) {
         for x in (min + 2..max - 2).step_by(4) {
             for y in (1..84).step_by(3) {
@@ -482,7 +491,11 @@ mod tests {
 
         for z in (min..max).step_by(8) {
             for x in (min..max).step_by(8) {
-                assert_eq!(a.get_block(x, 0, z), BEDROCK, "hole in bedrock at ({x}, 0, {z})");
+                assert_eq!(
+                    a.get_block(x, 0, z),
+                    BEDROCK,
+                    "hole in bedrock at ({x}, 0, {z})"
+                );
                 assert_eq!(b.get_block(x, 0, z), BEDROCK);
                 for y in (1..80).step_by(7) {
                     assert_eq!(a.get_block(x, y, z), b.get_block(x, y, z));

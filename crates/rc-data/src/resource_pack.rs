@@ -152,7 +152,12 @@ impl ResourcePackStack {
 
         for pack in &self.packs {
             // 1. Check active overlays from highest priority (last) to lowest (first)
-            for overlay in pack.meta.active_overlays(target_pack_format).into_iter().rev() {
+            for overlay in pack
+                .meta
+                .active_overlays(target_pack_format)
+                .into_iter()
+                .rev()
+            {
                 let candidate = format!("{overlay}/{norm}");
                 if pack.files.contains(&candidate) {
                     return Some(ResolvedResourceHit {
@@ -305,7 +310,9 @@ pub fn parse_pack_mcmeta(json: &str) -> Result<PackMcmeta, String> {
                     && !dir.contains('\\')
                     && !dir.contains('\0')
                     && !dir.contains(':')
-                    && dir.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+                    && dir
+                        .split('/')
+                        .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
                 if !valid_dir {
                     return Err(format!("invalid overlay directory '{dir_raw}'"));
                 }
@@ -399,7 +406,9 @@ fn parse_format_range(val: &JsonVal, field: &str) -> Result<FormatRange, String>
                 "max_inclusive",
             )?;
             if min > max {
-                return Err(format!("'{field}' min_inclusive ({min}) > max_inclusive ({max})"));
+                return Err(format!(
+                    "'{field}' min_inclusive ({min}) > max_inclusive ({max})"
+                ));
             }
             Ok(FormatRange {
                 min_inclusive: min,
@@ -507,7 +516,9 @@ impl<'a> JsonParser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
         match b {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -759,14 +770,10 @@ mod tests {
         assert_eq!(user_meta.active_overlays(64), vec!["overlay_26"]);
         assert_eq!(user_meta.active_overlays(40), vec!["overlay_old"]);
 
-        let vanilla_meta = parse_pack_mcmeta(
-            r#"{"pack":{"pack_format":64,"description":"Vanilla"}}"#,
-        )
-        .unwrap();
-        let server_meta = parse_pack_mcmeta(
-            r#"{"pack":{"pack_format":64,"description":"Server"}}"#,
-        )
-        .unwrap();
+        let vanilla_meta =
+            parse_pack_mcmeta(r#"{"pack":{"pack_format":64,"description":"Vanilla"}}"#).unwrap();
+        let server_meta =
+            parse_pack_mcmeta(r#"{"pack":{"pack_format":64,"description":"Server"}}"#).unwrap();
 
         let mut stack = ResourcePackStack::new();
         // Push in arbitrary order; stack sorts Server > User > Vanilla
@@ -816,8 +823,10 @@ mod tests {
         );
 
         // Filter rule in User pack blocks fallback to Vanilla for hidden_banner.png
-        assert!(stack
-            .resolve(64, "assets/minecraft/textures/gui/hidden_banner.png")
-            .is_none());
+        assert!(
+            stack
+                .resolve(64, "assets/minecraft/textures/gui/hidden_banner.png")
+                .is_none()
+        );
     }
 }

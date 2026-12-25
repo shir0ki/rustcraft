@@ -16,7 +16,9 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use tokio::net::UdpSocket;
 
-use crate::{BEDROCK_LATEST_PROTOCOL, BEDROCK_LATEST_VERSION, BossBarAction, ProtoError, WorldEvent};
+use crate::{
+    BEDROCK_LATEST_PROTOCOL, BEDROCK_LATEST_VERSION, BossBarAction, ProtoError, WorldEvent,
+};
 
 /// Official RakNet offline message magic bytes (`0x00ffff00fefefefefdfdfdfd12345678`).
 pub const RAKNET_MAGIC: [u8; 16] = [
@@ -55,7 +57,7 @@ pub fn parse_bedrock_pong_string(raw: &str) -> Option<BedrockPongInfo> {
     }
     Some(BedrockPongInfo {
         edition: parts[0].to_owned(),
-        motd: crate::text::strip_legacy_codes(parts[1]),
+        motd: crate::text_component::strip_legacy_codes(parts[1]),
         protocol_version: parts[2].parse::<i32>().unwrap_or(BEDROCK_LATEST_PROTOCOL),
         version_name: parts[3].to_owned(),
         online_players: parts[4].parse::<i32>().unwrap_or(0),
@@ -70,7 +72,11 @@ pub fn parse_nethernet_join_json(json: &str) -> Option<BedrockPongInfo> {
     let extract_str = |key: &str| -> Option<String> {
         let needle = format!("\"{key}\"");
         let pos = json.find(&needle)? + needle.len();
-        let rest = json[pos..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        let rest = json[pos..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('"')?;
         let end = rest.find('"')?;
         Some(rest[..end].to_owned())
     };
@@ -78,7 +84,9 @@ pub fn parse_nethernet_join_json(json: &str) -> Option<BedrockPongInfo> {
         let needle = format!("\"{key}\"");
         let pos = json.find(&needle)? + needle.len();
         let rest = json[pos..].trim_start().strip_prefix(':')?.trim_start();
-        let end = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '-').unwrap_or(rest.len());
+        let end = rest
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '-')
+            .unwrap_or(rest.len());
         rest[..end].parse::<i32>().ok()
     };
     let version_name = extract_str("version")?;
@@ -116,9 +124,8 @@ pub async fn ping_bedrock_nethernet(
         let mut stream = tokio::net::TcpStream::connect((host, port))
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
-        let req = format!(
-            "GET /v1/join HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET /v1/join HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
         stream
             .write_all(req.as_bytes())
             .await
@@ -129,12 +136,12 @@ pub async fn ping_bedrock_nethernet(
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
         let text = String::from_utf8_lossy(&resp);
-        let body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .unwrap_or(&text);
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
         if !text.starts_with("HTTP/1.") || !text.contains(" 200 ") {
-            return Err(ProtoError::Io(format!("unexpected NetherNet HTTP response: {}", text.lines().next().unwrap_or(""))));
+            return Err(ProtoError::Io(format!(
+                "unexpected NetherNet HTTP response: {}",
+                text.lines().next().unwrap_or("")
+            )));
         }
         parse_nethernet_join_json(body)
             .ok_or_else(|| ProtoError::Io(format!("malformed NetherNet /v1/join JSON: {body}")))
@@ -188,7 +195,9 @@ pub async fn ping_bedrock_raknet(
             .await
             .map_err(|e| ProtoError::Io(e.to_string()))?;
         if n < 35 || buf[0] != 0x1C {
-            return Err(ProtoError::Io(format!("unexpected RakNet pong packet: len={n}")));
+            return Err(ProtoError::Io(format!(
+                "unexpected RakNet pong packet: len={n}"
+            )));
         }
         let str_len = u16::from_be_bytes([buf[33], buf[34]]) as usize;
         if 35 + str_len > n {
@@ -380,12 +389,22 @@ impl BedrockClientConn {
             ocr1[0] = 0x05;
             ocr1[1..17].copy_from_slice(&RAKNET_MAGIC);
             ocr1[17] = RAKNET_PROTOCOL_VERSION;
-            conn.sock.send(&ocr1).await.map_err(|e| ProtoError::Io(e.to_string()))?;
+            conn.sock
+                .send(&ocr1)
+                .await
+                .map_err(|e| ProtoError::Io(e.to_string()))?;
 
             let mut buf = vec![0u8; 4096];
-            let n = conn.sock.recv(&mut buf).await.map_err(|e| ProtoError::Io(e.to_string()))?;
+            let n = conn
+                .sock
+                .recv(&mut buf)
+                .await
+                .map_err(|e| ProtoError::Io(e.to_string()))?;
             if n < 28 || buf[0] != 0x06 {
-                return Err(ProtoError::Io(format!("expected RakNet OpenConnectionReply1 (0x06), got 0x{:02x}", buf.first().copied().unwrap_or(0))));
+                return Err(ProtoError::Io(format!(
+                    "expected RakNet OpenConnectionReply1 (0x06), got 0x{:02x}",
+                    buf.first().copied().unwrap_or(0)
+                )));
             }
             let mtu = u16::from_be_bytes([buf[n - 2], buf[n - 1]]).clamp(576, 1464);
 
@@ -399,11 +418,21 @@ impl BedrockClientConn {
             ocr2.extend_from_slice(&port.to_be_bytes());
             ocr2.extend_from_slice(&mtu.to_be_bytes());
             ocr2.extend_from_slice(&conn.client_guid.to_be_bytes());
-            conn.sock.send(&ocr2).await.map_err(|e| ProtoError::Io(e.to_string()))?;
+            conn.sock
+                .send(&ocr2)
+                .await
+                .map_err(|e| ProtoError::Io(e.to_string()))?;
 
-            let n2 = conn.sock.recv(&mut buf).await.map_err(|e| ProtoError::Io(e.to_string()))?;
+            let n2 = conn
+                .sock
+                .recv(&mut buf)
+                .await
+                .map_err(|e| ProtoError::Io(e.to_string()))?;
             if n2 < 30 || buf[0] != 0x08 {
-                return Err(ProtoError::Io(format!("expected RakNet OpenConnectionReply2 (0x08), got 0x{:02x}", buf.first().copied().unwrap_or(0))));
+                return Err(ProtoError::Io(format!(
+                    "expected RakNet OpenConnectionReply2 (0x08), got 0x{:02x}",
+                    buf.first().copied().unwrap_or(0)
+                )));
             }
 
             // 3. Connection Request (0x09) inside ReliableOrdered FrameSet
@@ -429,7 +458,9 @@ impl BedrockClientConn {
                 }
             }
             if !accepted {
-                return Err(ProtoError::Io("timed out waiting for RakNet ConnectionRequestAccepted".to_owned()));
+                return Err(ProtoError::Io(
+                    "timed out waiting for RakNet ConnectionRequestAccepted".to_owned(),
+                ));
             }
 
             // 4. New Incoming Connection (0x13)
@@ -494,7 +525,10 @@ impl BedrockClientConn {
         // Reliability = 3 (ReliableOrdered) << 5 = 0x60
         frame.push(0x60);
         if payload.len() > 8191 {
-            return Err(ProtoError::Io(format!("RakNet payload too large without fragmentation: {}", payload.len())));
+            return Err(ProtoError::Io(format!(
+                "RakNet payload too large without fragmentation: {}",
+                payload.len()
+            )));
         }
         let bit_len = (payload.len() * 8) as u16;
         frame.extend_from_slice(&bit_len.to_be_bytes());
@@ -544,7 +578,7 @@ impl BedrockClientConn {
         let seq = read_u24_le(&buf[..n], &mut c)?;
         if let Some(prev) = self.last_rx_seq {
             let diff = seq.wrapping_sub(prev) & 0x00FF_FFFF;
-                if diff > 1 && diff <= 64 {
+            if diff > 1 && diff <= 64 {
                 let _ = self.send_nack(prev + 1, seq - 1).await;
             }
         }
@@ -576,7 +610,8 @@ impl BedrockClientConn {
                 }
                 let split_count = u32::from_be_bytes([buf[c], buf[c + 1], buf[c + 2], buf[c + 3]]);
                 let split_id = u16::from_be_bytes([buf[c + 4], buf[c + 5]]);
-                let split_index = u32::from_be_bytes([buf[c + 6], buf[c + 7], buf[c + 8], buf[c + 9]]);
+                let split_index =
+                    u32::from_be_bytes([buf[c + 6], buf[c + 7], buf[c + 8], buf[c + 9]]);
                 c += 10;
                 Some((split_id, split_count, split_index))
             } else {
@@ -652,7 +687,9 @@ impl BedrockClientConn {
                     const MAX_DECOMPRESSED_LEN: usize = 16 * 1024 * 1024;
                     let mut dec = DeflateDecoder::new(data).take((MAX_DECOMPRESSED_LEN + 1) as u64);
                     let mut decompressed = Vec::new();
-                    if dec.read_to_end(&mut decompressed).is_err() || decompressed.len() > MAX_DECOMPRESSED_LEN {
+                    if dec.read_to_end(&mut decompressed).is_err()
+                        || decompressed.len() > MAX_DECOMPRESSED_LEN
+                    {
                         continue;
                     }
                     decompressed
@@ -710,7 +747,11 @@ impl BedrockClientConn {
     }
 
     /// Translate a decoded Bedrock Edition Play packet into our unified `WorldEvent`.
-    pub fn parse_bedrock_event(&mut self, pid: u32, body: &[u8]) -> Result<Option<WorldEvent>, ProtoError> {
+    pub fn parse_bedrock_event(
+        &mut self,
+        pid: u32,
+        body: &[u8],
+    ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0;
         match pid {
             0x05 => {
@@ -724,10 +765,13 @@ impl BedrockClientConn {
                     "Disconnected by Bedrock server".to_owned()
                 } else {
                     read_mcbe_string(body, &mut c)
-                        .map(|s| crate::text::strip_legacy_codes(&s))
+                        .map(|s| crate::text_component::strip_legacy_codes(&s))
                         .unwrap_or_else(|_| "Disconnected".to_owned())
                 };
-                Ok(Some(WorldEvent::Disconnect { reason }))
+                Ok(Some(WorldEvent::Disconnect {
+                    reason,
+                    component: None,
+                }))
             }
             0x09 => {
                 // Text: type (u8), needs_translation (bool), [source], message
@@ -740,16 +784,28 @@ impl BedrockClientConn {
                     1 | 7 | 8 => {
                         let sender = read_mcbe_string(body, &mut c).unwrap_or_default();
                         let text = read_mcbe_string(body, &mut c).unwrap_or_default();
-                        format!("<{}> {}", sender, crate::text::strip_legacy_codes(&text))
+                        format!(
+                            "<{}> {}",
+                            sender,
+                            crate::text_component::strip_legacy_codes(&text)
+                        )
                     }
                     _ => read_mcbe_string(body, &mut c)
-                        .map(|s| crate::text::strip_legacy_codes(&s))
+                        .map(|s| crate::text_component::strip_legacy_codes(&s))
                         .unwrap_or_default(),
                 };
                 if matches!(text_type, 4 | 5) {
-                    Ok(Some(WorldEvent::ActionBarText { text: msg }))
+                    Ok(Some(WorldEvent::ActionBarText {
+                        text: msg,
+                        component: None,
+                    }))
                 } else {
-                    Ok(Some(WorldEvent::Chat { message: msg }))
+                    Ok(Some(WorldEvent::Chat {
+                        message: msg,
+                        component: None,
+                        trust: crate::ChatTrustKind::System,
+                        sender_uuid: None,
+                    }))
                 }
             }
             0x0A => {
@@ -823,7 +879,12 @@ impl BedrockClientConn {
                 let vx = read_f32_le(body, &mut c)?;
                 let vy = read_f32_le(body, &mut c)?;
                 let vz = read_f32_le(body, &mut c)?;
-                Ok(Some(WorldEvent::EntityVelocity { id: rid, vx, vy, vz }))
+                Ok(Some(WorldEvent::EntityVelocity {
+                    id: rid,
+                    vx,
+                    vy,
+                    vz,
+                }))
             }
             0x2C => {
                 // Animate: action (ZigZag), runtime_id (UVarLong)
@@ -842,10 +903,13 @@ impl BedrockClientConn {
                 let ev_type = read_uvarint(body, &mut c)?;
                 let action = match ev_type {
                     0 => {
-                        let title = crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
+                        let title = crate::text_component::strip_legacy_codes(&read_mcbe_string(
+                            body, &mut c,
+                        )?);
                         let health = read_f32_le(body, &mut c)?;
                         BossBarAction::Add {
                             title,
+                            title_component: None,
                             health,
                             color: 5,
                             division: 0,
@@ -856,7 +920,10 @@ impl BedrockClientConn {
                         health: read_f32_le(body, &mut c)?,
                     },
                     5 => BossBarAction::UpdateTitle {
-                        title: crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c)?),
+                        title: crate::text_component::strip_legacy_codes(&read_mcbe_string(
+                            body, &mut c,
+                        )?),
+                        title_component: None,
                     },
                     _ => return Ok(None),
                 };
@@ -867,10 +934,22 @@ impl BedrockClientConn {
                 if let Ok(ev_id) = read_zigzag32(body, &mut c) {
                     let masked = ev_id & 0xFFFF;
                     return match masked {
-                        3001 => Ok(Some(WorldEvent::GameEvent { event: 2, value: 1.0 })), // Start rain
-                        3002 => Ok(Some(WorldEvent::GameEvent { event: 8, value: 1.0 })), // Start thunder
-                        3003 => Ok(Some(WorldEvent::GameEvent { event: 1, value: 0.0 })), // Stop rain
-                        3004 => Ok(Some(WorldEvent::GameEvent { event: 8, value: 0.0 })), // Stop thunder
+                        3001 => Ok(Some(WorldEvent::GameEvent {
+                            event: 2,
+                            value: 1.0,
+                        })), // Start rain
+                        3002 => Ok(Some(WorldEvent::GameEvent {
+                            event: 8,
+                            value: 1.0,
+                        })), // Start thunder
+                        3003 => Ok(Some(WorldEvent::GameEvent {
+                            event: 1,
+                            value: 0.0,
+                        })), // Stop rain
+                        3004 => Ok(Some(WorldEvent::GameEvent {
+                            event: 8,
+                            value: 0.0,
+                        })), // Stop thunder
                         _ => Ok(None),
                     };
                 }
@@ -886,7 +965,11 @@ impl BedrockClientConn {
                 if body.len() >= 12 {
                     let may_fly = (body[body.len() - 1] & 0x01) != 0;
                     let flags = if may_fly { 0x04 } else { 0x00 };
-                    return Ok(Some(WorldEvent::PlayerAbilities { flags, fly_speed: 0.05, fov_modifier: 0.1 }));
+                    return Ok(Some(WorldEvent::PlayerAbilities {
+                        flags,
+                        fly_speed: 0.05,
+                        fov_modifier: 0.1,
+                    }));
                 }
                 Ok(None)
             }
@@ -897,18 +980,21 @@ impl BedrockClientConn {
                     name,
                     mode: 1,
                     display_name: String::new(),
+                    display_component: None,
                 }))
             }
             0x6B => {
                 // SetDisplayObjective: display_slot (String), objective_name (String), display_name (String)
                 let slot = read_mcbe_string(body, &mut c)?;
                 let name = read_mcbe_string(body, &mut c)?;
-                let display_name = crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
+                let display_name =
+                    crate::text_component::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
                 if slot == "sidebar" {
                     Ok(Some(WorldEvent::ScoreboardObjective {
                         name,
                         mode: 0,
                         display_name,
+                        display_component: None,
                     }))
                 } else {
                     Ok(None)
@@ -940,7 +1026,9 @@ impl BedrockClientConn {
                 }
                 let label = if c < body.len() && body[c] == 3 {
                     c += 1;
-                    Some(crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c).unwrap_or_default()))
+                    Some(crate::text_component::strip_legacy_codes(
+                        &read_mcbe_string(body, &mut c).unwrap_or_default(),
+                    ))
                 } else {
                     None
                 };
@@ -949,6 +1037,7 @@ impl BedrockClientConn {
                     objective,
                     score,
                     display_name: label,
+                    display_component: None,
                 }))
             }
             0x1C => {
@@ -966,7 +1055,10 @@ impl BedrockClientConn {
                 }
                 let duration = read_zigzag32(body, &mut c).unwrap_or(200);
                 if ev_id == 3 {
-                    Ok(Some(WorldEvent::RemoveMobEffect { entity_id: rid, effect_id }))
+                    Ok(Some(WorldEvent::RemoveMobEffect {
+                        entity_id: rid,
+                        effect_id,
+                    }))
                 } else {
                     Ok(Some(WorldEvent::UpdateMobEffect {
                         entity_id: rid,
@@ -991,25 +1083,35 @@ impl BedrockClientConn {
                 let rid = read_uvarlong(body, &mut c)? as i32;
                 let count = read_uvarint(body, &mut c).unwrap_or(0).min(32);
                 let mut flags = 0u8;
-                for _ in 0..count {
+                if count > 0 {
                     let key = read_uvarint(body, &mut c).unwrap_or(99);
                     let dtype = read_uvarint(body, &mut c).unwrap_or(99);
                     if key == 0 && dtype == 7 {
                         // Long bitflags: bit 0=onfire, bit 1=sneaking, bit 3=sprinting, bit 5=invisible, bit 32=gliding
                         if let Ok(raw) = read_uvarlong(body, &mut c) {
                             let val = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
-                            if (val & (1 << 0)) != 0 { flags |= 0x01; }
-                            if (val & (1 << 1)) != 0 { flags |= 0x02; }
-                            if (val & (1 << 3)) != 0 { flags |= 0x08; }
-                            if (val & (1 << 5)) != 0 { flags |= 0x20; }
-                            if (val & (1 << 32)) != 0 { flags |= 0x80; }
+                            if (val & (1 << 0)) != 0 {
+                                flags |= 0x01;
+                            }
+                            if (val & (1 << 1)) != 0 {
+                                flags |= 0x02;
+                            }
+                            if (val & (1 << 3)) != 0 {
+                                flags |= 0x08;
+                            }
+                            if (val & (1 << 5)) != 0 {
+                                flags |= 0x20;
+                            }
+                            if (val & (1 << 32)) != 0 {
+                                flags |= 0x80;
+                            }
                         }
-                        break;
-                    } else {
-                        break;
                     }
                 }
-                Ok(Some(WorldEvent::EntityMetadataFlags { entity_id: rid, flags }))
+                Ok(Some(WorldEvent::EntityMetadataFlags {
+                    entity_id: rid,
+                    flags,
+                }))
             }
             0x2E => {
                 // Bedrock ContainerOpen: window_id (u8), window_type (u8), pos (ZigZag, UVarInt, ZigZag)
@@ -1053,19 +1155,23 @@ impl BedrockClientConn {
             }
             0x56 => {
                 // Bedrock PlaySound: name (String), pos (3x ZigZag/UVarInt * 8), volume (f32), pitch (f32)
-                let _name = read_mcbe_string(body, &mut c)?;
+                let name = read_mcbe_string(body, &mut c)?;
                 let x = read_zigzag32(body, &mut c).unwrap_or(0) as f64 / 8.0;
                 let y = read_uvarint(body, &mut c).unwrap_or(0) as f64 / 8.0;
                 let z = read_zigzag32(body, &mut c).unwrap_or(0) as f64 / 8.0;
                 let volume = read_f32_le(body, &mut c).unwrap_or(1.0);
                 let pitch = read_f32_le(body, &mut c).unwrap_or(1.0);
                 Ok(Some(WorldEvent::SoundEffect {
-                    sound_id: 1,
+                    sound_id: -1,
+                    sound_name: Some(name),
+                    fixed_range: None,
+                    category: 0,
                     x,
                     y,
                     z,
                     volume,
                     pitch,
+                    seed: 0,
                 }))
             }
             0x31 => {
@@ -1084,7 +1190,10 @@ impl BedrockClientConn {
                     };
                     slots.push((net_id, cnt));
                 }
-                Ok(Some(WorldEvent::BedrockInventoryContent { window_id, slots }))
+                Ok(Some(WorldEvent::BedrockInventoryContent {
+                    window_id,
+                    slots,
+                }))
             }
             0x32 => {
                 // Bedrock InventorySlot: window_id (UVarInt), slot (UVarInt), item network_id (ZigZag)
@@ -1096,7 +1205,12 @@ impl BedrockClientConn {
                 } else {
                     0
                 };
-                Ok(Some(WorldEvent::BedrockInventorySlot { window_id, slot, item_id, count }))
+                Ok(Some(WorldEvent::BedrockInventorySlot {
+                    window_id,
+                    slot,
+                    item_id,
+                    count,
+                }))
             }
             0x64 => {
                 // Bedrock ModalFormRequest: form_id (UVarInt), form_data (JSON String)
@@ -1110,28 +1224,49 @@ impl BedrockClientConn {
                 let y = read_zigzag32(body, &mut c)?;
                 let z = read_zigzag32(body, &mut c)?;
                 let radius_blocks = read_uvarint(body, &mut c).unwrap_or(96);
-                Ok(Some(WorldEvent::BedrockChunkPublisher { x, y, z, radius_blocks }))
+                Ok(Some(WorldEvent::BedrockChunkPublisher {
+                    x,
+                    y,
+                    z,
+                    radius_blocks,
+                }))
             }
             0x8A => {
                 // Bedrock Emote: runtime_id (UVarLong), emote_id (String)
                 let rid = read_uvarlong(body, &mut c)? as i32;
                 let emote_id = read_mcbe_string(body, &mut c).unwrap_or_default();
-                Ok(Some(WorldEvent::BedrockEmote { entity_id: rid, emote_id }))
+                Ok(Some(WorldEvent::BedrockEmote {
+                    entity_id: rid,
+                    emote_id,
+                }))
             }
             0xBA => {
                 // Bedrock ToastRequest: title (String), content (String) -> OreUI emerald banner
-                let title = crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
-                let content = crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c).unwrap_or_default());
+                let title =
+                    crate::text_component::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
+                let content = crate::text_component::strip_legacy_codes(
+                    &read_mcbe_string(body, &mut c).unwrap_or_default(),
+                );
                 Ok(Some(WorldEvent::BedrockToast { title, content }))
             }
             0x58 => {
                 // SetTitle: action (ZigZag), text (String)
                 let action = read_zigzag32(body, &mut c)?;
-                let text = crate::text::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
+                let text =
+                    crate::text_component::strip_legacy_codes(&read_mcbe_string(body, &mut c)?);
                 match action {
-                    2 => Ok(Some(WorldEvent::TitleText { text })),
-                    3 => Ok(Some(WorldEvent::SubtitleText { text })),
-                    4 => Ok(Some(WorldEvent::ActionBarText { text })),
+                    2 => Ok(Some(WorldEvent::TitleText {
+                        text,
+                        component: None,
+                    })),
+                    3 => Ok(Some(WorldEvent::SubtitleText {
+                        text,
+                        component: None,
+                    })),
+                    4 => Ok(Some(WorldEvent::ActionBarText {
+                        text,
+                        component: None,
+                    })),
                     _ => Ok(None),
                 }
             }
@@ -1253,12 +1388,12 @@ impl BedrockClientConn {
         pkt.extend_from_slice(&(z as f32).to_le_bytes());
         pkt.extend_from_slice(&0.0f32.to_le_bytes()); // move_vec_x
         pkt.extend_from_slice(&0.0f32.to_le_bytes()); // move_vec_z
-        pkt.extend_from_slice(&yaw.to_le_bytes());    // head_yaw
-        write_uvarlong(&mut pkt, input_flags);        // input_data bitset
-        write_uvarint(&mut pkt, 1);                   // input_mode = Mouse
-        write_uvarint(&mut pkt, 0);                   // play_mode = Normal
-        write_uvarint(&mut pkt, 0);                   // interaction_model = Touch/Crosshair
-        write_uvarlong(&mut pkt, self.auth_tick);     // tick
+        pkt.extend_from_slice(&yaw.to_le_bytes()); // head_yaw
+        write_uvarlong(&mut pkt, input_flags); // input_data bitset
+        write_uvarint(&mut pkt, 1); // input_mode = Mouse
+        write_uvarint(&mut pkt, 0); // play_mode = Normal
+        write_uvarint(&mut pkt, 0); // interaction_model = Touch/Crosshair
+        write_uvarlong(&mut pkt, self.auth_tick); // tick
         pkt.extend_from_slice(&0.0f32.to_le_bytes()); // delta_x
         pkt.extend_from_slice(&0.0f32.to_le_bytes()); // delta_y
         pkt.extend_from_slice(&0.0f32.to_le_bytes()); // delta_z
@@ -1266,7 +1401,11 @@ impl BedrockClientConn {
     }
 
     /// Send Bedrock `ModalFormResponse (0x65)` replying to a server form (`form_id`, JSON string or `"null"`).
-    pub async fn send_modal_form_response(&mut self, form_id: u32, json_data: &str) -> Result<(), ProtoError> {
+    pub async fn send_modal_form_response(
+        &mut self,
+        form_id: u32,
+        json_data: &str,
+    ) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(json_data.len() + 12);
         write_uvarint(&mut pkt, 0x65);
         write_uvarint(&mut pkt, form_id);
@@ -1283,7 +1422,13 @@ impl BedrockClientConn {
     }
 
     /// Send Bedrock `ItemStackRequest (0x93)` for moving items between inventory/container slots.
-    pub async fn send_item_stack_request(&mut self, req_id: i32, src_slot: u8, dst_slot: u8, count: u8) -> Result<(), ProtoError> {
+    pub async fn send_item_stack_request(
+        &mut self,
+        req_id: i32,
+        src_slot: u8,
+        dst_slot: u8,
+        count: u8,
+    ) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(24);
         write_uvarint(&mut pkt, 0x93);
         write_uvarint(&mut pkt, 1); // 1 request

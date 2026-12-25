@@ -34,10 +34,69 @@ pub enum CommandAction {
     ChatReply(String),
 }
 
+/// N29 (v198): Parse `host[:port]` while preserving whether an explicit port was supplied
+/// (needed so bare domains trigger `_minecraft._tcp.<host>` SRV lookup) and handling IPv6 literals.
+pub fn parse_host_port_explicit(arg: &str) -> (&str, Option<u16>) {
+    let trimmed = arg.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
+        }
+    }
+    // Bare IPv6 address (contains >= 2 colons, no brackets) has no port suffix
+    if trimmed.matches(':').count() >= 2 {
+        return (trimmed, None);
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port_str)) => match port_str.parse::<u16>() {
+            Ok(port) if port > 0 => (host, Some(port)),
+            _ => (trimmed, None),
+        },
+        None => (trimmed, None),
+    }
+}
+
 pub fn parse_host_port(arg: &str) -> (&str, u16) {
-    match arg.rsplit_once(':') {
-        Some((host, port_str)) => (host, port_str.parse().unwrap_or(25565)),
-        None => (arg, 25565),
+    let (host, port) = parse_host_port_explicit(arg);
+    (host, port.unwrap_or(25565))
+}
+
+/// N21 (v190): In multiplayer / local Sidecar sessions, ONLY `/rc_shader` and `/rc_upscaler`
+/// are intercepted locally; every vanilla command (`/gamemode`, `/tp`, `/give`, etc.) is forwarded
+/// 100% verbatim to the authoritative server via C2S `ChatCommand`.
+pub fn parse_client_only_command(trimmed: &str) -> Option<CommandAction> {
+    let cmd = trimmed.strip_prefix('/')?;
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rc_shader" => Some(
+            match parts
+                .get(1)
+                .copied()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "" => CommandAction::SelectShader(None),
+                "list" => CommandAction::ListShaders,
+                "off" | "none" | "vanilla" => {
+                    CommandAction::SelectShader(Some("vanilla".to_owned()))
+                }
+                "on" | "pbr" => CommandAction::SelectShader(Some("standard_pbr".to_owned())),
+                other => CommandAction::SelectShader(Some(other.to_owned())),
+            },
+        ),
+        "rc_upscaler" => {
+            let arg = parts.get(1).map(|s| s.to_ascii_lowercase());
+            Some(CommandAction::SetUpscaler(arg))
+        }
+        _ => None,
     }
 }
 
@@ -54,12 +113,12 @@ pub fn parse_local_command(trimmed: &str) -> CommandAction {
             let arg = parts.get(1).map(|s| s.to_ascii_lowercase());
             CommandAction::SetUpscaler(arg)
         }
-        "shader" | "shaders" | "bsl" => {
+        "shader" | "shaders" => {
             match parts.get(1).copied().unwrap_or("").to_ascii_lowercase().as_str() {
                 "" => CommandAction::SelectShader(None),
                 "list" => CommandAction::ListShaders,
                 "off" | "none" | "vanilla" => CommandAction::SelectShader(Some("vanilla".to_owned())),
-                "on" | "bsl" => CommandAction::SelectShader(Some("bsl".to_owned())),
+                "on" | "pbr" => CommandAction::SelectShader(Some("standard_pbr".to_owned())),
                 other => CommandAction::SelectShader(Some(other.to_owned())),
             }
         }

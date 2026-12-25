@@ -217,13 +217,20 @@ impl AnvilRegion {
         std::fs::create_dir_all(region_dir)?;
         let bytes = self.to_bytes()?;
         let path = self.coord.path_in(region_dir);
-        let tmp = path.with_extension("mca.tmp");
-        {
+        static ANVIL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = ANVIL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("mca.{}.{seq}.tmp", std::process::id()));
+        let write_res: std::io::Result<()> = (|| {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &path)
+        crate::atomic_replace_file(&tmp, &path)
     }
 }
 

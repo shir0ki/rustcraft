@@ -28,6 +28,13 @@ var curr_depth_tex: texture_depth_2d;
 @group(0) @binding(4)
 var linear_sampler: sampler;
 
+// W78: Dynamic entity/particle mask (R8Unorm) & first-person hand depth for zero-ghosting TAA/TSR
+@group(0) @binding(5)
+var dynamic_mask_tex: texture_2d<f32>;
+
+@group(0) @binding(6)
+var hand_depth_tex: texture_depth_2d;
+
 struct TaaOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -84,6 +91,8 @@ fn taa_fs(input: TaaOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(taa.jitter_dims.z), i32(taa.jitter_dims.w));
     let base_px = clamp(vec2<i32>(uv * taa.jitter_dims.zw), vec2<i32>(0), dims - vec2<i32>(1));
     var min_depth = 1.0;
+    var max_dyn_mask = 0.0;
+    var min_hand_depth = 1.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let px = clamp(base_px + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
@@ -91,8 +100,18 @@ fn taa_fs(input: TaaOut) -> @location(0) vec4<f32> {
             if (d < min_depth) {
                 min_depth = d;
             }
+            let dm = textureLoad(dynamic_mask_tex, px, 0).r;
+            if (dm > max_dyn_mask) {
+                max_dyn_mask = dm;
+            }
+            let hd = textureLoad(hand_depth_tex, px, 0);
+            if (hd < min_hand_depth) {
+                min_hand_depth = hd;
+            }
         }
     }
+    let is_hand = min_hand_depth < 0.999;
+    let is_dynamic = max_dyn_mask > 0.25;
 
     // Reconstruct world position from NDC + depth, then reproject into previous frame
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min_depth, 1.0);
@@ -120,18 +139,25 @@ fn taa_fs(input: TaaOut) -> @location(0) vec4<f32> {
     }
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
-    let gamma = 1.15;
+    // W78: Tighten YCoCg variance clipping box (`gamma = 0.75`) on moving mobs, particles & swinging hands
+    let gamma = select(1.15, 0.75, is_dynamic || is_hand);
     let box_min = mean - sigma * gamma;
     let box_max = mean + sigma * gamma;
 
-    // Sample history & clamp to current neighborhood variance box
-    let hist_raw = textureSample(history_hdr_tex, linear_sampler, prev_uv).rgb;
+    // Sample history (first-person hand uses screen-locked UV since it moves with camera) & clamp to variance box
+    let hist_uv = select(prev_uv, uv, is_hand);
+    let hist_raw = textureSample(history_hdr_tex, linear_sampler, hist_uv).rgb;
     let hist_ycocg = clamp(rgb_to_ycocg(hist_raw), box_min, box_max);
     let hist_clamped = max(ycocg_to_rgb(hist_ycocg), vec3<f32>(0.0));
 
-    // Motion-adaptive blend factor: faster camera motion trusts current frame slightly more
+    // Motion-adaptive blend factor: static terrain stays silky smooth; dynamic mobs/particles/sword-swing zero ghosting
     let motion = length(prev_uv - uv);
-    let alpha = clamp(base_alpha + motion * 1.8, base_alpha, 0.35);
+    var alpha = clamp(base_alpha + motion * 1.8, base_alpha, 0.35);
+    if (is_hand) {
+        alpha = max(alpha, 0.76);
+    } else if (is_dynamic) {
+        alpha = max(alpha, 0.60);
+    }
 
     // Tone-weighted blend for HDR stability
     let w_curr = alpha * tonemap_weight(curr_rgb);

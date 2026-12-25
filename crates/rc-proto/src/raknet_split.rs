@@ -29,7 +29,12 @@ impl RakNetSplitAssembler {
             return None;
         }
         if !self.buckets.contains_key(&split_id) && self.buckets.len() >= 64 {
-            if let Some(&oldest_id) = self.buckets.iter().min_by_key(|(_, b)| b.created).map(|(k, _)| k) {
+            if let Some(&oldest_id) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.created)
+                .map(|(k, _)| k)
+            {
                 self.buckets.remove(&oldest_id);
             }
         }
@@ -49,7 +54,11 @@ impl RakNetSplitAssembler {
         }
         if bucket.received == bucket.total {
             let done = self.buckets.remove(&split_id)?;
-            let total_len: usize = done.parts.iter().flatten().try_fold(0usize, |acc, v| acc.checked_add(v.len()))?;
+            let total_len: usize = done
+                .parts
+                .iter()
+                .flatten()
+                .try_fold(0usize, |acc, v| acc.checked_add(v.len()))?;
             let mut out = Vec::with_capacity(total_len);
             for part in done.parts.into_iter().flatten() {
                 out.extend_from_slice(&part);
@@ -144,33 +153,34 @@ impl BedrockBlockPalette {
             ("minecraft:soul_sand", 37),
         ];
         for (name, local_id) in core {
-            self.by_runtime_id.insert(bedrock_fnv1a_32(name.as_bytes()), local_id);
+            self.by_runtime_id
+                .insert(bedrock_fnv1a_32(name.as_bytes()), local_id);
         }
         // Verified Bedrock 1.26.70/71 (protocol 2259) NBT FNV-1a 32-bit hashes & sequential runtime IDs
         let v2259: &[(u32, u32, u32)] = &[
             (0xdbf44120, 19888, 0),  // minecraft:air
             (0xde3128b4, 17307, 1),  // minecraft:grass_block
             (0x824eef86, 15657, 2),  // minecraft:dirt
-            (0x80310e21,  3524, 3),  // minecraft:stone
-            (0x3b4268e2,  1836, 3),  // minecraft:deepslate
+            (0x80310e21, 3524, 3),   // minecraft:stone
+            (0x3b4268e2, 1836, 3),   // minecraft:deepslate
             (0x728b1ab6, 22976, 4),  // minecraft:oak_planks
-            (0x313a7e23,  2102, 5),  // minecraft:oak_log
+            (0x313a7e23, 2102, 5),   // minecraft:oak_log
             (0x1e3f1465, 10598, 5),  // minecraft:spruce_log
-            (0x54dd8d12,  3527, 5),  // minecraft:birch_log
+            (0x54dd8d12, 3527, 5),   // minecraft:birch_log
             (0x483b8b2a, 14898, 7),  // minecraft:water
-            (0x7dcef1fd,  3803, 9),  // minecraft:oak_leaves
+            (0x7dcef1fd, 3803, 9),   // minecraft:oak_leaves
             (0x53ba17b3, 11326, 9),  // minecraft:spruce_leaves
             (0x67bdede8, 10368, 9),  // minecraft:birch_leaves
             (0x08437963, 10518, 10), // minecraft:sand
             (0x5b235f1a, 25006, 10), // minecraft:gravel
             (0x8727cc34, 10517, 11), // minecraft:snow
-            (0xdc83ac42,  1219, 11), // minecraft:snow_layer
-            (0x67d16e2e,  7506, 12), // minecraft:cobblestone
+            (0xdc83ac42, 1219, 11),  // minecraft:snow_layer
+            (0x67d16e2e, 7506, 12),  // minecraft:cobblestone
             (0xf5ac7cfb, 20764, 3),  // minecraft:bedrock
             (0x28da1ff9, 10602, 3),  // minecraft:coal_ore
             (0x79275ade, 12529, 3),  // minecraft:iron_ore
-            (0xa7e0222d,  7088, 3),  // minecraft:copper_ore
-            (0x7fcc1b36,  4291, 3),  // minecraft:gold_ore
+            (0xa7e0222d, 7088, 3),   // minecraft:copper_ore
+            (0x7fcc1b36, 4291, 3),   // minecraft:gold_ore
             (0x54a1d0fd, 11202, 3),  // minecraft:diamond_ore
             (0x68702cc0, 16552, 4),  // minecraft:crafting_table
             (0xce70c659, 23692, 12), // minecraft:furnace

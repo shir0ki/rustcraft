@@ -21,6 +21,34 @@ pub enum SoundCategory {
     Voice,
 }
 
+/// N31 (v200): Parse an official Minecraft `assets/indexes/<ver>.json` file into a
+/// virtual-path -> SHA-1 hash index (e.g. `"minecraft/sounds/dig/stone1.ogg"` -> `"<40-hex>"`)
+/// with zero file copying and zero external C dependencies.
+pub fn parse_asset_index_objects(json: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut parser = JsonParser::new(json);
+    let root = parser.parse_value(0)?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "asset index root must be a JSON object".to_owned())?;
+    let objects = obj
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "asset index missing 'objects' map".to_owned())?;
+    let mut out = BTreeMap::new();
+    for (virtual_path, meta) in objects {
+        if let Some(hash) = meta
+            .as_object()
+            .and_then(|m| m.get("hash"))
+            .and_then(|h| h.as_str())
+        {
+            if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.insert(virtual_path.clone(), hash.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Automatically classify a Vanilla sound event ID into its standard [`SoundCategory`].
 pub fn classify_sound_event(event_id: &str) -> SoundCategory {
     let key = event_id
@@ -242,9 +270,31 @@ impl SoundRegistry {
     }
 
     /// Look up a sound event definition (accepting keys with or without `"minecraft:"`).
+    /// N38 (v207): Extract the `"subtitle"` translation key from `sounds.json` for `event_id`.
+    pub fn subtitle_key(&self, event_id: &str) -> Option<&str> {
+        self.get_event(event_id).and_then(|d| d.subtitle.as_deref())
+    }
+
     pub fn get_event(&self, event_id: &str) -> Option<&SoundEventDef> {
         let key = normalize_event_key(event_id);
         self.events.get(&key)
+    }
+
+    /// N31/N32: Map a numeric SoundEvent registry ID to its canonical `sounds.json` key.
+    pub fn event_id_by_index(&self, id: i32) -> Option<&str> {
+        if id < 0 {
+            return None;
+        }
+        self.events.keys().nth(id as usize).map(String::as_str)
+    }
+
+    /// Total number of sound events registered from `sounds.json`.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 
     /// Deterministically resolve a sound event ID into a concrete `.ogg` [`ResolvedSound`],
@@ -341,8 +391,8 @@ pub fn normalize_ogg_resource_path(raw: &str) -> String {
     } else {
         format!("sounds/{path_clean}")
     };
-    let has_ogg = with_prefix.len() >= 4
-        && with_prefix[with_prefix.len() - 4..].eq_ignore_ascii_case(".ogg");
+    let has_ogg =
+        with_prefix.len() >= 4 && with_prefix[with_prefix.len() - 4..].eq_ignore_ascii_case(".ogg");
     if has_ogg {
         format!("{ns}:{with_prefix}")
     } else {
@@ -447,7 +497,9 @@ fn parse_sound_entry(val: &JsonVal, event_id: &str) -> Result<SoundEntry, String
                         format!("'attenuation_distance' in '{event_id}' must be a number")
                     })?;
                     if !f.is_finite() || f < 1.0 {
-                        return Err(format!("invalid 'attenuation_distance' {f} in '{event_id}'"));
+                        return Err(format!(
+                            "invalid 'attenuation_distance' {f} in '{event_id}'"
+                        ));
                     }
                     (f.round() as u64).clamp(1, 256) as u32
                 }
@@ -562,7 +614,9 @@ impl<'a> JsonParser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
         match b {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -865,7 +919,10 @@ mod tests {
         assert!((res.volume - 0.4).abs() < 1e-5);
         assert!((res.pitch - 0.99).abs() < 1e-5);
         assert_eq!(res.category, SoundCategory::Players);
-        assert_eq!(res.subtitle.as_deref(), Some("subtitles.entity.player.attack"));
+        assert_eq!(
+            res.subtitle.as_deref(),
+            Some("subtitles.entity.player.attack")
+        );
 
         // Cycle must safely return None without infinite recursion
         assert!(reg.resolve_sound_event("cycle.a", 0).is_none());
@@ -873,12 +930,27 @@ mod tests {
 
     #[test]
     fn category_classification_and_malformed_json_errors() {
-        assert_eq!(classify_sound_event("minecraft:weather.rain"), SoundCategory::Weather);
-        assert_eq!(classify_sound_event("music_disc.pigstep"), SoundCategory::Records);
-        assert_eq!(classify_sound_event("entity.warden.sonic_boom"), SoundCategory::Hostile);
-        assert_eq!(classify_sound_event("entity.villager.ambient"), SoundCategory::Neutral);
+        assert_eq!(
+            classify_sound_event("minecraft:weather.rain"),
+            SoundCategory::Weather
+        );
+        assert_eq!(
+            classify_sound_event("music_disc.pigstep"),
+            SoundCategory::Records
+        );
+        assert_eq!(
+            classify_sound_event("entity.warden.sonic_boom"),
+            SoundCategory::Hostile
+        );
+        assert_eq!(
+            classify_sound_event("entity.villager.ambient"),
+            SoundCategory::Neutral
+        );
         assert_eq!(classify_sound_event("ambient.cave"), SoundCategory::Ambient);
-        assert_eq!(classify_sound_event("ui.button.click"), SoundCategory::Master);
+        assert_eq!(
+            classify_sound_event("ui.button.click"),
+            SoundCategory::Master
+        );
         assert_eq!(classify_sound_event("voice.chat"), SoundCategory::Voice);
         assert_eq!(
             normalize_ogg_resource_path(":block/stone/hit1"),
@@ -892,11 +964,111 @@ mod tests {
 
         assert!(SoundRegistry::parse_sounds_json("").is_err());
         assert!(SoundRegistry::parse_sounds_json("[]").is_err());
-        assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "type": "bad"}]}}"#).is_err());
-        assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "weight": 0}]}}"#).is_err());
-        assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "volume": 01}]}}"#).is_err());
-        assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "volume": 1.}]}}"#).is_err());
+        assert!(
+            SoundRegistry::parse_sounds_json(
+                r#"{"a": {"sounds": [{"name": "x", "type": "bad"}]}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "weight": 0}]}}"#)
+                .is_err()
+        );
+        assert!(
+            SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "volume": 01}]}}"#)
+                .is_err()
+        );
+        assert!(
+            SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [{"name": "x", "volume": 1.}]}}"#)
+                .is_err()
+        );
         assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": [""]}}"#).is_err());
         assert!(SoundRegistry::parse_sounds_json(r#"{"a": {"sounds": ["minecraft:"]}}"#).is_err());
+    }
+
+    #[test]
+    fn n40_sounds_json_complex_variants_redirect_stream_subtitle() {
+        let json = r#"{
+            "block.amethyst_block.chime": {
+                "subtitle": "subtitles.block.amethyst_block.chime",
+                "sounds": [
+                    { "name": "block/amethyst/chime1", "volume": 0.8, "pitch": 1.1, "weight": 3 },
+                    { "name": "block/amethyst/chime2", "volume": 0.9, "pitch": 0.95, "weight": 1 }
+                ]
+            },
+            "custom.chime_alias": {
+                "subtitle": "subtitles.custom.chime",
+                "sounds": [
+                    { "name": "minecraft:block.amethyst_block.chime", "type": "event" }
+                ]
+            },
+            "music.overworld.cherry_grove": {
+                "sounds": [
+                    { "name": "music/game/a_familiar_room", "stream": true, "volume": 0.4 }
+                ]
+            }
+        }"#;
+        let reg = SoundRegistry::parse_sounds_json(json).expect("valid sounds.json");
+        assert_eq!(reg.len(), 3);
+        assert_eq!(
+            reg.subtitle_key("minecraft:block.amethyst_block.chime"),
+            Some("subtitles.block.amethyst_block.chime")
+        );
+        // Weighted variant resolution via seed
+        let mut saw_1 = false;
+        let mut saw_2 = false;
+        for seed in 0..32u64 {
+            let r = reg
+                .resolve_sound_event("minecraft:block.amethyst_block.chime", seed)
+                .expect("resolved");
+            if r.resource_path.contains("chime1") {
+                saw_1 = true;
+            }
+            if r.resource_path.contains("chime2") {
+                saw_2 = true;
+            }
+        }
+        assert!(
+            saw_1 && saw_2,
+            "weighted variants should both be selectable"
+        );
+
+        // Event redirect preserves outer subtitle
+        let redir = reg
+            .resolve_sound_event("custom.chime_alias", 7)
+            .expect("redirect resolved");
+        assert!(redir.resource_path.contains("block/amethyst/chime"));
+        assert_eq!(redir.subtitle.as_deref(), Some("subtitles.custom.chime"));
+
+        // Streaming music flag
+        let music = reg
+            .resolve_sound_event("minecraft:music.overworld.cherry_grove", 0)
+            .expect("music resolved");
+        assert!(music.stream);
+        assert!((music.volume - 0.4).abs() < 1e-4);
+
+        // Asset index hash object parsing
+        let h1 = "ab1234567890abcdef1234567890abcdef123456";
+        let h2 = "cd99887766554433221100ffeeddccbbaa998877";
+        let idx_json = format!(
+            r#"{{
+            "objects": {{
+                "minecraft/sounds/dig/stone1.ogg": {{ "hash": "{h1}", "size": 4321 }},
+                "minecraft/sounds.json": {{ "hash": "{h2}", "size": 99999 }},
+                "bad/short.ogg": {{ "hash": "1234", "size": 10 }}
+            }}
+        }}"#
+        );
+        let objs = parse_asset_index_objects(&idx_json).expect("asset index");
+        assert_eq!(
+            objs.get("minecraft/sounds/dig/stone1.ogg")
+                .map(String::as_str),
+            Some(h1)
+        );
+        assert_eq!(
+            objs.get("minecraft/sounds.json").map(String::as_str),
+            Some(h2)
+        );
+        assert!(!objs.contains_key("bad/short.ogg"));
     }
 }

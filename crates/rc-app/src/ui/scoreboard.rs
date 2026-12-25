@@ -1,21 +1,27 @@
 //! Unified Vanilla Sidebar Scoreboard (Java Edition & Bedrock Edition).
 //!
-//! Tracks server objectives and scores, sorts top-15 entries descending by score
-//! (matching Vanilla), and renders with distinct Java vs. Bedrock sidebar styling.
+//! Tracks server objectives and scores with structured `#RRGGBB` rich text (`StyledTextSpan`),
+//! sorts top-15 entries descending by score (matching Vanilla), and renders via the W61 GPU Glyph Atlas.
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 
+use rc_proto::text_component::StyledTextSpan;
+
 use crate::renderer::HudVertex;
-use crate::ui::font::{draw_text_centered, draw_text_left, draw_text_right, push_rect};
+use crate::ui::font::{
+    draw_styled_spans_fitted_centered, draw_styled_spans_fitted_left, draw_text_right, push_rect,
+    styled_spans_width, text_width,
+};
 use crate::ui::theme::UiTheme;
 
 #[derive(Clone, Debug)]
 pub struct ScoreObjective {
     pub display_name: String,
-    /// `owner_key -> (display_label, score)`
-    pub scores: HashMap<String, (String, i32)>,
+    pub display_spans: Vec<StyledTextSpan>,
+    /// `owner_key -> (plain_label, styled_spans, score)`
+    pub scores: HashMap<String, (String, Vec<StyledTextSpan>, i32)>,
 }
 
 #[derive(Default, Debug)]
@@ -39,11 +45,25 @@ impl ScoreboardState {
     }
 
     pub fn upsert_objective(&mut self, name: String, display_name: String) {
+        let spans = crate::i18n::flatten_text_or_component(&display_name, None);
+        self.upsert_objective_styled(name, display_name, spans);
+    }
+
+    pub fn upsert_objective_styled(
+        &mut self,
+        name: String,
+        display_name: String,
+        display_spans: Vec<StyledTextSpan>,
+    ) {
         self.objectives
             .entry(name)
-            .and_modify(|o| o.display_name = display_name.clone())
+            .and_modify(|o| {
+                o.display_name = display_name.clone();
+                o.display_spans = display_spans.clone();
+            })
             .or_insert_with(|| ScoreObjective {
                 display_name,
+                display_spans,
                 scores: HashMap::new(),
             });
     }
@@ -71,26 +91,53 @@ impl ScoreboardState {
 
     pub fn list_score(&self, owner: &str) -> Option<i32> {
         let obj_name = self.list_objective.as_deref()?;
-        self.objectives.get(obj_name)?.scores.get(owner).map(|(_, s)| *s)
+        self.objectives
+            .get(obj_name)?
+            .scores
+            .get(owner)
+            .map(|(_, _, s)| *s)
     }
 
     pub fn below_name_label(&self, owner: &str) -> Option<String> {
         let obj_name = self.below_name_objective.as_deref()?;
         let obj = self.objectives.get(obj_name)?;
-        let (_, score) = obj.scores.get(owner)?;
+        let (_, _, score) = obj.scores.get(owner)?;
         Some(format!("{score} {}", obj.display_name))
     }
 
     pub fn set_score(&mut self, objective: &str, owner: String, label: Option<String>, score: i32) {
+        let display = label
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| owner.clone());
+        let spans = crate::i18n::flatten_text_or_component(&display, None);
+        self.set_score_styled(objective, owner, Some(display), spans, score);
+    }
+
+    pub fn set_score_styled(
+        &mut self,
+        objective: &str,
+        owner: String,
+        label: Option<String>,
+        label_spans: Vec<StyledTextSpan>,
+        score: i32,
+    ) {
         let obj = self
             .objectives
             .entry(objective.to_owned())
             .or_insert_with(|| ScoreObjective {
                 display_name: objective.to_owned(),
+                display_spans: crate::i18n::flatten_text_or_component(objective, None),
                 scores: HashMap::new(),
             });
-        let display = label.filter(|s| !s.is_empty()).unwrap_or_else(|| owner.clone());
-        obj.scores.insert(owner, (display, score));
+        let display = label
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| owner.clone());
+        let spans = if label_spans.is_empty() {
+            crate::i18n::flatten_text_or_component(&display, None)
+        } else {
+            label_spans
+        };
+        obj.scores.insert(owner, (display, spans, score));
     }
 
     pub fn reset_score(&mut self, owner: &str, objective: Option<&str>) {
@@ -109,7 +156,7 @@ impl ScoreboardState {
     }
 }
 
-/// Render the Vanilla right-center Sidebar Scoreboard (up to 15 sorted lines).
+/// Render the Vanilla right-center Sidebar Scoreboard (up to 15 sorted rich-text lines).
 pub fn append_scoreboard_sidebar(
     out: &mut Vec<HudVertex>,
     aspect: f32,
@@ -127,17 +174,29 @@ pub fn append_scoreboard_sidebar(
     }
 
     let safe_aspect = aspect.max(0.5);
-    let mut rows: Vec<(&str, i32)> = obj
+    let mut rows: Vec<(&str, &[StyledTextSpan], i32)> = obj
         .scores
         .values()
-        .map(|(label, score)| (label.as_str(), *score))
+        .map(|(label, spans, score)| (label.as_str(), spans.as_slice(), *score))
         .collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
     rows.truncate(15);
 
+    let title_px = 0.0046;
+    let row_px = 0.0042;
     let row_h = 0.042;
     let header_h = 0.052;
-    let panel_w = (0.58 / safe_aspect).clamp(0.36, 0.56);
+    let pad_x = 0.014 / safe_aspect;
+
+    let mut content_w = styled_spans_width(&obj.display_spans, title_px, safe_aspect);
+    for (_, spans, score) in &rows {
+        let lw = styled_spans_width(spans, row_px, safe_aspect);
+        let sw = text_width(&format!("{score}"), row_px, safe_aspect);
+        content_w = content_w.max(lw + sw + 0.042 / safe_aspect);
+    }
+    let panel_w = (content_w + pad_x * 2.5)
+        .clamp(0.32 / safe_aspect, 0.78 / safe_aspect)
+        .min(0.68);
     let panel_h = header_h + rows.len() as f32 * row_h + 0.012;
     let x1 = 0.99;
     let x0 = x1 - panel_w;
@@ -157,23 +216,41 @@ pub fn append_scoreboard_sidebar(
         }
     }
 
-    let title = obj.display_name.to_ascii_uppercase();
-    draw_text_centered(
+    draw_styled_spans_fitted_centered(
         out,
-        &title,
+        &obj.display_spans,
         (x0 + x1) * 0.5,
         y1 - header_h * 0.5,
-        0.0046,
+        (panel_w - pad_x * 1.6).max(0.08),
+        title_px,
         safe_aspect,
-        [0.98, 0.96, 0.88, 1.0],
+        1.0,
     );
 
-    for (idx, (label, score)) in rows.iter().enumerate() {
+    for (idx, (_, spans, score)) in rows.iter().enumerate() {
         let cy = y1 - header_h - (idx as f32 + 0.5) * row_h;
-        let trimmed: String = label.to_ascii_uppercase().chars().take(20).collect();
-        draw_text_left(out, &trimmed, x0 + 0.014, cy, 0.0042, safe_aspect, [0.95, 0.96, 0.99, 0.98]);
         let score_txt = format!("{score}");
+        let score_w = text_width(&score_txt, row_px, safe_aspect);
+        let max_label_w = (panel_w - pad_x * 2.4 - score_w - 0.018 / safe_aspect).max(0.06);
+        draw_styled_spans_fitted_left(
+            out,
+            spans,
+            x0 + pad_x,
+            cy,
+            max_label_w,
+            row_px,
+            safe_aspect,
+            0.98,
+        );
         // Classic Minecraft red score numbers (#FF5555)
-        draw_text_right(out, &score_txt, x1 - 0.014, cy, 0.0042, safe_aspect, [1.0, 0.34, 0.34, 0.98]);
+        draw_text_right(
+            out,
+            &score_txt,
+            x1 - pad_x,
+            cy,
+            row_px,
+            safe_aspect,
+            [1.0, 0.34, 0.34, 0.98],
+        );
     }
 }

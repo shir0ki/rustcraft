@@ -4,13 +4,18 @@
 //! isolated here so Mojang updates never leak into `rc-world`, `rc-mesh`, or `rc-sim`.
 
 pub mod chunk;
+pub use chunk::{
+    BannerPatternLayer, CommandBlockNbtData, DecodedBlockEntity, SignNbtData, SignTextFace,
+    StructureBlockNbtData,
+};
 pub mod conn;
 mod nbt;
 mod play_decode;
-mod play_send;
+pub mod play_send;
 pub use play_decode::{
-    EntityAttributeEntry, EntityAttributesPacket, EntityDataPacket, EntityMetadataEntry,
-    EntityMetadataValue, PlayerPositionSync,
+    EntityAttributeEntry, EntityAttributeModifier, EntityAttributesPacket, EntityDataPacket,
+    EntityMetadataEntry, EntityMetadataValue, EntitySlotData, FireworkExplosion, FireworkShape,
+    PlayerPositionSync,
 };
 pub use play_send::{
     MoveFlags, PlayerCommandAction, SequenceCounter, SlotItem, encode_confirm_teleport,
@@ -19,19 +24,22 @@ pub use play_send::{
     encode_player_command, encode_rename_item, encode_select_trade, encode_set_beacon,
     encode_use_item, encode_use_item_on,
 };
-pub mod crypto;
-pub mod lan_discovery;
-pub mod mojang_auth;
-pub mod srv_dns;
+#[cfg(feature = "bedrock-experimental")]
 pub mod bedrock;
-pub mod nethernet;
+#[cfg(feature = "bedrock-experimental")]
 pub mod bedrock_chunk;
-pub mod java_registry;
-pub mod light_packet;
-pub mod raknet_split;
-pub mod text;
-pub mod text_component;
+pub mod crypto;
 pub mod item_components;
+pub mod java_registry;
+pub mod lan_discovery;
+pub mod light_packet;
+pub mod mojang_auth;
+#[cfg(feature = "bedrock-experimental")]
+pub mod nethernet;
+#[cfg(feature = "bedrock-experimental")]
+pub mod raknet_split;
+pub mod srv_dns;
+pub mod text_component;
 
 /// Latest Minecraft: Java Edition release & protocol (Deep Freeze, Dec 2026).
 pub const JAVA_LATEST_VERSION: &str = "26.4.1";
@@ -216,11 +224,14 @@ pub fn read_string(buf: &[u8], cursor: &mut usize, max_len: usize) -> Result<Str
         });
     }
     let len = len as usize;
-    if *cursor + len > buf.len() {
+    let end = (*cursor)
+        .checked_add(len)
+        .ok_or(ProtoError::UnexpectedEof)?;
+    if end > buf.len() {
         return Err(ProtoError::UnexpectedEof);
     }
-    let slice = &buf[*cursor..*cursor + len];
-    *cursor += len;
+    let slice = &buf[*cursor..end];
+    *cursor = end;
     std::str::from_utf8(slice)
         .map(str::to_owned)
         .map_err(|_| ProtoError::InvalidUtf8)
@@ -263,7 +274,7 @@ pub fn decode_compressed(body: &[u8]) -> Result<Vec<u8>, ProtoError> {
     if data_len == 0 {
         return Ok(rest.to_vec());
     }
-    if data_len < 0 || data_len > MAX_DECOMPRESSED_LEN {
+    if !(0..=MAX_DECOMPRESSED_LEN).contains(&data_len) {
         return Err(ProtoError::Compression(format!(
             "invalid decompressed data_len: {data_len}"
         )));
@@ -357,7 +368,9 @@ pub async fn ping_server(
 
         let frame_len = read_varint_async(&mut stream).await?;
         if frame_len <= 0 || frame_len > 2 * 1024 * 1024 {
-            return Err(ProtoError::Io(format!("invalid status frame length: {frame_len}")));
+            return Err(ProtoError::Io(format!(
+                "invalid status frame length: {frame_len}"
+            )));
         }
         let mut payload = vec![0u8; frame_len as usize];
         stream
@@ -368,7 +381,9 @@ pub async fn ping_server(
         let mut cursor = 0;
         let packet_id = read_varint(&payload, &mut cursor)?;
         if packet_id != 0x00 {
-            return Err(ProtoError::Io(format!("unexpected status packet id: {packet_id}")));
+            return Err(ProtoError::Io(format!(
+                "unexpected status packet id: {packet_id}"
+            )));
         }
         read_string(&payload, &mut cursor, 32767 * 4)
     })
@@ -412,18 +427,38 @@ pub async fn detect_server_protocol(
 }
 
 /// Server-driven Boss Bar delta (`0x0A` BossEvent in 1.21.4).
+/// Chat message cryptographic / origin trust category for the 1.19.1+ left-edge color bar.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum ChatTrustKind {
+    #[default]
+    System,
+    Signed,
+    Modified,
+    Unsigned,
+}
+
+/// Server-driven Boss Bar delta (`0x0A` BossEvent in 1.21.4 / 26.4.1).
 #[derive(Clone, Debug)]
 pub enum BossBarAction {
     Add {
         title: String,
+        title_component: Option<text_component::TextComponent>,
         health: f32,
         color: u8,
         division: u8,
     },
     Remove,
-    UpdateHealth { health: f32 },
-    UpdateTitle { title: String },
-    UpdateStyle { color: u8, division: u8 },
+    UpdateHealth {
+        health: f32,
+    },
+    UpdateTitle {
+        title: String,
+        title_component: Option<text_component::TextComponent>,
+    },
+    UpdateStyle {
+        color: u8,
+        division: u8,
+    },
 }
 
 /// Player list entry delta from `PlayerInfoUpdate` (`0x40`).
@@ -431,101 +466,547 @@ pub enum BossBarAction {
 pub struct PlayerListDelta {
     pub uuid: [u8; 16],
     pub name: Option<String>,
+    pub display_name: Option<text_component::TextComponent>,
     pub gamemode: Option<i32>,
     pub ping_ms: Option<i32>,
     pub listed: Option<bool>,
     pub skin_url: Option<String>,
+    pub skin_is_slim: bool,
+    pub cape_url: Option<String>,
 }
 
 /// Version-agnostic internal events emitted from `rc-proto` to the engine.
+/// W47: Extra protocol payload attached to parameterized `LevelParticles` packets.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParticleExtra {
+    None,
+    BlockState(i32),
+    Dust { rgb: [f32; 3], scale: f32 },
+    ColorRgba(u32),
+    Item(i32),
+}
+
+/// N24 (v193): Synced recipe book entry from S2C `RecipeBookAdd` (`0x4C` on protocol 779).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeBookEntry {
+    pub display_id: i32,
+    pub category_id: i32,
+    pub group_id: Option<i32>,
+    pub result_item_id: Option<i32>,
+    pub show_notification: bool,
+    pub highlight: bool,
+}
+
+/// W54: Icon decoration marker on a Vanilla filled map (`MapItemData`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapDecoration {
+    pub icon_type: i32,
+    pub x: i8,
+    pub z: i8,
+    pub rot: u8,
+}
+
 #[derive(Clone, Debug)]
 pub enum WorldEvent {
-    Login { entity_id: i32 },
-    KeepAlive { id: i64 },
-    ChunkBatchFinished { batch_size: i32 },
-    ChunkUnload { chunk_x: i32, chunk_z: i32 },
-    BlockChanged { x: i32, y: i32, z: i32, state_id: u32 },
+    Login {
+        entity_id: i32,
+    },
+    KeepAlive {
+        id: i64,
+    },
+    ChunkBatchFinished {
+        batch_size: i32,
+    },
+    ChunkUnload {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
+    BlockChanged {
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    },
     MultiBlockChanged(Vec<(i32, i32, i32, u32)>),
-    BlockDestruction { entity_id: i32, x: i32, y: i32, z: i32, stage: u8 },
-    Teleport { x: f64, y: f64, z: f64, yaw: f32, pitch: f32, teleport_id: i32 },
-    EntitySpawn { id: i32, entity_type: i32, x: f64, y: f64, z: f64 },
-    EntityMove { id: i32, x: f64, y: f64, z: f64 },
-    EntityMoveDelta { id: i32, dx: f64, dy: f64, dz: f64 },
-    EntityRemove { ids: Vec<i32> },
-    EntityAnimation { id: i32, animation: u8 },
-    EntityVelocity { id: i32, vx: f32, vy: f32, vz: f32 },
-    HurtAnimation { id: i32, yaw: f32 },
-    EntityEvent { id: i32, status: u8 },
-    LevelEvent { event: i32, x: i32, y: i32, z: i32, data: i32 },
-    BlockEntityData { x: i32, y: i32, z: i32, kind: i32 },
-    GameEvent { event: u8, value: f32 },
-    TimeUpdate { world_age: i64, time_of_day: i64 },
-    HealthUpdate { health: f32, food: i32, saturation: f32 },
-    ExperienceUpdate { progress: f32, level: i32, total_xp: i32 },
-    HeldSlotUpdate { slot: u8 },
-    TitleText { text: String },
-    SubtitleText { text: String },
-    ActionBarText { text: String },
-    TitlesAnimation { fade_in: i32, stay: i32, fade_out: i32 },
-    BossBar { uuid: [u8; 16], action: BossBarAction },
-    PlayerInfoUpdate { entries: Vec<PlayerListDelta> },
-    PlayerInfoRemove { uuids: Vec<[u8; 16]> },
-    DimensionRespawn { dimension_name: String },
-    ScoreboardObjective { name: String, mode: u8, display_name: String },
-    ScoreboardDisplay { position: i32, name: String },
-    ScoreboardScore { owner: String, objective: String, score: i32, display_name: Option<String> },
-    ScoreboardReset { owner: String, objective: Option<String> },
-    ContainerOpen { window_id: i32, window_type: i32, title: String },
-    ContainerClose { window_id: i32 },
-    ContainerSetSlot { window_id: i32, state_id: i32, slot: i16, item_count: i32, item_id: i32 },
-    ContainerSetContent { window_id: i32, state_id: i32, slots: Vec<(i32, i32)> },
-    CommandSuggestions { id: i32, start: i32, length: i32, matches: Vec<String> },
-    ResourcePackPush { uuid: [u8; 16], url: String, hash: String, forced: bool, prompt: Option<String> },
-    ResourcePackPop { uuid: Option<[u8; 16]> },
-    PlayerAbilities { flags: u8, fly_speed: f32, fov_modifier: f32 },
-    SoundEffect { sound_id: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32 },
-    LevelParticles { particle_id: i32, x: f64, y: f64, z: f64, ox: f32, oy: f32, oz: f32, speed: f32, count: i32 },
-    UpdateMobEffect { entity_id: i32, effect_id: i32, amplifier: i32, duration: i32, flags: u8 },
-    RemoveMobEffect { entity_id: i32, effect_id: i32 },
-    TransferServer { host: String, port: u16 },
-    TeamUpdate { name: String, mode: u8, prefix: String, suffix: String, color: i32, entities: Vec<String> },
-    OpenSignEditor { x: i32, y: i32, z: i32, is_front: bool },
-    OpenBook { hand: i32 },
-    SetPassengers { vehicle_id: i32, passenger_ids: Vec<i32> },
-    WorldBorderInit { x: f64, z: f64, old_diameter: f64, new_diameter: f64, speed_ms: i64, warning_blocks: i32 },
-    WorldBorderSize { diameter: f64 },
-    ChunkLightUpdate { chunk_x: i32, chunk_z: i32, sky_mask: u64, block_mask: u64, light: Option<crate::light_packet::LightData> },
-    TabListHeaderFooter { header: String, footer: String },
-    AdvancementUnlocked { id: String, title: String },
-    BlockEvent { x: i32, y: i32, z: i32, action_id: u8, action_param: u8, block_type: i32 },
-    EntityMetadataFlags { entity_id: i32, flags: u8 },
-    EntityEquipment { entity_id: i32, slots: Vec<(u8, i32)> },
-    AwardStats { entries: Vec<(i32, i32, i32)> },
-    ContainerSetData { window_id: i32, property: i16, value: i16 },
-    MapItemData { map_id: i32, scale: u8, locked: bool, x: u8, z: u8, w: u8, h: u8, data: Vec<u8> },
-    MerchantOffers { window_id: i32, offers: Vec<(i32, i32, i32, i32, i32, i32)> },
-    BedrockToast { title: String, content: String },
-    BedrockModalForm { form_id: u32, form_json: String },
-    BedrockInventoryContent { window_id: u32, slots: Vec<(i32, i32)> },
-    BedrockInventorySlot { window_id: u32, slot: u32, item_id: i32, count: i32 },
-    BedrockEmote { entity_id: i32, emote_id: String },
-    ServerLinks { links: Vec<(String, String)> },
-    BedrockChunkPublisher { x: i32, y: i32, z: i32, radius_blocks: u32 },
-    CookieRequest { key: String },
-    StoreCookie { key: String, payload: Vec<u8> },
-    CustomPayload { channel: String, data: Vec<u8> },
-    UpdateRecipes { property_set_count: usize, stonecutter_count: usize },
-    Chat { message: String },
-    Disconnect { reason: String },
+    BlockDestruction {
+        entity_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        stage: u8,
+    },
+    Teleport {
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        teleport_id: i32,
+    },
+    EntitySpawn {
+        id: i32,
+        uuid: [u8; 16],
+        entity_type: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+    },
+    EntityMove {
+        id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+    },
+    EntityMoveDelta {
+        id: i32,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+    },
+    EntityRemove {
+        ids: Vec<i32>,
+    },
+    EntityAnimation {
+        id: i32,
+        animation: u8,
+    },
+    EntityVelocity {
+        id: i32,
+        vx: f32,
+        vy: f32,
+        vz: f32,
+    },
+    EntityAttributes {
+        entity_id: i32,
+        entries: Vec<EntityAttributeEntry>,
+    },
+    Explosion {
+        x: f64,
+        y: f64,
+        z: f64,
+        knockback: Option<[f64; 3]>,
+    },
+    HurtAnimation {
+        id: i32,
+        yaw: f32,
+    },
+    EntityEvent {
+        id: i32,
+        status: u8,
+    },
+    LevelEvent {
+        event: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        data: i32,
+    },
+    BlockEntityData {
+        x: i32,
+        y: i32,
+        z: i32,
+        kind: i32,
+        sign_text: Option<SignNbtData>,
+        banner_patterns: Vec<BannerPatternLayer>,
+        campfire_items: [Option<String>; 4],
+        spawner_entity: Option<String>,
+        command_block: Option<CommandBlockNbtData>,
+        structure_block: Option<StructureBlockNbtData>,
+    },
+    GameEvent {
+        event: u8,
+        value: f32,
+    },
+    TimeUpdate {
+        world_age: i64,
+        time_of_day: i64,
+    },
+    HealthUpdate {
+        health: f32,
+        food: i32,
+        saturation: f32,
+    },
+    ExperienceUpdate {
+        progress: f32,
+        level: i32,
+        total_xp: i32,
+    },
+    HeldSlotUpdate {
+        slot: u8,
+    },
+    TitleText {
+        text: String,
+        component: Option<text_component::TextComponent>,
+    },
+    SubtitleText {
+        text: String,
+        component: Option<text_component::TextComponent>,
+    },
+    ActionBarText {
+        text: String,
+        component: Option<text_component::TextComponent>,
+    },
+    TitlesAnimation {
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    },
+    BossBar {
+        uuid: [u8; 16],
+        action: BossBarAction,
+    },
+    PlayerInfoUpdate {
+        entries: Vec<PlayerListDelta>,
+    },
+    PlayerInfoRemove {
+        uuids: Vec<[u8; 16]>,
+    },
+    DimensionRespawn {
+        dimension_name: String,
+    },
+    ScoreboardObjective {
+        name: String,
+        mode: u8,
+        display_name: String,
+        display_component: Option<text_component::TextComponent>,
+    },
+    ScoreboardDisplay {
+        position: i32,
+        name: String,
+    },
+    ScoreboardScore {
+        owner: String,
+        objective: String,
+        score: i32,
+        display_name: Option<String>,
+        display_component: Option<text_component::TextComponent>,
+    },
+    ScoreboardReset {
+        owner: String,
+        objective: Option<String>,
+    },
+    ContainerOpen {
+        window_id: i32,
+        window_type: i32,
+        title: String,
+    },
+    ContainerClose {
+        window_id: i32,
+    },
+    ContainerSetSlot {
+        window_id: i32,
+        state_id: i32,
+        slot: i16,
+        item_count: i32,
+        item_id: i32,
+        components: Option<item_components::ItemDisplayComponents>,
+    },
+    ContainerSetContent {
+        window_id: i32,
+        state_id: i32,
+        slots: Vec<(i32, i32)>,
+        slot_components: Vec<Option<item_components::ItemDisplayComponents>>,
+        carried: (i32, i32),
+        carried_components: Option<item_components::ItemDisplayComponents>,
+    },
+    SetCooldown {
+        cooldown_group: String,
+        ticks: i32,
+    },
+    BlockChangedAck {
+        sequence: i32,
+    },
+    CommandsTree {
+        root_commands: Vec<String>,
+    },
+    CommandSuggestions {
+        id: i32,
+        start: i32,
+        length: i32,
+        matches: Vec<String>,
+    },
+    ResourcePackPush {
+        uuid: [u8; 16],
+        url: String,
+        hash: String,
+        forced: bool,
+        prompt: Option<String>,
+    },
+    ResourcePackPop {
+        uuid: Option<[u8; 16]>,
+    },
+    PlayerAbilities {
+        flags: u8,
+        fly_speed: f32,
+        fov_modifier: f32,
+    },
+    SoundEffect {
+        sound_id: i32,
+        sound_name: Option<String>,
+        fixed_range: Option<f32>,
+        category: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        volume: f32,
+        pitch: f32,
+        seed: i64,
+    },
+    SoundEntity {
+        sound_id: i32,
+        sound_name: Option<String>,
+        fixed_range: Option<f32>,
+        category: i32,
+        entity_id: i32,
+        volume: f32,
+        pitch: f32,
+        seed: i64,
+    },
+    StopSound {
+        category: Option<i32>,
+        sound_name: Option<String>,
+    },
+    LevelParticles {
+        particle_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        speed: f32,
+        count: i32,
+        extra: ParticleExtra,
+    },
+    UpdateMobEffect {
+        entity_id: i32,
+        effect_id: i32,
+        amplifier: i32,
+        duration: i32,
+        flags: u8,
+    },
+    RemoveMobEffect {
+        entity_id: i32,
+        effect_id: i32,
+    },
+    TransferServer {
+        host: String,
+        port: u16,
+    },
+    TeamUpdate {
+        name: String,
+        mode: u8,
+        prefix: String,
+        suffix: String,
+        color: i32,
+        entities: Vec<String>,
+    },
+    OpenSignEditor {
+        x: i32,
+        y: i32,
+        z: i32,
+        is_front: bool,
+    },
+    OpenBook {
+        hand: i32,
+    },
+    SetPassengers {
+        vehicle_id: i32,
+        passenger_ids: Vec<i32>,
+    },
+    WorldBorderInit {
+        x: f64,
+        z: f64,
+        old_diameter: f64,
+        new_diameter: f64,
+        speed_ms: i64,
+        warning_blocks: i32,
+    },
+    WorldBorderSize {
+        diameter: f64,
+    },
+    WorldBorderCenter {
+        x: f64,
+        z: f64,
+    },
+    WorldBorderLerpSize {
+        old_diameter: f64,
+        new_diameter: f64,
+        speed_ms: i64,
+    },
+    ChunkLightUpdate {
+        chunk_x: i32,
+        chunk_z: i32,
+        sky_mask: u64,
+        block_mask: u64,
+        light: Option<crate::light_packet::LightData>,
+    },
+    TabListHeaderFooter {
+        header: String,
+        footer: String,
+        header_component: Option<text_component::TextComponent>,
+        footer_component: Option<text_component::TextComponent>,
+    },
+    AdvancementUnlocked {
+        id: String,
+        title: String,
+    },
+    BlockEvent {
+        x: i32,
+        y: i32,
+        z: i32,
+        action_id: u8,
+        action_param: u8,
+        block_type: i32,
+    },
+    EntityMetadataFlags {
+        entity_id: i32,
+        flags: u8,
+    },
+    EntityItemData {
+        entity_id: i32,
+        item_id: i32,
+        count: i32,
+        enchanted: bool,
+    },
+    EntityFrameRotation {
+        entity_id: i32,
+        rotation: u8,
+    },
+    EntityPaintingVariant {
+        entity_id: i32,
+        variant_id: i32,
+    },
+    EntityEquipment {
+        entity_id: i32,
+        slots: Vec<(u8, i32)>,
+    },
+    AwardStats {
+        entries: Vec<(i32, i32, i32)>,
+    },
+    /// R58 (v58): Full `UpdateAdvancements` sync batch (reset flag, added `(id, title)`, removed IDs).
+    AdvancementsSync {
+        reset: bool,
+        added: Vec<(String, String)>,
+        removed: Vec<String>,
+    },
+    ContainerSetData {
+        window_id: i32,
+        property: i16,
+        value: i16,
+    },
+    MapItemData {
+        map_id: i32,
+        scale: u8,
+        locked: bool,
+        decorations: Vec<MapDecoration>,
+        x: u8,
+        z: u8,
+        w: u8,
+        h: u8,
+        data: Vec<u8>,
+    },
+    MerchantOffers {
+        window_id: i32,
+        offers: Vec<(i32, i32, i32, i32, i32, i32)>,
+    },
+    BedrockToast {
+        title: String,
+        content: String,
+    },
+    BedrockModalForm {
+        form_id: u32,
+        form_json: String,
+    },
+    BedrockInventoryContent {
+        window_id: u32,
+        slots: Vec<(i32, i32)>,
+    },
+    BedrockInventorySlot {
+        window_id: u32,
+        slot: u32,
+        item_id: i32,
+        count: i32,
+    },
+    BedrockEmote {
+        entity_id: i32,
+        emote_id: String,
+    },
+    ServerLinks {
+        links: Vec<(String, String)>,
+    },
+    /// Server requests dynamic return to Configuration state without closing TCP (N27).
+    StartConfiguration,
+    BedrockChunkPublisher {
+        x: i32,
+        y: i32,
+        z: i32,
+        radius_blocks: u32,
+    },
+    CookieRequest {
+        key: String,
+    },
+    StoreCookie {
+        key: String,
+        payload: Vec<u8>,
+    },
+    CustomPayload {
+        channel: String,
+        data: Vec<u8>,
+    },
+    UpdateRecipes {
+        property_set_count: usize,
+        stonecutter_count: usize,
+    },
+    RecipeBookAdd {
+        entries: Vec<RecipeBookEntry>,
+        replace: bool,
+    },
+    RecipeBookRemove {
+        display_ids: Vec<i32>,
+    },
+    RecipeBookSettings {
+        crafting_open: bool,
+        crafting_filtered: bool,
+        furnace_open: bool,
+        furnace_filtered: bool,
+        blast_furnace_open: bool,
+        blast_furnace_filtered: bool,
+        smoker_open: bool,
+        smoker_filtered: bool,
+    },
+    Chat {
+        message: String,
+        component: Option<text_component::TextComponent>,
+        trust: ChatTrustKind,
+        sender_uuid: Option<[u8; 16]>,
+    },
+    Disconnect {
+        reason: String,
+        component: Option<text_component::TextComponent>,
+    },
 }
 
 /// Version-agnostic player intents sent from the engine back to `rc-proto`.
 #[derive(Clone, Debug)]
 pub enum ClientIntent {
-    Move { x: f64, y: f64, z: f64, on_ground: bool },
-    Look { yaw: f32, pitch: f32, on_ground: bool },
-    ConfirmTeleport { teleport_id: i32 },
-    KeepAliveAck { id: i64 },
+    Move {
+        x: f64,
+        y: f64,
+        z: f64,
+        on_ground: bool,
+    },
+    Look {
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+    },
+    ConfirmTeleport {
+        teleport_id: i32,
+    },
+    KeepAliveAck {
+        id: i64,
+    },
 }
 
 #[cfg(test)]
@@ -604,7 +1085,10 @@ mod tests {
             assert_eq!(read_varint(&hs_buf, &mut c).unwrap(), 769);
             let _host = read_string(&hs_buf, &mut c, 255).unwrap();
             c += 2;
-            assert_eq!(read_varint(&hs_buf, &mut c).unwrap(), HandshakeIntent::Status as i32);
+            assert_eq!(
+                read_varint(&hs_buf, &mut c).unwrap(),
+                HandshakeIntent::Status as i32
+            );
 
             let req_len = read_varint_async(&mut sock).await.unwrap() as usize;
             let mut req_buf = vec![0u8; req_len];

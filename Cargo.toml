@@ -7,18 +7,23 @@ members = [
     "crates/rc-data",
     "crates/rc-mesh",
     "crates/rc-sim",
+    "crates/rc-shader-compat",
+    "crates/rc-config",
     "crates/rc-app",
 ]
 
 [workspace.package]
-version = "26.4.1"
+version = "0.2.0-alpha.1"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 rust-version = "1.85"
 authors = ["shir0ki", "Antigravity (Google DeepMind)"]
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

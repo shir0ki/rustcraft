@@ -73,12 +73,29 @@ pub enum TouchEventOut {
     DropOrOffhand,
 }
 
+/// F39 (v119): Virtual thumbstick fractional radial deadzone (14% of stick radius, min 8px).
+pub const TOUCH_STICK_DEADZONE_RATIO: f32 = 0.14;
+/// F39 (v119): Initial camera-drag deadzone in physical pixels to suppress finger contact jitter.
+pub const TOUCH_LOOK_DEADZONE_PX: f32 = 4.0;
+/// F39 (v119): Maximum finger drift in physical pixels for a menu tap to still register as a click.
+pub const TOUCH_MENU_TAP_MAX_DRIFT_PX: f32 = 28.0;
+
 #[derive(Copy, Clone, Debug)]
 enum PointerRole {
-    Stick { origin: [f32; 2], current: [f32; 2] },
-    CameraLook { last: [f32; 2] },
+    Stick {
+        origin: [f32; 2],
+        current: [f32; 2],
+    },
+    CameraLook {
+        origin: [f32; 2],
+        last: [f32; 2],
+        engaged: bool,
+    },
     Button(TouchButtonKind),
-    MenuTap { pos: [f32; 2] },
+    MenuTap {
+        origin: [f32; 2],
+        pos: [f32; 2],
+    },
 }
 
 pub struct TouchController {
@@ -139,7 +156,12 @@ impl TouchController {
             },
             TouchButtonRect {
                 kind: TouchButtonKind::Sneak,
-                rect: [sneak_x, sneak_y, sneak_x + unit * 0.85, sneak_y + unit * 0.85],
+                rect: [
+                    sneak_x,
+                    sneak_y,
+                    sneak_x + unit * 0.85,
+                    sneak_y + unit * 0.85,
+                ],
                 pressed: self.sneak_toggled || is_pressed(TouchButtonKind::Sneak),
             },
             TouchButtonRect {
@@ -211,7 +233,13 @@ impl TouchController {
     ) -> Option<TouchEventOut> {
         self.enabled = true;
         if !in_game {
-            self.pointers.insert(id, PointerRole::MenuTap { pos: [x, y] });
+            self.pointers.insert(
+                id,
+                PointerRole::MenuTap {
+                    origin: [x, y],
+                    pos: [x, y],
+                },
+            );
             return None;
         }
 
@@ -252,8 +280,14 @@ impl TouchController {
                 },
             );
         } else {
-            self.pointers
-                .insert(id, PointerRole::CameraLook { last: [x, y] });
+            self.pointers.insert(
+                id,
+                PointerRole::CameraLook {
+                    origin: [x, y],
+                    last: [x, y],
+                    engaged: false,
+                },
+            );
         }
         None
     }
@@ -264,12 +298,25 @@ impl TouchController {
                 PointerRole::Stick { current, .. } => {
                     *current = [x, y];
                 }
-                PointerRole::CameraLook { last } => {
+                PointerRole::CameraLook {
+                    origin,
+                    last,
+                    engaged,
+                } => {
+                    if !*engaged {
+                        let dx = x - origin[0];
+                        let dy = y - origin[1];
+                        if (dx * dx + dy * dy).sqrt() < TOUCH_LOOK_DEADZONE_PX {
+                            return;
+                        }
+                        *engaged = true;
+                        *last = *origin;
+                    }
                     self.look_delta[0] += x - last[0];
                     self.look_delta[1] += y - last[1];
                     *last = [x, y];
                 }
-                PointerRole::MenuTap { pos } => {
+                PointerRole::MenuTap { pos, .. } => {
                     *pos = [x, y];
                 }
                 PointerRole::Button(_) => {}
@@ -278,8 +325,10 @@ impl TouchController {
     }
 
     pub fn on_touch_end(&mut self, id: u64, x: f32, y: f32) -> Option<TouchEventOut> {
-        if let Some(role) = self.pointers.remove(&id) {
-            if matches!(role, PointerRole::MenuTap { .. }) {
+        if let Some(PointerRole::MenuTap { origin, .. }) = self.pointers.remove(&id) {
+            let dx = x - origin[0];
+            let dy = y - origin[1];
+            if (dx * dx + dy * dy).sqrt() <= TOUCH_MENU_TAP_MAX_DRIFT_PX {
                 return Some(TouchEventOut::UiTap(x, y));
             }
         }
@@ -299,18 +348,20 @@ impl TouchController {
         (d[0], d[1])
     }
 
-    /// Current virtual thumbstick `(strafe, forward)` in `[-1.0, 1.0]`.
+    /// Current virtual thumbstick `(strafe, forward)` in `[-1.0, 1.0]` with smooth rescaled radial deadzone.
     pub fn stick_axes(&self, w: f32, h: f32) -> (f32, f32) {
         let radius = (w.min(h) * 0.14).clamp(55.0, 110.0);
+        let deadzone = (radius * TOUCH_STICK_DEADZONE_RATIO).max(8.0);
+        let active_span = (radius - deadzone).max(1.0);
         for role in self.pointers.values() {
             if let PointerRole::Stick { origin, current } = role {
                 let dx = current[0] - origin[0];
                 let dy = origin[1] - current[1]; // Up on screen = forward (+1)
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist < 6.0 {
+                if dist <= deadzone {
                     return (0.0, 0.0);
                 }
-                let mag = (dist / radius).clamp(0.0, 1.0);
+                let mag = ((dist - deadzone) / active_span).clamp(0.0, 1.0);
                 return ((dx / dist) * mag, (dy / dist) * mag);
             }
         }
@@ -397,6 +448,30 @@ mod tests {
 
         // Menu screen tap -> UiTap on release
         assert!(tc.on_touch_start(11, 640.0, 360.0, w, h, false).is_none());
-        assert_eq!(tc.on_touch_end(11, 640.0, 360.0), Some(TouchEventOut::UiTap(640.0, 360.0)));
+        assert_eq!(
+            tc.on_touch_end(11, 640.0, 360.0),
+            Some(TouchEventOut::UiTap(640.0, 360.0))
+        );
+    }
+
+    #[test]
+    fn f39_touch_deadzones_filter_stick_jitter_look_micro_drift_and_cancelled_menu_tap() {
+        let mut tc = TouchController::new();
+        let (w, h) = (1280.0, 720.0);
+
+        // Small thumbstick movement inside deadzone -> (0, 0)
+        tc.on_touch_start(1, 200.0, 500.0, w, h, true);
+        tc.on_touch_move(1, 205.0, 495.0);
+        assert_eq!(tc.stick_axes(w, h), (0.0, 0.0));
+
+        // Micro camera touch jitter (< 4px) -> (0, 0)
+        tc.on_touch_start(2, 900.0, 300.0, w, h, true);
+        tc.on_touch_move(2, 902.0, 301.0);
+        assert_eq!(tc.take_look_delta(), (0.0, 0.0));
+
+        // Menu tap dragged far away (> 28px) -> cancelled (None)
+        tc.on_touch_start(3, 500.0, 300.0, w, h, false);
+        tc.on_touch_move(3, 600.0, 300.0);
+        assert_eq!(tc.on_touch_end(3, 600.0, 300.0), None);
     }
 }
