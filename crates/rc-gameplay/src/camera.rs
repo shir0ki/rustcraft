@@ -310,40 +310,41 @@ impl Camera {
         }
         let mut mul = 1.0_f32;
         if sprinting {
-            mul += 0.10;
+            mul += 0.08;
         }
         if flying {
-            mul += 0.10;
+            mul += 0.08;
         }
         if speed_amp > 0 {
-            mul += (speed_amp.min(5) as f32) * 0.06;
+            mul += (speed_amp.min(5) as f32) * 0.05;
         } else if speed_amp < 0 {
-            mul -= ((-speed_amp).min(4) as f32) * 0.07;
+            mul -= ((-speed_amp).min(4) as f32) * 0.06;
         }
-        let target_rad = self.fov_radians * (mul.clamp(0.65, 1.45) - 1.0);
-        let alpha = 1.0 - (-dt * 10.0).exp();
+        let target_rad = self.fov_radians * (mul.clamp(0.70, 1.38) - 1.0);
+        let alpha = 1.0 - (-dt * 6.5).exp();
         self.dynamic_fov_offset += (target_rad - self.dynamic_fov_offset) * alpha;
 
         let target_uw = if underwater { 1.0 } else { 0.0 };
         self.underwater_fov_blend +=
-            (target_uw - self.underwater_fov_blend) * (1.0 - (-dt * 8.0).exp());
+            (target_uw - self.underwater_fov_blend) * (1.0 - (-dt * 6.5).exp());
     }
 
-    /// W57: Orthogonal figure-8 camera view bobbing (active only while walking/sprinting on ground).
+    /// W57: Smooth Vanilla-style figure-8 camera view bobbing (active only while moving on ground).
     pub fn step_view_bob(&mut self, walk_bob: f32, horiz_speed: f32, active: bool, dt: f32) {
         if !dt.is_finite() {
             return;
         }
         let dt = dt.clamp(0.0, 0.1);
-        let target = if active && horiz_speed > 0.02 {
-            let amp = (horiz_speed * 0.12).clamp(0.0, 0.065);
-            let bx = (walk_bob * 0.5).cos() * amp * 0.75;
-            let by = walk_bob.sin().abs() * amp;
+        let target = if active && horiz_speed > 0.015 {
+            let amp = (horiz_speed * 0.14).clamp(0.0, 0.048);
+            let bx = walk_bob.sin() * amp * 0.70;
+            // Smooth cosine dip (continuous derivative, no sharp V-cusp like sin().abs())
+            let by = -(walk_bob * 2.0).cos() * 0.5 * amp;
             self.right().normalize_or_zero() * bx + Vec3::Y * by
         } else {
             Vec3::ZERO
         };
-        let alpha = 1.0 - (-dt * 12.0).exp();
+        let alpha = 1.0 - (-dt * 10.0).exp();
         self.view_bob_offset = self.view_bob_offset.lerp(target, alpha);
     }
 

@@ -351,11 +351,14 @@ impl PlayerInventory {
         block: rc_world::BlockStateId,
         registry: &rc_world::BlockRegistry,
     ) -> Option<&'static str> {
+        let block_name = registry.get(block).name.as_ref();
+        let short_name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
         let canonical = registry.canonical_state(block);
-        let cat_idx = self
-            .catalog
-            .iter()
-            .position(|d| matches!(d.action, ItemAction::PlaceBlock(b) if b == canonical))?;
+        let cat_idx = self.find_catalog_idx(short_name).or_else(|| {
+            self.catalog
+                .iter()
+                .position(|d| matches!(d.action, ItemAction::PlaceBlock(b) if b == canonical))
+        })?;
         if let Some(hb_slot) = self.hotbar.iter().position(|s| {
             s.as_ref()
                 .map(|x| x.catalog_idx == cat_idx)

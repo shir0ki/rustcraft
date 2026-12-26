@@ -20,7 +20,11 @@ pub(super) fn select_present_mode(
     vsync: bool,
 ) -> wgpu::PresentMode {
     if vsync {
-        if present_modes.contains(&wgpu::PresentMode::Fifo) {
+        if present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+            wgpu::PresentMode::FifoRelaxed
+        } else if present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if present_modes.contains(&wgpu::PresentMode::Fifo) {
             wgpu::PresentMode::Fifo
         } else {
             present_modes
@@ -100,6 +104,17 @@ impl GpuContext {
         let (surface, adapter) = match chosen {
             Some(pair) => pair,
             None => {
+                let allow_sw = std::env::var("RUSTCRAFT_ALLOW_SOFTWARE_GPU")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if !allow_sw {
+                    let msg = "未检测到可用的硬件 GPU 适配器（已禁止静默回退到软件 CPU 渲染；请检查显卡驱动或设置 RUSTCRAFT_ALLOW_SOFTWARE_GPU=1 强制启用）".to_owned();
+                    rc_platform::platform::log_blackbox("ERROR", &msg);
+                    return Err(msg);
+                }
+                log::warn!(
+                    "[gpu]   no hardware GPU available; explicitly falling back to software adapter (RUSTCRAFT_ALLOW_SOFTWARE_GPU=1)"
+                );
                 let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
                 let surface = instance.create_surface(window).map_err(|e| {
                     let msg = format!("failed to create wgpu surface: {e}");
@@ -1100,9 +1115,9 @@ pub fn preferred_gpu_backends(override_name: Option<&str>) -> Vec<(&'static str,
     #[cfg(target_os = "windows")]
     {
         vec![
-            ("Primary (DX12/Vulkan)", wgpu::Backends::PRIMARY),
             ("DirectX 12", wgpu::Backends::DX12),
             ("Vulkan", wgpu::Backends::VULKAN),
+            ("Primary (DX12/Vulkan)", wgpu::Backends::PRIMARY),
             ("OpenGL/GLES", wgpu::Backends::GL),
         ]
     }

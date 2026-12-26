@@ -193,12 +193,12 @@ impl PlayerAttributes {
         modifiers: &[(f64, u8)],
     ) {
         let target = match attribute_id {
-            10 => &mut self.gravity,                   // minecraft:gravity
-            13 => &mut self.jump_strength,             // minecraft:jump_strength
-            21 => &mut self.movement_speed,            // minecraft:movement_speed
-            25 => &mut self.sneaking_speed,            // minecraft:sneaking_speed
-            27 => &mut self.step_height,               // minecraft:step_height
-            30 => &mut self.water_movement_efficiency, // minecraft:water_movement_efficiency
+            14 => &mut self.gravity,                   // minecraft:gravity (26.4.1)
+            15 => &mut self.jump_strength,             // minecraft:jump_strength (26.4.1)
+            22 => &mut self.movement_speed,            // minecraft:movement_speed (26.4.1)
+            26 => &mut self.sneaking_speed,            // minecraft:sneaking_speed (26.4.1)
+            27 => &mut self.step_height,               // minecraft:step_height (26.4.1)
+            30 => &mut self.water_movement_efficiency, // minecraft:water_movement_efficiency (26.4.1)
             _ => return,
         };
         target.base = base;
@@ -567,19 +567,29 @@ impl PlayerState {
             if input.jump {
                 self.vel.y = (self.vel.y + 0.08).min(0.18);
             }
-        } else if input.jump && self.on_ground {
+        }
+        let mut jumped_this_tick = false;
+        if !special.in_scaffolding
+            && !special.in_climbable
+            && !self.in_water
+            && !self.in_lava
+            && !(special.in_powder_snow && !input.wearing_leather_boots)
+            && input.jump
+            && self.on_ground
+        {
             let jump_boost = self
                 .effects
                 .jump_boost_amp
                 .map_or(0.0, |amp| 0.1 * (amp as f64 + 1.0));
             let jump_vel = self.attributes.jump_strength() + jump_boost;
             self.vel.y = if on_honey { jump_vel * 0.5 } else { jump_vel };
-            if input.sprint && !self.sneaking {
+            if input.sprint && input.forward > 0.1 && !self.sneaking {
                 // Vanilla sprint-jump adds +0.2 blocks/tick along facing direction.
                 self.vel.x += fwd_x * 0.2;
                 self.vel.z += fwd_z * 0.2;
             }
             self.on_ground = false;
+            jumped_this_tick = true;
         }
 
         // N13 (v182): Honey block wall-sliding caps downward speed at -0.05
@@ -776,8 +786,9 @@ impl PlayerState {
                     self.vel.y = -0.078;
                 }
             }
-            // N15 (v184): Exact ground horizontal friction = block_slipperiness * 0.91
-            let horiz_drag = if self.on_ground {
+            // N15 (v184): Exact Vanilla `LivingEntity::travel` friction uses pre-move ground state
+            // (`was_on_ground`), so the jump tick applies ground friction (0.546) rather than air drag (0.91).
+            let horiz_drag = if self.on_ground || jumped_this_tick {
                 let ground_name = registry
                     .get(world.get_block(
                         self.pos.x.floor() as i32,
@@ -979,12 +990,117 @@ pub fn raycast_block(
     let mut dist = 0.0;
 
     while dist <= max_distance {
-        if registry.is_solid(world.get_block(x, y, z)) {
-            return Some(RaycastHit {
-                block: [x, y, z],
-                place_pos: [x + normal[0], y + normal[1], z + normal[2]],
-                normal,
-            });
+        let blk = world.get_block(x, y, z);
+        let is_selectable = if blk == rc_world::BlockStateId::AIR {
+            false
+        } else {
+            let props = registry.get(blk);
+            if props.solid {
+                true
+            } else if props.is_water || props.fluid_level.is_some() {
+                false
+            } else {
+                !matches!(
+                    props.name.as_ref(),
+                    "air" | "cave_air" | "void_air" | "water" | "lava" | "bubble_column"
+                )
+            }
+        };
+        if is_selectable {
+            let props = registry.get(blk);
+            if props.shape == rc_world::BlockShape::FullCube {
+                return Some(RaycastHit {
+                    block: [x, y, z],
+                    place_pos: [x + normal[0], y + normal[1], z + normal[2]],
+                    normal,
+                });
+            }
+            // Sub-block VoxelShape ray-AABB intersection for slabs, stairs, fences, chests, flora, torches
+            let mut boxes = rc_world::SmallBoxes::new();
+            rc_world::query_block_collision_boxes(world, registry, x, y, z, &mut boxes);
+            if boxes.is_empty() {
+                let fallback_box = match props.shape {
+                    rc_world::BlockShape::Torch => rc_world::Aabb::from_block_local(
+                        x,
+                        y,
+                        z,
+                        [0.375, 0.0, 0.375],
+                        [0.625, 0.625, 0.625],
+                    ),
+                    rc_world::BlockShape::RedstoneWire => {
+                        rc_world::Aabb::from_block_local(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.0625, 1.0])
+                    }
+                    _ => rc_world::Aabb::from_block_local(
+                        x,
+                        y,
+                        z,
+                        [0.125, 0.0, 0.125],
+                        [0.875, 0.8125, 0.875],
+                    ),
+                };
+                boxes.push(fallback_box);
+            }
+            let mut best_t = f64::INFINITY;
+            let mut best_normal = normal;
+            for b in boxes.as_slice() {
+                let min_x = b.min[0];
+                let max_x = b.max[0];
+                let min_y = b.min[1];
+                let max_y = b.max[1];
+                let min_z = b.min[2];
+                let max_z = b.max[2];
+                let (tx0, tx1, nx) = if dx.abs() < 1e-12 {
+                    if origin.x < min_x || origin.x > max_x {
+                        continue;
+                    }
+                    (f64::NEG_INFINITY, f64::INFINITY, 0)
+                } else {
+                    let t1 = (min_x - origin.x) / dx;
+                    let t2 = (max_x - origin.x) / dx;
+                    if t1 <= t2 { (t1, t2, -1) } else { (t2, t1, 1) }
+                };
+                let (ty0, ty1, ny) = if dy.abs() < 1e-12 {
+                    if origin.y < min_y || origin.y > max_y {
+                        continue;
+                    }
+                    (f64::NEG_INFINITY, f64::INFINITY, 0)
+                } else {
+                    let t1 = (min_y - origin.y) / dy;
+                    let t2 = (max_y - origin.y) / dy;
+                    if t1 <= t2 { (t1, t2, -1) } else { (t2, t1, 1) }
+                };
+                let (tz0, tz1, nz) = if dz.abs() < 1e-12 {
+                    if origin.z < min_z || origin.z > max_z {
+                        continue;
+                    }
+                    (f64::NEG_INFINITY, f64::INFINITY, 0)
+                } else {
+                    let t1 = (min_z - origin.z) / dz;
+                    let t2 = (max_z - origin.z) / dz;
+                    if t1 <= t2 { (t1, t2, -1) } else { (t2, t1, 1) }
+                };
+                let t_enter = tx0.max(ty0).max(tz0);
+                let t_exit = tx1.min(ty1).min(tz1);
+                if t_exit >= t_enter.max(0.0) && t_enter <= max_distance && t_enter < best_t {
+                    best_t = t_enter.max(0.0);
+                    best_normal = if tx0 >= ty0 && tx0 >= tz0 && nx != 0 {
+                        [nx, 0, 0]
+                    } else if ty0 >= tz0 && ny != 0 {
+                        [0, ny, 0]
+                    } else if nz != 0 {
+                        [0, 0, nz]
+                    } else {
+                        normal
+                    };
+                }
+            }
+            if best_t.is_finite() {
+                return Some(RaycastHit {
+                    block: [x, y, z],
+                    place_pos: [x + best_normal[0], y + best_normal[1], z + best_normal[2]],
+                    normal: best_normal,
+                });
+            }
         }
 
         if t_max_x < t_max_y {

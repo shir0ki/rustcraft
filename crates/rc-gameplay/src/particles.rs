@@ -3,11 +3,6 @@
 //! melee critical hit sparkles, mob death puffs, and enchanting table glyphs.
 
 use glam::Vec3;
-use rc_data::blocks::{
-    BRICKS, CHEST, COAL_ORE, COBBLESTONE, CRAFTING_TABLE, DIAMOND_ORE, DIRT, FURNACE, GLASS,
-    GLOWSTONE, GOLD_ORE, GRASS, IRON_ORE, OAK_LEAVES, OAK_LOG, OAK_PLANKS, OAK_SLAB, POPPY, SAND,
-    STONE, TALL_GRASS, TORCH,
-};
 use rc_world::BlockStateId;
 
 /// W46: Vanilla particle sprite binding (mapped via `assets/minecraft/particles/*.json`).
@@ -158,53 +153,6 @@ pub struct ParticleStore {
     /// Reusable per-tick scratch buffers to eliminate temporary Vec allocations.
     land_splashes_buf: Vec<Vec3>,
     trail_spawns_buf: Vec<(Vec3, [f32; 3])>,
-}
-
-/// W47: Map Java `26.4.1 (Protocol 779)` `minecraft:particle_type` VarInt IDs to canonical particle names.
-pub fn particle_name_from_protocol_id(id: i32) -> &'static str {
-    match id {
-        0 => "angry_villager",
-        1 => "block",
-        2 => "block_marker",
-        3 => "bubble",
-        4 => "cloud",
-        5 => "crit",
-        6 => "damage_indicator",
-        8 => "dripping_lava",
-        10 => "dripping_water",
-        15 => "dust",
-        20 => "enchanted_hit",
-        21 => "entity_effect",
-        22 => "explosion_emitter",
-        23 => "explosion",
-        24 => "gust",
-        25 => "small_gust",
-        26 => "gust_emitter_large",
-        27 => "gust_emitter_small",
-        28 => "sonic_boom",
-        29 => "falling_dust",
-        31 => "flame",
-        36 => "happy_villager",
-        37 => "heart",
-        48 => "item",
-        52 => "large_smoke",
-        55 => "note",
-        56 => "poof",
-        57 => "portal",
-        59 => "rain",
-        60 => "smoke",
-        62 => "enchant",
-        64 => "splash",
-        67 => "sweep_attack",
-        74 => "bubble_pop",
-        80 => "campfire_cosy_smoke",
-        82 => "crimson_spore",
-        83 => "warped_spore",
-        86 => "ash",
-        109 => "dust_pillar",
-        110 => "block_crumble",
-        _ => "smoke",
-    }
 }
 
 impl ParticleStore {
@@ -476,14 +424,14 @@ impl ParticleStore {
     pub fn spawn_block_break_textured(
         &mut self,
         block_pos: [i32; 3],
-        block: BlockStateId,
+        _block: BlockStateId,
         tex_id: Option<u32>,
         tint: [f32; 3],
     ) {
-        let base_col = if tex_id.is_some() {
+        let base_col = if tex_id.is_some() || tint != [1.0, 1.0, 1.0] {
             tint
         } else {
-            block_particle_color(block)
+            [0.65, 0.65, 0.65]
         };
         let center = Vec3::new(
             block_pos[0] as f32 + 0.5,
@@ -534,14 +482,14 @@ impl ParticleStore {
     pub fn spawn_mining_chip_textured(
         &mut self,
         block_pos: [i32; 3],
-        block: BlockStateId,
+        _block: BlockStateId,
         tex_id: Option<u32>,
         tint: [f32; 3],
     ) {
-        let base_col = if tex_id.is_some() {
+        let base_col = if tex_id.is_some() || tint != [1.0, 1.0, 1.0] {
             tint
         } else {
-            block_particle_color(block)
+            [0.65, 0.65, 0.65]
         };
         let center = Vec3::new(
             block_pos[0] as f32 + 0.5,
@@ -1750,22 +1698,4 @@ impl Particle {
     }
 }
 
-fn block_particle_color(block: BlockStateId) -> [f32; 3] {
-    match block {
-        STONE | COBBLESTONE | FURNACE => [0.52, 0.54, 0.56],
-        DIRT => [0.49, 0.34, 0.22],
-        GRASS | TALL_GRASS => [0.36, 0.68, 0.28],
-        SAND => [0.85, 0.78, 0.52],
-        OAK_LOG | OAK_PLANKS | OAK_SLAB | CRAFTING_TABLE | CHEST => [0.58, 0.44, 0.26],
-        OAK_LEAVES => [0.28, 0.60, 0.24],
-        GLASS => [0.82, 0.92, 0.98],
-        COAL_ORE => [0.26, 0.28, 0.30],
-        IRON_ORE => [0.68, 0.56, 0.48],
-        GOLD_ORE => [0.90, 0.76, 0.28],
-        DIAMOND_ORE => [0.35, 0.88, 0.90],
-        BRICKS => [0.62, 0.36, 0.28],
-        TORCH | GLOWSTONE => [0.98, 0.82, 0.38],
-        POPPY => [0.86, 0.20, 0.20],
-        _ => [0.65, 0.65, 0.65],
-    }
-}
+

@@ -48,10 +48,10 @@ struct MeshJob {
 
 /// Upper bound on pending queued jobs before normal-priority backpressure kicks in.
 /// Urgent player block-edit jobs always bypass this cap.
-const MAX_PENDING_JOBS: usize = 4096;
+const MAX_PENDING_JOBS: usize = 32_768;
 
-/// Upper bound on completed meshes buffered for the main thread before dropping low-priority results.
-const MAX_COMPLETED_QUEUE: usize = 512;
+/// Upper bound on completed meshes buffered for the main thread (never drops valid sections).
+const MAX_COMPLETED_QUEUE: usize = 32_768;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct HeapEntry {
@@ -592,8 +592,21 @@ fn worker_loop(
         if should_push {
             if let Ok(mesh) = mesh_res {
                 let mut done = completed.lock().unwrap_or_else(|e| e.into_inner());
-                if done.len() < MAX_COMPLETED_QUEUE || job.priority == MeshPriority::Urgent {
-                    done.push_back((section_pos, mesh));
+                // Coalesce duplicate entries for the same section so stale meshes are replaced in place
+                // and `completed` remains strictly bounded by `MAX_COMPLETED_QUEUE`.
+                if let Some(existing) = done.iter_mut().find(|(sp, _)| *sp == section_pos) {
+                    existing.1 = mesh;
+                } else {
+                    while done.len() >= MAX_COMPLETED_QUEUE {
+                        if job.priority == MeshPriority::Urgent {
+                            done.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if done.len() < MAX_COMPLETED_QUEUE {
+                        done.push_back((section_pos, mesh));
+                    }
                 }
             }
         }

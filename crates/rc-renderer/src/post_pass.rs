@@ -10,7 +10,7 @@ use super::types::{
 };
 use super::{GpuRenderer, HDR_FORMAT};
 
-pub(super) fn hash_shader_sources(
+pub fn hash_shader_sources(
     world_wgsl: &str,
     post_wgsl: &str,
     extra_passes: &[(String, std::borrow::Cow<'_, str>)],

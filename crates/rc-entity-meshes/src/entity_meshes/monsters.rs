@@ -33,9 +33,15 @@ pub(super) fn append_monster(
         let ox_stage = ent.variant_id.clamp(0, 3) as usize;
         let ox_keys: [&str; 4] = [
             "entity/copper_golem/copper_golem",
-            "entity/copper_golem/exposed_copper_golem",
-            "entity/copper_golem/weathered_copper_golem",
-            "entity/copper_golem/oxidized_copper_golem",
+            "entity/copper_golem/copper_golem_exposed",
+            "entity/copper_golem/copper_golem_weathered",
+            "entity/copper_golem/copper_golem_oxidized",
+        ];
+        let ox_eye_keys: [&str; 4] = [
+            "entity/copper_golem/copper_golem_eyes",
+            "entity/copper_golem/copper_golem_eyes_exposed",
+            "entity/copper_golem/copper_golem_eyes_weathered",
+            "entity/copper_golem/copper_golem_eyes_oxidized",
         ];
         let ox_tints: [[f32; 3]; 4] = [
             [1.0, 1.0, 1.0],
@@ -82,14 +88,10 @@ pub(super) fn append_monster(
             &quads,
             tint,
             entity_atlas,
-            &[ox_keys[ox_stage], "entity/copper_golem/copper_golem"],
-            18,
+            &[ox_keys[ox_stage]],
         );
         // Emissive eyes overlay if present in atlas
-        let eye_keys = [
-            "entity/copper_golem/copper_golem_eyes",
-            "entity/copper_golem/exposed_copper_golem_eyes",
-        ];
+        let eye_keys = [ox_eye_keys[ox_stage]];
         if entity_atlas
             .and_then(|a| a.resolve_any(&eye_keys))
             .is_some()
@@ -104,7 +106,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &eye_keys,
                 5,
-                18,
             );
         }
         return true;
@@ -424,7 +425,6 @@ pub(super) fn append_monster(
             white_tint,
             entity_atlas,
             &["entity/iron_golem/iron_golem"],
-            18,
         );
         // 3-stage crackiness overlay (`iron_golem_crackiness_low` / `_medium` / `_high`)
         // Exact Vanilla `IronGolem.Crackiness` thresholds from health ratio (max HP = 100.0).
@@ -463,7 +463,6 @@ pub(super) fn append_monster(
                     white_tint,
                     entity_atlas,
                     &[crack_key],
-                    18,
                 );
             }
         }
@@ -532,8 +531,8 @@ pub(super) fn append_monster(
     if archetype == EntityArchetype::Phantom {
         let white_tint = tint_hurt([1.0, 1.0, 1.0], hurt);
         let body_fb = tint_hurt([0.24, 0.30, 0.52], hurt);
-        let keys = ["entity/phantom"];
-        let eye_keys = ["entity/phantom_eyes"];
+        let keys = ["entity/phantom/phantom"];
+        let eye_keys = ["entity/phantom/phantom_eyes"];
         let flap1 = (ent.walk_phase * 4.5).sin() * 0.42;
         let flap2 = (ent.walk_phase * 4.5 - 0.55).sin() * 0.52;
         let tail_pitch = (ent.walk_phase * 4.5).cos() * 0.18;
@@ -722,7 +721,6 @@ pub(super) fn append_monster(
             white_tint,
             entity_atlas,
             &["entity/illager/ravager"],
-            18,
         );
         return true;
     }
@@ -774,7 +772,6 @@ pub(super) fn append_monster(
             white_tint,
             entity_atlas,
             &["entity/enderman/enderman"],
-            17,
         );
         // Fullbright glowing purple eyes (`entity/enderman/enderman_eyes.png`)
         let eye_rig = rig.inflated_outer_layer(0.08);
@@ -796,7 +793,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &["entity/enderman/enderman_eyes"],
                 5,
-                17,
             );
         }
         // Carried block between both hands when carrying
@@ -841,9 +837,8 @@ pub(super) fn append_monster(
             &quads,
             white_tint,
             entity_atlas,
-            &["entity/blaze"],
+            &["entity/blaze/blaze"],
             5, // Fullbright burning emissive
-            15,
         );
         return true;
     }
@@ -882,22 +877,21 @@ pub(super) fn append_monster(
             white_tint,
             entity_atlas,
             keys,
-            12,
         );
         return true;
     }
 
     // 1.8 Guardian / Elder Guardian
     if archetype == EntityArchetype::Guardian {
-        // W29: Guardian / Elder Guardian (`guardian.png` / `guardian_elder.png`, 12 retractable spines + 3-seg waving tail + tracking eyeball)
+        // W29: Guardian / Elder Guardian (`entity/guardian/guardian` / `entity/guardian/guardian_elder`)
         let white_tint = tint_hurt([1.0, 1.0, 1.0], hurt);
         let teal_fb = tint_hurt([0.36, 0.62, 0.56], hurt);
-        let is_elder = ent.entity_type == 41;
+        let is_elder = ent.entity_kind == crate::types::EntityKind::ElderGuardian;
         let s = if is_elder { 2.35_f32 } else { 1.0_f32 };
         let keys: &[&str] = if is_elder {
-            &["entity/guardian_elder", "entity/guardian"]
+            &["entity/guardian/guardian_elder"]
         } else {
-            &["entity/guardian"]
+            &["entity/guardian/guardian"]
         };
         let cy = 0.50 * s;
         // Main cuboid head/body (12x12x16)
@@ -1066,7 +1060,7 @@ pub(super) fn append_monster(
         EntityArchetype::SulfurCube | EntityArchetype::Slime
     ) {
         let white_tint = tint_hurt([1.0, 1.0, 1.0], hurt);
-        let is_magma = ent.entity_type == 83;
+        let is_magma = ent.entity_kind == crate::types::EntityKind::MagmaCube;
         let is_sulfur = archetype == EntityArchetype::SulfurCube;
         let bounce = (ent.walk_phase * 2.4).sin().abs();
         let size_scale = 1.6_f32;
@@ -1108,7 +1102,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &["entity/slime/magmacube"],
                 5,
-                15,
             );
             append_rig_quads(
                 out,
@@ -1118,7 +1111,6 @@ pub(super) fn append_monster(
                 white_tint,
                 entity_atlas,
                 &["entity/slime/magmacube"],
-                15,
             );
         } else {
             let squash = 1.0 + bounce * 0.16 * amp;
@@ -1145,7 +1137,6 @@ pub(super) fn append_monster(
                 tint,
                 entity_atlas,
                 &["entity/slime/slime"],
-                15,
             );
             append_rig_quads_mode(
                 out,
@@ -1156,7 +1147,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &["entity/slime/slime"],
                 3 | 0x80,
-                15,
             );
         }
         return true;
@@ -1164,7 +1154,7 @@ pub(super) fn append_monster(
 
     // W28: Spider / Cave Spider (64x32 UV head/thorax/abdomen + 8 splayed 45° legs + fullbright red spider_eyes)
     if archetype == EntityArchetype::Spider {
-        let is_cave = ent.entity_type == 22;
+        let is_cave = ent.entity_kind == crate::types::EntityKind::CaveSpider;
         let rig = EntityRig::preset(EntityRigKind::Spider);
         let pose = RigPose {
             head_yaw_rad: ent.head_yaw,
@@ -1194,10 +1184,9 @@ pub(super) fn append_monster(
             white_tint,
             entity_atlas,
             keys,
-            17,
         );
-        // Fullbright glowing crimson eyes (`entity/spider_eyes.png`) shining in pitch-dark caves
-        let eye_keys = ["entity/spider_eyes", "entity/spider/spider_eyes"];
+        // Fullbright glowing crimson eyes (`entity/spider/spider_eyes.png`) shining in pitch-dark caves
+        let eye_keys = ["entity/spider/spider_eyes"];
         if entity_atlas
             .and_then(|a| a.resolve_any(&eye_keys))
             .is_some()
@@ -1217,7 +1206,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &eye_keys,
                 5,
-                17,
             );
         }
         return true;
@@ -1269,7 +1257,6 @@ pub(super) fn append_monster(
             entity_atlas,
             &["entity/creeper/creeper"],
             mode,
-            15,
         );
         // Charged Creeper (`DATA_IS_POWERED` index 17 bool) outer rolling electric arc shell (`creeper_armor.png`)
         if ent.mob_bool_flag {
@@ -1287,7 +1274,6 @@ pub(super) fn append_monster(
                 entity_atlas,
                 &armor_keys,
                 7,
-                15,
             );
         }
         return true;

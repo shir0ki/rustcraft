@@ -32,6 +32,12 @@ pub(crate) struct LoadDonePayload {
     pub(crate) spawn_pos: SimVec3,
     pub(crate) atlas: VanillaAtlas,
     pub(crate) panorama: Option<crate::assets::VanillaPanorama>,
+    pub(crate) prepared_world_gpu: Option<rc_renderer::PreparedWorldGpu>,
+    pub(crate) item_registry_names: Vec<String>,
+    pub(crate) attribute_registry_names: Vec<String>,
+    pub(crate) menu_registry_names: Vec<String>,
+    pub(crate) mob_effect_registry_names: Vec<String>,
+    pub(crate) entity_type_registry_names: Vec<String>,
     pub(crate) net: Option<NetBridge>,
     pub(crate) summary: String,
     pub(crate) integrity_report: assets::source::IntegrityReport,
@@ -110,6 +116,19 @@ pub(crate) struct App {
     pub(crate) fade_out_start: Option<Instant>,
     pub(crate) fade_detail: String,
     pub(crate) registry: BlockRegistry,
+    pub(crate) registry_arc: Option<Arc<BlockRegistry>>,
+    pub(crate) last_weather_rebuild: Option<([i32; 3], i32, bool)>,
+    pub(crate) last_mesher_focus_sec: Option<SectionPos>,
+    pub(crate) last_mesher_focus_at: Instant,
+    pub(crate) last_atmo_block: Option<[i32; 3]>,
+    pub(crate) cached_atmo_target: Option<([f32; 3], [f32; 3], [f32; 3], f32)>,
+    #[cfg(feature = "offline-sandbox")]
+    pub(crate) local_server_boot_rx: Option<
+        mpsc::Receiver<(
+            local_server::LocalWorldConfig,
+            Result<(local_server::LocalJavaServer, assets::source::IntegrityReport), String>,
+        )>,
+    >,
     pub(crate) world: World,
     pub(crate) mesh_cache: HashMap<SectionPos, SectionMesh>,
     pub(crate) section_biomes: HashMap<SectionPos, u32>,
@@ -254,6 +273,10 @@ pub(crate) struct App {
     pub(crate) map_store: vanilla_visuals::MapCanvasStore,
     pub(crate) elytra_gliding: bool,
     pub(crate) last_jump_tap_secs: f32,
+    pub(crate) last_forward_tap_secs: f32,
+    pub(crate) double_tap_sprinting: bool,
+    pub(crate) mining_face: u8,
+    pub(crate) death_anim_secs: f32,
     pub(crate) bow_charge_secs: f32,
     pub(crate) crossbow_charge_secs: f32,
     pub(crate) crossbow_charged: renderer::CrossbowProjectile,
@@ -359,6 +382,8 @@ pub(crate) struct App {
     pub(crate) net_tx_pps: f32,
     pub(crate) modern_startup_state: ui::modern_startup::ModernStartupState,
     pub(crate) modern_video_state: ui::modern_video::ModernVideoState,
+    /// Temporary dev-only bypass flag (`dev-offline` && `!release-strict`) for testing without MS OAuth.
+    pub(crate) dev_auth_bypass: bool,
 }
 
 impl App {
@@ -391,7 +416,13 @@ impl App {
             struct BlackboxLogger;
             impl log::Log for BlackboxLogger {
                 fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                    metadata.level() <= log::Level::Info
+                    let target = metadata.target();
+                    let is_ours = target.starts_with("rc_") || target.starts_with("rustcraft");
+                    if is_ours {
+                        metadata.level() <= log::Level::Info
+                    } else {
+                        metadata.level() <= log::Level::Warn
+                    }
                 }
                 fn log(&self, record: &log::Record<'_>) {
                     if !self.enabled(record.metadata()) {
@@ -462,7 +493,6 @@ impl App {
             }
         }
         let asset_download_auto_enabled = assets::source::auto_download_enabled_by_default();
-        let using_placeholder_atlas = false;
         log::info!(
             "[assets] auto_download={}, mirror={}",
             asset_download_auto_enabled,
@@ -481,9 +511,6 @@ impl App {
             audio.sfx_count,
             audio.music_tracks.len()
         );
-        if using_placeholder_atlas {
-            let _ = assets::VanillaAtlas::placeholder_atlas();
-        }
         let init_subtitles = settings.audio.show_subtitles;
         let init_muted_players: HashSet<String> = settings.muted_players.iter().cloned().collect();
         let init_muted_uuids: HashSet<[u8; 16]> = settings.muted_uuids.iter().copied().collect();
@@ -495,6 +522,14 @@ impl App {
             fade_out_start: None,
             fade_detail: String::new(),
             registry: BlockRegistry::bootstrap_vanilla_subset(),
+            registry_arc: None,
+            last_weather_rebuild: None,
+            last_mesher_focus_sec: None,
+            last_mesher_focus_at: Instant::now(),
+            last_atmo_block: None,
+            cached_atmo_target: None,
+            #[cfg(feature = "offline-sandbox")]
+            local_server_boot_rx: None,
             world: World::new(),
             mesh_cache: HashMap::new(),
             section_biomes: HashMap::new(),
@@ -649,6 +684,10 @@ impl App {
             map_store: vanilla_visuals::MapCanvasStore::default(),
             elytra_gliding: false,
             last_jump_tap_secs: -10.0,
+            last_forward_tap_secs: -10.0,
+            double_tap_sprinting: false,
+            mining_face: 1,
+            death_anim_secs: 0.0,
             bow_charge_secs: 0.0,
             crossbow_charge_secs: 0.0,
             crossbow_charged: renderer::CrossbowProjectile::None,
@@ -746,6 +785,7 @@ impl App {
             net_tx_pps: 0.0,
             modern_startup_state: ui::modern_startup::ModernStartupState::default(),
             modern_video_state: ui::modern_video::ModernVideoState::default(),
+            dev_auth_bypass: false,
         }
     }
 
@@ -759,10 +799,16 @@ impl App {
 
     pub(crate) fn is_sprinting(&self) -> bool {
         let forward_held = self.settings.controls.is_action_pressed(0, &self.keys);
+        if !forward_held {
+            return false;
+        }
+        if self.double_tap_sprinting {
+            return true;
+        }
         if self.settings.controls.sprint_toggle {
-            self.sprint_toggled_on && forward_held
+            self.sprint_toggled_on
         } else {
-            self.settings.controls.is_action_pressed(6, &self.keys) && forward_held
+            self.settings.controls.is_action_pressed(6, &self.keys)
         }
     }
 
@@ -793,8 +839,14 @@ impl App {
         }
         if let Some((cnt, item_id)) = self.offhand_slot {
             if cnt > 0 && !self.inventory.catalog.is_empty() {
-                let idx = (item_id.max(0) as usize).min(self.inventory.catalog.len() - 1);
-                if self.inventory.catalog[idx].id == "firework_rocket" {
+                let (cat_idx, resolved) = self.inventory.resolve_protocol_item_id(item_id);
+                let is_fw = resolved.as_deref() == Some("firework_rocket")
+                    || self
+                        .inventory
+                        .catalog
+                        .get(cat_idx)
+                        .is_some_and(|d| d.id == "firework_rocket");
+                if is_fw {
                     return Some(1);
                 }
             }
@@ -803,8 +855,12 @@ impl App {
     }
 
     pub(crate) fn reset_mining(&mut self) {
+        if let Some([bx, by, bz]) = self.mining_target.take() {
+            if let Some(net) = self.net.as_mut() {
+                let _ = net.send_dig_action(1, bx, by, bz, self.mining_face);
+            }
+        }
         self.mining_held = false;
-        self.mining_target = None;
         self.mining_elapsed = 0.0;
         self.mining_duration = 0.0;
     }
@@ -881,6 +937,29 @@ impl App {
         }
     }
 
+    /// Return a cached `Arc<BlockRegistry>` in O(1) for async meshing workers,
+    /// avoiding deep-cloning 26,000+ block states on the render main thread every frame.
+    pub(crate) fn shared_registry(&mut self) -> Arc<BlockRegistry> {
+        if let Some(arc) = &self.registry_arc {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.registry.clone());
+        self.registry_arc = Some(Arc::clone(&arc));
+        arc
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_registry_arc(&mut self) {
+        self.registry_arc = None;
+    }
+
+    #[inline]
+    pub(crate) fn has_verified_license_or_bypass(&self) -> bool {
+        self.active_mojang_session().is_some()
+            || (cfg!(all(feature = "dev-offline", not(feature = "release-strict")))
+                && self.dev_auth_bypass)
+    }
+
     pub(crate) fn active_mojang_session(
         &self,
     ) -> Option<rc_proto::mojang_auth::MojangSessionConfig> {
@@ -946,6 +1025,19 @@ impl App {
         self.inventory.selected_slot =
             (self.inventory.selected_slot as i32 + delta).rem_euclid(9) as usize;
         self.held_label_timer = Instant::now();
+        self.sync_held_slot_to_server();
+    }
+
+    /// Sync active hotbar slot (`0..=8`) to the authoritative server via C2S `SetCarriedItem`
+    /// whenever `selected_slot` diverges from `last_selected_slot`.
+    pub(crate) fn sync_held_slot_to_server(&mut self) {
+        if self.inventory.selected_slot != self.last_selected_slot {
+            self.last_selected_slot = self.inventory.selected_slot;
+            self.equip_progress = 0.0;
+            if let Some(net) = self.net.as_ref() {
+                net.send_held_slot(self.inventory.selected_slot as u16);
+            }
+        }
     }
 
     pub(crate) fn has_active_enchant(&self) -> bool {
@@ -1073,12 +1165,16 @@ impl App {
         let Some((count, item_id)) = self.offhand_slot else {
             return OffhandRenderInfo::default();
         };
-        if count <= 0 {
+        if count <= 0 || self.inventory.catalog.is_empty() {
             return OffhandRenderInfo::default();
         }
-        let cat_idx = (item_id.max(0) as usize) % self.inventory.catalog.len().max(1);
+        let (cat_idx, resolved_name) = self.inventory.resolve_protocol_item_id(item_id);
+        let cat_idx = cat_idx.min(self.inventory.catalog.len() - 1);
         let def = &self.inventory.catalog[cat_idx];
-        let name_low = def.name.to_ascii_lowercase();
+        let name_low = resolved_name
+            .as_deref()
+            .unwrap_or(def.name)
+            .to_ascii_lowercase();
         let is_shield = name_low.contains("shield");
         let is_tool = def.is_tool_shape || name_low.contains("torch");
         OffhandRenderInfo {

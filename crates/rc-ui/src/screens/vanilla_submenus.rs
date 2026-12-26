@@ -1206,6 +1206,28 @@ pub fn append_realms_screen(
         UiAction::RefreshRealms,
     );
 
+    if cfg!(all(feature = "dev-offline", not(feature = "release-strict"))) {
+        let bypass_y0 = -0.69;
+        let bypass_w = 200.0 * px;
+        super::push_vanilla_button_9slice(
+            theme,
+            bg_out,
+            tex_out,
+            top_out,
+            &mut hitboxes,
+            -bypass_w * 0.5,
+            bypass_y0,
+            bypass_w * 0.5,
+            bypass_y0 + bh,
+            "跳过正版登录（临时开发绕过）",
+            ButtonStyle::Normal,
+            safe_aspect,
+            is_hov(-bypass_w * 0.5, bypass_y0, bypass_w * 0.5, bypass_y0 + bh),
+            hud_sprites,
+            UiAction::BypassMicrosoftLogin,
+        );
+    }
+
     let done_w = 200.0 * px;
     let done_y0 = -0.80;
     super::push_vanilla_button_9slice(

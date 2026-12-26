@@ -11,17 +11,36 @@ pub mod worker;
 
 pub use engine::SoundEngine;
 pub use registry::{
-    MusicContext, SoundEvent, extract_vanilla_assets_to, note_block_instrument_from_block_below,
-    sound_category_from_proto,
+    MusicContext, SoundEvent, extract_vanilla_assets_to, jukebox_disc_by_name,
+    note_block_instrument_from_block_below, sound_category_from_proto,
 };
 pub use settings::{AudioSettings, SoundCategory};
 
 #[cfg(test)]
 mod n40_audio_tests {
     use super::dsp::{linear_attenuation, step_fade_in_progress, step_fade_out_progress};
-    use super::registry::{jukebox_disc_by_id, note_block_instrument_event, note_block_pitch};
+    use super::registry::{
+        jukebox_disc_by_name, note_block_instrument_event, note_block_pitch,
+    };
     use super::worker::AudioCmd;
     use std::sync::mpsc::{self, TrySendError};
+
+    #[test]
+    fn jukebox_disc_resolves_by_canonical_registry_name() {
+        assert_eq!(
+            jukebox_disc_by_name("minecraft:pigstep").map(|d| d.sound_event),
+            Some("minecraft:music_disc.pigstep")
+        );
+        assert_eq!(
+            jukebox_disc_by_name("creator_music_box").map(|d| d.sound_event),
+            Some("minecraft:music_disc.creator_music_box")
+        );
+        assert_eq!(
+            jukebox_disc_by_name("minecraft:music_disc.lava_chicken").map(|d| d.display_name),
+            Some("Hyper Potions - Lava Chicken")
+        );
+        assert!(jukebox_disc_by_name("minecraft:nonexistent_disc").is_none());
+    }
 
     #[test]
     fn note_block_semitone_curve_and_16_instruments() {
@@ -61,11 +80,11 @@ mod n40_audio_tests {
             (linear_attenuation([0.0, 0.0, 0.0], [5000.0, 0.0, 0.0], 16.0, true) - 1.0).abs()
                 < 1e-6
         );
-        // Jukebox discs (Java 1.21+ / 26.4.1 LevelEvent 1010 uses 0-based jukebox_song registry ID)
-        assert!(jukebox_disc_by_id(-1).is_none());
-        let d13 = jukebox_disc_by_id(0).expect("disc 13");
+        // Jukebox discs resolve strictly by canonical `minecraft:jukebox_song` name
+        assert!(jukebox_disc_by_name("minecraft:nonexistent").is_none());
+        let d13 = jukebox_disc_by_name("minecraft:13").expect("disc 13");
         assert_eq!(d13.sound_event, "minecraft:music_disc.13");
-        let pigstep = jukebox_disc_by_id(12).expect("pigstep");
+        let pigstep = jukebox_disc_by_name("minecraft:pigstep").expect("pigstep");
         assert_eq!(pigstep.sound_event, "minecraft:music_disc.pigstep");
     }
 

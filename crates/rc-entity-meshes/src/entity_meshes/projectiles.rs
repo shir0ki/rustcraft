@@ -18,18 +18,19 @@ pub(super) fn append_projectile_entity(
         (ent.vel_y * 0.05).clamp(-1.0, 1.0),
         ent.yaw.cos(),
     );
-    let kind = match ent.entity_type {
-        127 => rc_gameplay::projectiles::ProjectileKind::SpectralArrow,
-        140 => rc_gameplay::projectiles::ProjectileKind::Trident,
-        45 => rc_gameplay::projectiles::ProjectileKind::EnderPearl,
-        49 => rc_gameplay::projectiles::ProjectileKind::EyeOfEnder,
-        125 => rc_gameplay::projectiles::ProjectileKind::Snowball,
-        38 => rc_gameplay::projectiles::ProjectileKind::Egg,
-        108 => rc_gameplay::projectiles::ProjectileKind::Potion,
-        53 => rc_gameplay::projectiles::ProjectileKind::Fireball,
-        123 => rc_gameplay::projectiles::ProjectileKind::SmallFireball,
-        149 => rc_gameplay::projectiles::ProjectileKind::WindCharge,
-        54 => rc_gameplay::projectiles::ProjectileKind::FishingBobber,
+    use crate::types::EntityKind;
+    let kind = match ent.entity_kind {
+        EntityKind::SpectralArrow => rc_gameplay::projectiles::ProjectileKind::SpectralArrow,
+        EntityKind::Trident => rc_gameplay::projectiles::ProjectileKind::Trident,
+        EntityKind::EnderPearl => rc_gameplay::projectiles::ProjectileKind::EnderPearl,
+        EntityKind::EyeOfEnder => rc_gameplay::projectiles::ProjectileKind::EyeOfEnder,
+        EntityKind::Snowball => rc_gameplay::projectiles::ProjectileKind::Snowball,
+        EntityKind::Egg => rc_gameplay::projectiles::ProjectileKind::Egg,
+        EntityKind::Potion => rc_gameplay::projectiles::ProjectileKind::Potion,
+        EntityKind::Fireball => rc_gameplay::projectiles::ProjectileKind::Fireball,
+        EntityKind::SmallFireball => rc_gameplay::projectiles::ProjectileKind::SmallFireball,
+        EntityKind::WindCharge => rc_gameplay::projectiles::ProjectileKind::WindCharge,
+        EntityKind::FishingBobber => rc_gameplay::projectiles::ProjectileKind::FishingBobber,
         _ => rc_gameplay::projectiles::ProjectileKind::Arrow,
     };
     append_arrow(
@@ -186,7 +187,7 @@ pub fn append_arrow(
         ProjectileKind::Arrow | ProjectileKind::SpectralArrow => {
             let is_spectral = arrow.kind == ProjectileKind::SpectralArrow;
             let key = if is_spectral {
-                "entity/projectiles/spectral_arrow"
+                "entity/projectiles/arrow_spectral"
             } else {
                 "entity/projectiles/arrow"
             };
@@ -275,7 +276,7 @@ pub fn append_arrow(
             );
         }
         ProjectileKind::Trident => {
-            let rect = entity_atlas.and_then(|a| a.uv_rect("entity/trident"));
+            let rect = entity_atlas.and_then(|a| a.uv_rect("entity/trident/trident"));
             let (uvs, mode, col) = if let Some([u0, v0, u1, v1]) = rect {
                 ([[u0, v0, u1, v1]; 6], 3u32 | 0x10u32, [1.0; 3])
             } else {

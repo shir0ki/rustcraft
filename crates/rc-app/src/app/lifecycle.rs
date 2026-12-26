@@ -307,6 +307,12 @@ impl App {
                     spawn_pos: SimVec3::new(0.0, 64.0, 0.0),
                     atlas,
                     panorama: None,
+                    prepared_world_gpu: None,
+                    item_registry_names: Vec::new(),
+                    attribute_registry_names: Vec::new(),
+                    menu_registry_names: Vec::new(),
+                    mob_effect_registry_names: Vec::new(),
+                    entity_type_registry_names: Vec::new(),
                     net: None,
                     summary,
                     integrity_report,
@@ -338,11 +344,31 @@ impl App {
             .config_path
             .with_file_name("rustcraft_auth_session.json");
         self.auth_worker.start_silent_refresh_on_boot(auth_store);
-        let has_verified_license = self.active_mojang_session().is_some();
+        let has_verified_license = self.has_verified_license_or_bypass();
+        let gpu_init_ctx = self.renderer.as_ref().map(|r| r.world_init_context());
+        let init_shader_opts = self
+            .settings
+            .shader_option_values(self.shaders.active().id());
+        let init_world_wgsl = self
+            .shaders
+            .active()
+            .world_wgsl_with_options(&init_shader_opts)
+            .into_owned();
+        let init_post_wgsl = self
+            .shaders
+            .active()
+            .post_wgsl_with_options(&init_shader_opts)
+            .into_owned();
+        let init_shader_hash = rc_renderer::hash_shader_sources(
+            &init_world_wgsl,
+            &init_post_wgsl,
+            &self.shaders.active().extra_post_passes(&init_shader_opts),
+        );
 
         std::thread::Builder::new()
             .name("rc-loader".to_owned())
             .spawn(move || {
+                let t_loader_start = Instant::now();
                 let send = |progress: f32, stage: &str, detail: String| {
                     let _ = tx.send(LoadMsg::Progress {
                         progress,
@@ -433,6 +459,7 @@ impl App {
                         let _ = i18n::overlay_from_zip(&jar_lang_path);
                     }
                 }
+                let t_atlas = Instant::now();
                 let atlas = load_vanilla_atlas_with_progress(
                     launch.jar_override.as_deref(),
                     |done, total| {
@@ -453,7 +480,7 @@ impl App {
                     atlas.total_tiles, atlas.width, atlas.height
                 );
                 log::info!(
-                    "[assets] loaded {} block + {} item textures ({} tiles, {}x{}, {:.1} MB), panorama={} from {}",
+                    "[assets] loaded {} block + {} item textures ({} tiles, {}x{}, {:.1} MB), panorama={} from {} (took {:.0}ms)",
                     atlas.block_count,
                     atlas.item_count,
                     atlas.total_tiles,
@@ -465,7 +492,77 @@ impl App {
                         .source_jar
                         .as_ref()
                         .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "none".to_owned())
+                        .unwrap_or_else(|| "none".to_owned()),
+                    t_atlas.elapsed().as_secs_f32() * 1000.0
+                );
+
+                let t_blocks = Instant::now();
+                let ensured_blocks = {
+                    let need_reports = !assets_root.join("blocks.json").is_file()
+                        || !assets_root.join("registries.json").is_file();
+                    if need_reports {
+                        send(
+                            0.89,
+                            "GENERATING BLOCK REGISTRY",
+                            "正在从服务端提取原版 26.4.1 方块与物品注册表 (仅首次)...".to_owned(),
+                        );
+                    }
+                    assets::source::ensure_vanilla_blocks_json(&assets_root)
+                };
+                let resolved_blocks_json = platform::discover_blocks_json(
+                    launch.blocks_json_override.as_deref(),
+                )
+                .or(ensured_blocks);
+                let item_registry_names =
+                    assets::source::load_vanilla_registry_table(&assets_root, "minecraft:item");
+                let attribute_registry_names = assets::source::load_vanilla_registry_table(
+                    &assets_root,
+                    "minecraft:attribute",
+                );
+                let menu_registry_names =
+                    assets::source::load_vanilla_registry_table(&assets_root, "minecraft:menu");
+                let mob_effect_registry_names = assets::source::load_vanilla_registry_table(
+                    &assets_root,
+                    "minecraft:mob_effect",
+                );
+                let entity_type_registry_names = assets::source::load_vanilla_registry_table(
+                    &assets_root,
+                    "minecraft:entity_type",
+                );
+                log::info!(
+                    "[loader] blocks.json & registries.json resolved in {:.0}ms -> items={}, attributes={}, menus={}, effects={}, entities={}",
+                    t_blocks.elapsed().as_secs_f32() * 1000.0,
+                    item_registry_names.len(),
+                    attribute_registry_names.len(),
+                    menu_registry_names.len(),
+                    mob_effect_registry_names.len(),
+                    entity_type_registry_names.len()
+                );
+
+                let t_reg = Instant::now();
+                let registry = load_registry_for_network(resolved_blocks_json.as_deref(), &atlas);
+                log::info!(
+                    "[loader] block registry built in {:.0}ms",
+                    t_reg.elapsed().as_secs_f32() * 1000.0
+                );
+
+                send(
+                    0.92,
+                    "INIT GPU PIPELINES",
+                    "正在后台编译着色器管线与上传材质图集...".to_owned(),
+                );
+                let prepared_world_gpu = gpu_init_ctx.as_ref().map(|ctx| {
+                    GpuRenderer::build_world_gpu_offthread(
+                        ctx,
+                        &atlas,
+                        &init_world_wgsl,
+                        &init_post_wgsl,
+                        init_shader_hash,
+                    )
+                });
+                log::info!(
+                    "[loader] background startup pipeline finished in {:.0}ms total",
+                    t_loader_start.elapsed().as_secs_f32() * 1000.0
                 );
 
                 if let LaunchMode::Connect {
@@ -475,11 +572,7 @@ impl App {
                     protocol_version,
                 } = launch.mode
                 {
-                    let registry = load_registry_for_network(
-                        launch.blocks_json_override.as_deref(),
-                        &atlas,
-                    );
-                    send(0.90, "CONNECTING SERVER", format!("{host}:{port}"));
+                    send(0.96, "CONNECTING SERVER", format!("{host}:{port}"));
                     let net = NetBridge::spawn(
                         host,
                         port,
@@ -494,9 +587,15 @@ impl App {
                         spawn_pos: SimVec3::new(0.0, 64.0, 0.0),
                         atlas,
                         panorama,
+                        prepared_world_gpu,
+                        item_registry_names,
+                        attribute_registry_names,
+                        menu_registry_names,
+                        mob_effect_registry_names,
+                        entity_type_registry_names,
                         net: Some(net),
                         summary: atlas_summary,
-                                    integrity_report,
+                        integrity_report,
                         assets_updated,
                     })));
                     return;
@@ -504,11 +603,7 @@ impl App {
 
                 // Pure Vanilla entry: ZERO built-in mini/demo world!
                 // Opens Main Menu directly with official Mojang panorama; worlds are created & run by local Java server.
-                let registry = load_registry_for_network(
-                    launch.blocks_json_override.as_deref(),
-                    &atlas,
-                );
-                send(0.92, "INIT GPU PIPELINES", atlas_summary.clone());
+                send(0.98, "READY", atlas_summary.clone());
                 let _ = tx.send(LoadMsg::Done(Box::new(LoadDonePayload {
                     registry,
                     world: World::new(),
@@ -516,9 +611,15 @@ impl App {
                     spawn_pos: SimVec3::new(0.0, 64.0, 0.0),
                     atlas,
                     panorama,
+                    prepared_world_gpu,
+                    item_registry_names,
+                    attribute_registry_names,
+                    menu_registry_names,
+                    mob_effect_registry_names,
+                    entity_type_registry_names,
                     net: None,
                     summary: atlas_summary,
-                            integrity_report,
+                    integrity_report,
                     assets_updated,
                 })));
             })
@@ -540,53 +641,50 @@ impl App {
     }
 
     /// Verify unified `assets/` file integrity and launch a Singleplayer world bound directly
-    /// to the local Java Minecraft server backend (`assets/server/server.jar`).
+    /// to the local Java Minecraft server backend (`assets/server/server.jar`) on a background thread
+    /// so clicking "Play World" never freezes the UI main thread.
     #[cfg(feature = "offline-sandbox")]
     pub(crate) fn launch_local_java_world(&mut self, world_cfg: local_server::LocalWorldConfig) {
         self.stop_local_singleplayer_backend();
+        self.local_server_boot_rx = None;
         self.local_server_bind_retries = 0;
-        self.integrity_report = assets::source::verify_game_assets_integrity(&self.assets_root);
-        log::info!("[integrity] {}", self.integrity_report.summary_line());
+        self.pending_local_world_cfg = Some(world_cfg.clone());
+        self.world = World::new();
+        self.mesh_cache.clear();
+        self.pending_bulk_net.clear();
+        self.net_pkt_prev = (0, 0);
+        self.net_rx_pps = 0.0;
+        self.net_tx_pps = 0.0;
+        self.section_biomes.clear();
+        self.atmosphere_initialized = false;
+        self.last_atmo_block = None;
+        self.cached_atmo_target = None;
+        self.screen = ScreenState::ConnectingLocalServer;
+        self.set_cursor_grab(false);
 
-        match local_server::LocalJavaServer::start_world_with_view_distance(
-            &self.assets_root,
-            &world_cfg,
-            self.settings.video.render_distance as u32,
-        ) {
-            Ok((srv, report)) => {
-                let host = srv.host.clone();
-                let port = srv.port;
-                self.integrity_report = report;
-                self.local_server = Some(srv);
-                self.pending_local_connect = Some((host.clone(), port, Instant::now()));
-                self.pending_local_world_cfg = Some(world_cfg.clone());
-                self.world = World::new();
-                self.mesh_cache.clear();
-                self.pending_bulk_net.clear();
-                self.net_pkt_prev = (0, 0);
-                self.net_rx_pps = 0.0;
-                self.net_tx_pps = 0.0;
-                self.section_biomes.clear();
-                self.atmosphere_initialized = false;
-                self.screen = ScreenState::ConnectingLocalServer;
-                self.set_cursor_grab(false);
-                let msg = format!(
-                    "正在启动本地 Java 服务端 ({host}:{port}) -> 世界: {}",
-                    world_cfg.display_name
+        let assets_root = self.assets_root.clone();
+        let render_dist = self.settings.video.render_distance as u32;
+        let cfg_for_thread = world_cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.local_server_boot_rx = Some(rx);
+        let msg = format!("正在启动本地 Java 服务端 -> 世界: {}", world_cfg.display_name);
+        self.set_toast(msg.clone());
+        self.push_chat(msg);
+
+        let _ = std::thread::Builder::new()
+            .name("rc-local-server-boot".to_owned())
+            .spawn(move || {
+                let res = local_server::LocalJavaServer::start_world_with_view_distance(
+                    &assets_root,
+                    &cfg_for_thread,
+                    render_dist,
                 );
-                self.set_toast(msg.clone());
-                self.push_chat(msg);
-            }
-            Err(err) => {
-                log::warn!(
-                    "[local-server] external Java server unavailable ({err}); launching built-in local voxel world"
-                );
-                self.launch_builtin_local_world(&world_cfg);
-            }
-        }
+                let _ = tx.send((cfg_for_thread, res));
+            });
     }
 
     #[cfg(feature = "offline-sandbox")]
+    #[allow(dead_code)]
     pub(crate) fn launch_builtin_local_world(
         &mut self,
         world_cfg: &local_server::LocalWorldConfig,
@@ -940,7 +1038,8 @@ impl ApplicationHandler for App {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title("RustCraft — Loading...")
+            .with_title(format!("Minecraft {}", rc_data::VANILLA_VERSION))
+            .with_window_icon(build_grass_block_window_icon())
             .with_inner_size(winit::dpi::PhysicalSize::new(
                 self.settings.window_width.clamp(320, 7680),
                 self.settings.window_height.clamp(240, 4320),
@@ -1066,6 +1165,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                let ev_t0 = Instant::now();
                 self.window_minimized = new_size.width == 0 || new_size.height == 0;
                 if new_size.width > 0 && new_size.height > 0 {
                     crate::ui::theme::set_active_gui_viewport(
@@ -1082,6 +1182,16 @@ impl ApplicationHandler for App {
                     if let (Some(w), Some(r)) = (self.window.as_ref(), self.renderer.as_mut()) {
                         let _ = r.on_modern_ui_event(w, &WindowEvent::Resized(new_size));
                     }
+                }
+                let ev_ms = ev_t0.elapsed().as_secs_f32() * 1000.0;
+                if ev_ms >= 100.0 {
+                    log::warn!(
+                        "[stall] WindowEvent::Resized({}x{}) took {:.1}ms (loading={})",
+                        new_size.width,
+                        new_size.height,
+                        ev_ms,
+                        self.loading.is_some()
+                    );
                 }
             }
             WindowEvent::ScaleFactorChanged {
@@ -1172,11 +1282,89 @@ impl ApplicationHandler for App {
             }
             return;
         }
+        if self.loading.is_some() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(16),
+            ));
+            if self.last_frame.elapsed() >= std::time::Duration::from_millis(16) {
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         if let Some(w) = self.window.as_ref() {
             w.request_redraw();
         }
     }
+}
+
+/// Procedurally render a crisp 32x32 isometric grass-block window & taskbar icon.
+fn build_grass_block_window_icon() -> Option<winit::window::Icon> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut out = vec![0u8; W * H * 4];
+    let cx = (W as f32) * 0.5;
+    let cy = (H as f32) * 0.5;
+    let half_w = (W as f32) * 0.44;
+    let half_h = half_w * 0.52;
+    let side_h = half_w * 0.96;
+    let hash2 = |x: i32, y: i32| -> u32 {
+        let mut v = (x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263);
+        v = (v ^ (v >> 13)).wrapping_mul(1274126177);
+        v ^ (v >> 16)
+    };
+    for py in 0..H {
+        for px in 0..W {
+            let x = px as f32 + 0.5 - cx;
+            let y = py as f32 + 0.5 - (cy - side_h * 0.48);
+            let ty = y - half_h;
+            if x.abs() / half_w + ty.abs() / half_h <= 1.0 {
+                let u = ((x / half_w + ty / half_h) * 0.5 + 0.5).clamp(0.0, 0.999);
+                let v = ((ty / half_h - x / half_w) * 0.5 + 0.5).clamp(0.0, 0.999);
+                let n = (hash2((u * 8.0) as i32, (v * 8.0) as i32) & 31) as i32 - 16;
+                let i = (py * W + px) * 4;
+                out[i] = (106 + n).clamp(72, 142) as u8;
+                out[i + 1] = (176 + n).clamp(138, 212) as u8;
+                out[i + 2] = (62 + n / 2).clamp(40, 88) as u8;
+                out[i + 3] = 255;
+            } else if x.abs() <= half_w {
+                let is_left = x < 0.0;
+                let fx = x.abs() / half_w;
+                let top_edge = half_h * (2.0 - fx);
+                let bot_edge = top_edge + side_h;
+                if y >= top_edge && y <= bot_edge {
+                    let v = ((y - top_edge) / side_h).clamp(0.0, 0.999);
+                    let tx = (fx * 8.0) as i32;
+                    let ty_px = (v * 8.0) as i32;
+                    let overhang = 0.22
+                        + ((hash2(tx + if is_left { 11 } else { 29 }, 3) & 7) as f32) * 0.025;
+                    let shade = if is_left { 0.84_f32 } else { 0.66_f32 };
+                    let n = (hash2(tx + if is_left { 0 } else { 17 }, ty_px) & 31) as i32 - 16;
+                    let (br, bg, bb) = if v < overhang {
+                        (
+                            (96 + n).clamp(64, 132) as f32,
+                            (164 + n).clamp(124, 198) as f32,
+                            (54 + n / 2).clamp(36, 78) as f32,
+                        )
+                    } else {
+                        (
+                            (134 + n).clamp(92, 166) as f32,
+                            (96 + n).clamp(64, 124) as f32,
+                            (67 + n / 2).clamp(44, 92) as f32,
+                        )
+                    };
+                    let i = (py * W + px) * 4;
+                    out[i] = (br * shade) as u8;
+                    out[i + 1] = (bg * shade) as u8;
+                    out[i + 2] = (bb * shade) as u8;
+                    out[i + 3] = 255;
+                }
+            }
+        }
+    }
+    winit::window::Icon::from_rgba(out, W as u32, H as u32).ok()
 }
 
 #[cfg(test)]

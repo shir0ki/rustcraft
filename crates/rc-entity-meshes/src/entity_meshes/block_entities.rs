@@ -73,7 +73,6 @@ pub fn append_block_entity(
                     [1.0, 1.0, 1.0],
                     entity_atlas,
                     &[comp_key],
-                    0,
                     (0, 0, 20, 40, 1),
                 );
             } else {
@@ -717,7 +716,7 @@ pub fn append_block_entity(
                 (*pos, *book_yaw, *book_open, *bob_y, *flip_left, *flip_right);
             use rc_mesh::block_entity_mesh::{BlockEntityPart, build_enchanting_book_ex_mesh};
             let atlas_hit = entity_atlas.and_then(|al| {
-                al.resolve_any(&["entity/enchanting_table_book"])
+                al.resolve_any(&["entity/enchantment/enchanting_table_book"])
                     .map(|rect| (rect, al.width, al.height))
             });
             // Floating rotating open spellbook (0°->180° + turning pages) above the chunk's enchanting table
@@ -1470,6 +1469,21 @@ pub const PAINTING_CATALOG: &[PaintingSpec] = &[
         height_blocks: 3,
     },
 ];
+
+/// Resolve a `minecraft:painting_variant` resource name or asset ID (e.g. `"minecraft:kebab"`,
+/// `"kebab"`, or `"painting/kebab"`) to its canonical `PAINTING_CATALOG` index.
+pub fn painting_catalog_index_by_name(name: &str) -> Option<i32> {
+    let trimmed = name.trim();
+    let slug = trimmed.strip_prefix("minecraft:").unwrap_or(trimmed);
+    let slug = slug.strip_prefix("painting/").unwrap_or(slug);
+    PAINTING_CATALOG
+        .iter()
+        .position(|spec| {
+            let key_slug = spec.key.strip_prefix("painting/").unwrap_or(spec.key);
+            key_slug.eq_ignore_ascii_case(slug)
+        })
+        .map(|idx| idx as i32)
+}
 
 pub fn append_painting(
     out: &mut Vec<EntityVertex>,

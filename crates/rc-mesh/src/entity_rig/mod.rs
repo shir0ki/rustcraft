@@ -8,7 +8,9 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 mod mobs;
+mod quadrupeds;
 use mobs::*;
+use quadrupeds::*;
 
 /// Conversion factor from Minecraft model pixels (16 px = 1 block) to block units.
 pub const PX_TO_BLOCK: f32 = 1.0 / 16.0;
@@ -122,6 +124,8 @@ pub struct RigQuad {
     pub normal: [f32; 3],
     /// Normalized `[0.0, 1.0]` texture coordinates matching `positions`.
     pub uvs: [[f32; 2]; 4],
+    /// Reference texture sheet dimensions `[tex_width, tex_height]` used to normalize `uvs`.
+    pub tex_size: [u16; 2],
     pub bone: BoneId,
     pub is_overlay: bool,
 }
@@ -213,6 +217,7 @@ impl EntityRig {
             parts,
         }
     }
+
 }
 
 fn build_humanoid_64x64(kind: EntityRigKind, slim: bool) -> EntityRig {
@@ -1131,256 +1136,6 @@ fn build_ravager_128x128() -> EntityRig {
     }
 }
 
-fn build_quadruped_cow_64x32() -> EntityRig {
-    EntityRig {
-        kind: EntityRigKind::QuadrupedCow,
-        tex_width: 64,
-        tex_height: 32,
-        parts: vec![
-            ModelPartBox {
-                bone: BoneId::Head,
-                pivot_px: [0.0, 20.0, 8.0],
-                offset_px: [-4.0, -4.0, 0.0],
-                size_px: [8.0, 8.0, 6.0],
-                uv_origin: [0, 0],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::Body,
-                pivot_px: [0.0, 17.0, 0.0],
-                offset_px: [-6.0, -9.0, -5.0],
-                size_px: [12.0, 18.0, 10.0],
-                uv_origin: [18, 4],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: FRAC_PI_2,
-            },
-            ModelPartBox {
-                bone: BoneId::RightArm,
-                pivot_px: [-4.0, 12.0, 6.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftArm,
-                pivot_px: [4.0, 12.0, 6.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::RightLeg,
-                pivot_px: [-4.0, 12.0, -7.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftLeg,
-                pivot_px: [4.0, 12.0, -7.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-        ],
-    }
-}
-
-fn build_quadruped_pig_64x32() -> EntityRig {
-    EntityRig {
-        kind: EntityRigKind::QuadrupedPig,
-        tex_width: 64,
-        tex_height: 32,
-        parts: vec![
-            ModelPartBox {
-                bone: BoneId::Head,
-                pivot_px: [0.0, 12.0, 6.0],
-                offset_px: [-4.0, -4.0, 0.0],
-                size_px: [8.0, 8.0, 8.0],
-                uv_origin: [0, 0],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::Accessory,
-                pivot_px: [0.0, 12.0, 6.0],
-                offset_px: [-2.0, -3.0, 8.0],
-                size_px: [4.0, 3.0, 1.0],
-                uv_origin: [16, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::Body,
-                pivot_px: [0.0, 10.0, 0.0],
-                offset_px: [-5.0, -8.0, -4.0],
-                size_px: [10.0, 16.0, 8.0],
-                uv_origin: [28, 8],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: FRAC_PI_2,
-            },
-            ModelPartBox {
-                bone: BoneId::RightArm,
-                pivot_px: [-3.0, 6.0, 5.0],
-                offset_px: [-2.0, -6.0, -2.0],
-                size_px: [4.0, 6.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftArm,
-                pivot_px: [3.0, 6.0, 5.0],
-                offset_px: [-2.0, -6.0, -2.0],
-                size_px: [4.0, 6.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::RightLeg,
-                pivot_px: [-3.0, 6.0, -7.0],
-                offset_px: [-2.0, -6.0, -2.0],
-                size_px: [4.0, 6.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftLeg,
-                pivot_px: [3.0, 6.0, -7.0],
-                offset_px: [-2.0, -6.0, -2.0],
-                size_px: [4.0, 6.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-        ],
-    }
-}
-
-fn build_quadruped_sheep_64x32() -> EntityRig {
-    EntityRig {
-        kind: EntityRigKind::QuadrupedSheep,
-        tex_width: 64,
-        tex_height: 32,
-        parts: vec![
-            ModelPartBox {
-                bone: BoneId::Head,
-                pivot_px: [0.0, 18.0, 8.0],
-                offset_px: [-3.0, -4.0, 0.0],
-                size_px: [6.0, 6.0, 8.0],
-                uv_origin: [0, 0],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::Body,
-                pivot_px: [0.0, 15.0, 0.0],
-                offset_px: [-4.0, -8.0, -3.0],
-                size_px: [8.0, 16.0, 6.0],
-                uv_origin: [28, 8],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: FRAC_PI_2,
-            },
-            ModelPartBox {
-                bone: BoneId::Jacket,
-                pivot_px: [0.0, 15.0, 0.0],
-                offset_px: [-4.0, -8.0, -3.0],
-                size_px: [8.0, 16.0, 6.0],
-                uv_origin: [28, 8],
-                inflate_px: 1.75,
-                is_overlay: true,
-                mirror_uv: false,
-                base_pitch_rad: FRAC_PI_2,
-            },
-            ModelPartBox {
-                bone: BoneId::RightArm,
-                pivot_px: [-3.0, 12.0, 5.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftArm,
-                pivot_px: [3.0, 12.0, 5.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::RightLeg,
-                pivot_px: [-3.0, 12.0, -7.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: false,
-                base_pitch_rad: 0.0,
-            },
-            ModelPartBox {
-                bone: BoneId::LeftLeg,
-                pivot_px: [3.0, 12.0, -7.0],
-                offset_px: [-2.0, -12.0, -2.0],
-                size_px: [4.0, 12.0, 4.0],
-                uv_origin: [0, 16],
-                inflate_px: 0.0,
-                is_overlay: false,
-                mirror_uv: true,
-                base_pitch_rad: 0.0,
-            },
-        ],
-    }
-}
-
 #[inline]
 fn clean_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
@@ -1735,6 +1490,7 @@ pub fn evaluate_rig_quads(rig: &EntityRig, pose: &RigPose) -> Vec<RigQuad> {
                 positions,
                 normal,
                 uvs,
+                tex_size: [rig.tex_width, rig.tex_height],
                 bone: part.bone,
                 is_overlay: part.is_overlay,
             });

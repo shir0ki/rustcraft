@@ -4,6 +4,7 @@
 //! Split into `state`, `actions`, `tooltip`, and `containers`.
 
 pub mod actions;
+pub mod catalog_sync;
 pub mod containers;
 pub mod state;
 pub mod tooltip;

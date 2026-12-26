@@ -15,12 +15,12 @@ use glam::Vec3;
 use rc_mesh::entity_rig::RigQuad;
 use std::collections::HashMap;
 
-use crate::types::EntityRenderInfo;
+use crate::types::{EntityKind, EntityRenderInfo, EntityVertex};
 use rc_assets::EntityAtlasRect;
-use crate::types::EntityVertex;
 
 pub use block_entities::{
     append_block_entity, append_dropped_item, append_item_frame, append_painting,
+    painting_catalog_index_by_name,
 };
 pub use display_entities::{
     BlockDisplaySpec, DisplayTransform, ItemDisplaySpec, ItemDisplayTransform,
@@ -63,29 +63,28 @@ impl<'a> EntityAtlasLookup<'a> {
     }
 }
 
-/// All 9 modern official Minecraft Java default player skins (wide 4px & slim 3px arm variants).
-pub const DEFAULT_PLAYER_SKINS: &[(&str, &str, bool)] = &[
-    ("entity/player/wide/steve", "entity/steve", false),
-    ("entity/player/slim/alex", "entity/alex", true),
-    ("entity/player/wide/ari", "entity/steve", false),
-    ("entity/player/slim/efe", "entity/alex", true),
-    ("entity/player/wide/kai", "entity/steve", false),
-    ("entity/player/slim/makena", "entity/alex", true),
-    ("entity/player/slim/noor", "entity/alex", true),
-    ("entity/player/wide/sunny", "entity/steve", false),
-    ("entity/player/wide/zuri", "entity/steve", false),
+/// All 9 official Minecraft Java 26.4.1 default player skins (wide 4px & slim 3px arm variants).
+pub const DEFAULT_PLAYER_SKINS: &[(&str, bool)] = &[
+    ("entity/player/wide/steve", false),
+    ("entity/player/slim/alex", true),
+    ("entity/player/wide/ari", false),
+    ("entity/player/slim/efe", true),
+    ("entity/player/wide/kai", false),
+    ("entity/player/slim/makena", true),
+    ("entity/player/slim/noor", true),
+    ("entity/player/wide/sunny", false),
+    ("entity/player/wide/zuri", false),
 ];
 
-/// Deterministically resolve one of the 9 official modern default skins from a player UUID/entity hash.
-/// Returns `(primary_atlas_key, legacy_fallback_key, is_slim)`.
+/// Deterministically resolve one of the 9 official 26.4.1 default skins from a player UUID/entity hash.
+/// Returns `(atlas_key, is_slim)`.
 #[inline]
-pub fn resolve_default_player_skin(uuid_hash: u64) -> (&'static str, &'static str, bool) {
+pub fn resolve_default_player_skin(uuid_hash: u64) -> (&'static str, bool) {
     let idx = (uuid_hash as usize) % DEFAULT_PLAYER_SKINS.len();
     DEFAULT_PLAYER_SKINS[idx]
 }
 
-/// Canonical entity archetype mapping both local sandbox IDs (`10..=17`) and
-/// official Minecraft Java `26.4.1 (protocol 779)` `minecraft:entity_type` IDs.
+/// Canonical entity archetype derived strictly from `EntityKind` (parsed from registry resource names).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum EntityArchetype {
     Player,
@@ -153,73 +152,129 @@ pub enum EntityArchetype {
     TextDisplay,
     /// Non-mob server entities (dropped items, arrows, experience orbs, etc.)
     NonMobItem,
+    /// Unrecognized or non-rendered utility entities (emits no geometry).
+    Unknown,
 }
 
 impl EntityArchetype {
-    /// Exact 1:1 mapping against official Minecraft Java `26.4.1 (protocol 779)` `registries.json`.
-    pub fn from_type_id(id: i32) -> Self {
-        match id {
-            5 => Self::ArmorStand,
-            11 => Self::Bee,
-            14 => Self::Blaze,
-            17 => Self::Breeze,
-            26 | 101 | 10 => Self::Chicken, // chicken, parrot, bat
-            28 => Self::CopperGolem,
-            30 | 89 => Self::Cow, // cow, mooshroom
-            31 => Self::Creaking,
-            32 => Self::Creeper,
-            36 | 27 | 115 | 132 | 63 | 143 => Self::Dolphin, // dolphin, cod, salmon, squid, glow_squid, turtle
-            42 => Self::Enderman,
-            44 => Self::EnderDragon,
-            55 => Self::Fox,
-            59 => Self::Ghast,
-            60 => Self::HappyGhast,
-            65 | 41 => Self::Guardian, // guardian, elder_guardian
-            68 | 37 | 90 | 19 | 81 => Self::Horse, // horse, donkey, mule, camel, llama
-            73 | 126 => Self::IronGolem, // iron_golem, snow_golem
-            94 | 21 => Self::Ocelot,   // ocelot, cat
-            99 | 107 => Self::Panda,   // panda, polar_bear
-            102 | 2 | 144 => Self::Phantom, // phantom, allay, vex
-            103 | 66 | 134 | 155 => Self::Pig, // pig, hoglin, strider, zoglin
-            106 | 146 | 47 => Self::Pillager, // pillager, vindicator, evoker
-            113 | 4 | 56 | 7 => Self::Rabbit, // rabbit, armadillo, frog, axolotl
-            114 | 124 => Self::Ravager, // ravager, sniffer
-            116 | 64 => Self::Sheep,   // sheep, goat
-            117 => Self::Shulker,
-            120 | 16 | 133 | 152 => Self::Skeleton, // skeleton, bogged, stray, wither_skeleton
-            122 | 83 => Self::Slime,                // slime, magma_cube
-            129 | 22 | 119 | 43 => Self::Spider,    // spider, cave_spider, silverfish, endermite
-            135 => Self::SulfurCube,
-            145 | 147 => Self::Villager, // villager, wandering_trader
-            148 => Self::Warden,
-            150 => Self::Witch,
-            151 => Self::Wither,
-            154 => Self::Wolf,
-            104 | 105 => Self::Piglin,           // piglin, piglin_brute
-            156 | 69 | 39 | 160 => Self::Zombie, // zombie, husk, drowned, zombified_piglin
-            161 => Self::Player,
-            62 => Self::GlowItemFrame,
-            76 => Self::ItemFrame,
-            96 => Self::Painting,
-            // Boats, Chest Boats & Bamboo Rafts
-            0 | 1 | 8 | 9 | 12 | 13 | 23 | 24 | 34 | 35 | 78 | 79 | 84 | 85 | 92 | 93 | 97 | 98
-            | 130 | 131 => Self::Boat,
-            // Minecart family (empty, chest, furnace, hopper, TNT)
-            25 | 57 | 67 | 88 | 138 => Self::Minecart,
-            // End Crystal & Experience Orb
-            40 => Self::EndCrystal,
-            48 => Self::ExperienceOrb,
-            80 => Self::LightningBolt,
-            // Combat projectiles
-            6 | 38 | 45 | 49 | 53 | 54 | 108 | 123 | 125 | 127 | 140 | 149 => Self::Projectile,
-            // 1.19.4+ Display entities (Vanilla 26.4.1 registry IDs)
-            15 => Self::BlockDisplay,
-            75 => Self::ItemDisplay,
-            137 => Self::TextDisplay,
-            // Non-mob server entities (dropped item fallback)
-            74 => Self::NonMobItem,
-            _ => Self::Player,
+    /// Map a canonical `EntityKind` directly to its 3D mesh archetype (zero numeric IDs).
+    pub fn from_kind(kind: EntityKind) -> Self {
+        match kind {
+            EntityKind::ArmorStand => Self::ArmorStand,
+            EntityKind::Bee => Self::Bee,
+            EntityKind::Blaze => Self::Blaze,
+            EntityKind::Breeze => Self::Breeze,
+            EntityKind::Chicken | EntityKind::Parrot | EntityKind::Bat => Self::Chicken,
+            EntityKind::CopperGolem => Self::CopperGolem,
+            EntityKind::Cow | EntityKind::Mooshroom => Self::Cow,
+            EntityKind::Creaking => Self::Creaking,
+            EntityKind::Creeper => Self::Creeper,
+            EntityKind::Dolphin
+            | EntityKind::Cod
+            | EntityKind::Salmon
+            | EntityKind::Squid
+            | EntityKind::GlowSquid
+            | EntityKind::Turtle => Self::Dolphin,
+            EntityKind::Enderman => Self::Enderman,
+            EntityKind::EnderDragon => Self::EnderDragon,
+            EntityKind::Fox => Self::Fox,
+            EntityKind::Ghast => Self::Ghast,
+            EntityKind::HappyGhast => Self::HappyGhast,
+            EntityKind::Guardian | EntityKind::ElderGuardian => Self::Guardian,
+            EntityKind::Horse
+            | EntityKind::Donkey
+            | EntityKind::Mule
+            | EntityKind::Camel
+            | EntityKind::Llama => Self::Horse,
+            EntityKind::IronGolem | EntityKind::SnowGolem => Self::IronGolem,
+            EntityKind::Ocelot | EntityKind::Cat => Self::Ocelot,
+            EntityKind::Panda | EntityKind::PolarBear => Self::Panda,
+            EntityKind::Phantom | EntityKind::Allay | EntityKind::Vex => Self::Phantom,
+            EntityKind::Pig | EntityKind::Hoglin | EntityKind::Strider | EntityKind::Zoglin => {
+                Self::Pig
+            }
+            EntityKind::Pillager | EntityKind::Vindicator | EntityKind::Evoker => Self::Pillager,
+            EntityKind::Rabbit | EntityKind::Armadillo | EntityKind::Frog | EntityKind::Axolotl => {
+                Self::Rabbit
+            }
+            EntityKind::Ravager | EntityKind::Sniffer => Self::Ravager,
+            EntityKind::Sheep | EntityKind::Goat => Self::Sheep,
+            EntityKind::Shulker => Self::Shulker,
+            EntityKind::Skeleton
+            | EntityKind::Bogged
+            | EntityKind::Stray
+            | EntityKind::WitherSkeleton => Self::Skeleton,
+            EntityKind::Slime | EntityKind::MagmaCube => Self::Slime,
+            EntityKind::Spider
+            | EntityKind::CaveSpider
+            | EntityKind::Silverfish
+            | EntityKind::Endermite => Self::Spider,
+            EntityKind::SulfurCube => Self::SulfurCube,
+            EntityKind::Villager | EntityKind::WanderingTrader => Self::Villager,
+            EntityKind::Warden => Self::Warden,
+            EntityKind::Witch => Self::Witch,
+            EntityKind::Wither => Self::Wither,
+            EntityKind::Wolf => Self::Wolf,
+            EntityKind::Piglin | EntityKind::PiglinBrute => Self::Piglin,
+            EntityKind::Zombie
+            | EntityKind::Husk
+            | EntityKind::Drowned
+            | EntityKind::ZombifiedPiglin => Self::Zombie,
+            EntityKind::Player => Self::Player,
+            EntityKind::GlowItemFrame => Self::GlowItemFrame,
+            EntityKind::ItemFrame => Self::ItemFrame,
+            EntityKind::Painting => Self::Painting,
+            EntityKind::AcaciaBoat
+            | EntityKind::AcaciaChestBoat
+            | EntityKind::BambooRaft
+            | EntityKind::BambooChestRaft
+            | EntityKind::BirchBoat
+            | EntityKind::BirchChestBoat
+            | EntityKind::CherryBoat
+            | EntityKind::CherryChestBoat
+            | EntityKind::DarkOakBoat
+            | EntityKind::DarkOakChestBoat
+            | EntityKind::JungleBoat
+            | EntityKind::JungleChestBoat
+            | EntityKind::MangroveBoat
+            | EntityKind::MangroveChestBoat
+            | EntityKind::OakBoat
+            | EntityKind::OakChestBoat
+            | EntityKind::PaleOakBoat
+            | EntityKind::PaleOakChestBoat
+            | EntityKind::SpruceBoat
+            | EntityKind::SpruceChestBoat => Self::Boat,
+            EntityKind::Minecart
+            | EntityKind::ChestMinecart
+            | EntityKind::FurnaceMinecart
+            | EntityKind::HopperMinecart
+            | EntityKind::TntMinecart => Self::Minecart,
+            EntityKind::EndCrystal => Self::EndCrystal,
+            EntityKind::ExperienceOrb => Self::ExperienceOrb,
+            EntityKind::LightningBolt => Self::LightningBolt,
+            EntityKind::Arrow
+            | EntityKind::SpectralArrow
+            | EntityKind::Trident
+            | EntityKind::EnderPearl
+            | EntityKind::EyeOfEnder
+            | EntityKind::Snowball
+            | EntityKind::Egg
+            | EntityKind::Potion
+            | EntityKind::Fireball
+            | EntityKind::SmallFireball
+            | EntityKind::WindCharge
+            | EntityKind::FishingBobber => Self::Projectile,
+            EntityKind::BlockDisplay => Self::BlockDisplay,
+            EntityKind::ItemDisplay => Self::ItemDisplay,
+            EntityKind::TextDisplay => Self::TextDisplay,
+            EntityKind::Item => Self::NonMobItem,
+            EntityKind::Unknown => Self::Unknown,
         }
+    }
+
+    /// Resolve an `EntityArchetype` directly from a canonical `minecraft:entity_type` resource name.
+    pub fn from_type_name(name: &str) -> Self {
+        Self::from_kind(EntityKind::from_name(name))
     }
 }
 
@@ -235,14 +290,24 @@ pub(super) fn tint_hurt(c: [f32; 3], hurt: f32) -> [f32; 3] {
 /// W30: Conservative bounding sphere `(center, radius)` for entity frustum culling,
 /// with generous headroom for giant winged/floating mobs (Ender Dragon, Ghast, Warden, Wither).
 #[inline]
-pub fn entity_cull_bounding_sphere(entity_type: i32, pos: [f32; 3]) -> ([f32; 3], f32) {
-    match entity_type {
-        80 => ([pos[0], pos[1] + 64.0, pos[2]], 72.0), // lightning_bolt (y..y+128)
-        44 => ([pos[0], pos[1] + 2.5, pos[2]], 11.5), // ender_dragon (wingspan + 12-seg tail + neck)
-        59 | 60 => ([pos[0], pos[1] + 3.0, pos[2]], 5.8), // ghast, happy_ghast
-        41 | 114 | 148 | 151 => ([pos[0], pos[1] + 1.8, pos[2]], 4.2), // elder_guardian, ravager, warden, wither
-        73 | 42 | 68 | 37 | 90 | 19 => ([pos[0], pos[1] + 1.6, pos[2]], 3.2), // iron_golem, enderman, horse/camel
-        15 | 75 | 137 => ([pos[0], pos[1] + 0.5, pos[2]], 4.0), // block_display, item_display, text_display
+pub fn entity_cull_bounding_sphere(entity_kind: EntityKind, pos: [f32; 3]) -> ([f32; 3], f32) {
+    match entity_kind {
+        EntityKind::LightningBolt => ([pos[0], pos[1] + 64.0, pos[2]], 72.0),
+        EntityKind::EnderDragon => ([pos[0], pos[1] + 2.5, pos[2]], 11.5),
+        EntityKind::Ghast | EntityKind::HappyGhast => ([pos[0], pos[1] + 3.0, pos[2]], 5.8),
+        EntityKind::ElderGuardian
+        | EntityKind::Ravager
+        | EntityKind::Warden
+        | EntityKind::Wither => ([pos[0], pos[1] + 1.8, pos[2]], 4.2),
+        EntityKind::IronGolem
+        | EntityKind::Enderman
+        | EntityKind::Horse
+        | EntityKind::Donkey
+        | EntityKind::Mule
+        | EntityKind::Camel => ([pos[0], pos[1] + 1.6, pos[2]], 3.2),
+        EntityKind::BlockDisplay | EntityKind::ItemDisplay | EntityKind::TextDisplay => {
+            ([pos[0], pos[1] + 0.5, pos[2]], 4.0)
+        }
         _ => ([pos[0], pos[1] + 1.0, pos[2]], 2.2),
     }
 }
@@ -402,7 +467,7 @@ pub fn append_voxel_humanoid(
     let head_rot =
         glam::Mat3::from_rotation_y(ent.head_yaw) * glam::Mat3::from_rotation_x(-ent.head_pitch);
 
-    let archetype = EntityArchetype::from_type_id(ent.entity_type);
+    let archetype = EntityArchetype::from_kind(ent.entity_kind);
     match archetype {
         EntityArchetype::Painting => {
             append_painting(
@@ -425,7 +490,7 @@ pub fn append_voxel_humanoid(
                 out,
                 origin,
                 ent.yaw,
-                ent.entity_type,
+                ent.entity_kind,
                 ent.walk_phase,
                 ent.speed_xz,
                 entity_atlas,
@@ -438,7 +503,7 @@ pub fn append_voxel_humanoid(
                 origin,
                 ent.yaw,
                 ent.head_pitch,
-                ent.entity_type,
+                ent.entity_kind,
                 entity_atlas,
             );
             return;
@@ -498,7 +563,7 @@ pub fn append_voxel_humanoid(
             append_item_display_mesh(out, &spec, origin + Vec3::Z);
             return;
         }
-        EntityArchetype::TextDisplay => {
+        EntityArchetype::TextDisplay | EntityArchetype::Unknown => {
             return;
         }
         EntityArchetype::NonMobItem => {
@@ -771,7 +836,6 @@ pub(super) fn append_rig_quads(
     color: [f32; 3],
     entity_atlas: Option<&EntityAtlasLookup<'_>>,
     texture_keys: &[&str],
-    fallback_arch: u32,
 ) {
     append_rig_quads_mode(
         out,
@@ -782,7 +846,6 @@ pub(super) fn append_rig_quads(
         entity_atlas,
         texture_keys,
         3,
-        fallback_arch,
     );
 }
 
@@ -796,7 +859,6 @@ pub(super) fn append_rig_quads_mode(
     entity_atlas: Option<&EntityAtlasLookup<'_>>,
     texture_keys: &[&str],
     atlas_tex_mode: u32,
-    fallback_arch: u32,
 ) {
     let atlas_rect =
         entity_atlas.and_then(|a| a.resolve_any(texture_keys).map(|r| (r, a.width, a.height)));
@@ -811,18 +873,27 @@ pub(super) fn append_rig_quads_mode(
             (origin + rot_y * Vec3::from_array(q.positions[3])).to_array(),
         ];
         let (tex_mode, tex_id, uvs) = if let Some((rect, aw, ah)) = atlas_rect {
+            // Adapt 64x32 rig UV space (e.g. Cow/Pig) to Minecraft 26.4.1 64x64 variant sheets
+            // (cow_temperate / pig_temperate) without 2x vertical UV stretching.
+            let rig_aspect = (q.tex_size[1].max(1) as f32) / (q.tex_size[0].max(1) as f32);
+            let rect_aspect = (rect.px_h.max(1) as f32) / (rect.px_w.max(1) as f32);
+            let v_scale = if rect_aspect > rig_aspect * 1.25 {
+                rig_aspect / rect_aspect
+            } else {
+                1.0
+            };
             (
                 atlas_tex_mode,
                 0u32,
                 [
-                    rect.normalized_uv(aw, ah, q.uvs[0][0], q.uvs[0][1]),
-                    rect.normalized_uv(aw, ah, q.uvs[1][0], q.uvs[1][1]),
-                    rect.normalized_uv(aw, ah, q.uvs[2][0], q.uvs[2][1]),
-                    rect.normalized_uv(aw, ah, q.uvs[3][0], q.uvs[3][1]),
+                    rect.normalized_uv(aw, ah, q.uvs[0][0], q.uvs[0][1] * v_scale),
+                    rect.normalized_uv(aw, ah, q.uvs[1][0], q.uvs[1][1] * v_scale),
+                    rect.normalized_uv(aw, ah, q.uvs[2][0], q.uvs[2][1] * v_scale),
+                    rect.normalized_uv(aw, ah, q.uvs[3][0], q.uvs[3][1] * v_scale),
                 ],
             )
         } else {
-            (if q.is_overlay { 4u32 } else { 2u32 }, fallback_arch, q.uvs)
+            (0u32, 0u32, q.uvs)
         };
         for &idx in &[0usize, 1, 2, 0, 2, 3] {
             out.push(EntityVertex {
@@ -1039,23 +1110,6 @@ pub fn push_entity_sprite_slice(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_entity_box_uv64(
-    out: &mut Vec<EntityVertex>,
-    origin: Vec3,
-    rot_y: glam::Mat3,
-    center: Vec3,
-    local_rot: glam::Mat3,
-    half: Vec3,
-    color: [f32; 3],
-    arch_id: u32,
-    box_uv: (u32, u32, u32, u32, u32),
-) {
-    let uvs = moj_box_uvs_64(box_uv.0, box_uv.1, box_uv.2, box_uv.3, box_uv.4);
-    push_entity_box_ex(
-        out, origin, rot_y, center, local_rot, half, color, uvs, 2, arch_id,
-    );
-}
 
 pub(super) fn push_entity_box_rot(
     out: &mut Vec<EntityVertex>,
@@ -1369,16 +1423,16 @@ pub fn append_world_border_walls(
 /// N44 (v213): Resolve Vanilla entity AABB `(width, height)` adjusted for posture flags
 /// (`0x02` sneaking, `0x80` elytra gliding) for `F3+B` hitbox + eye-height + look-ray overlays.
 pub fn entity_hitbox_aabb(
-    entity_type_id: i32,
+    entity_kind: EntityKind,
     metadata_flags: u8,
     fallback_w: f32,
     fallback_h: f32,
 ) -> (f32, f32) {
-    let (w, base_h) = match entity_type_id {
-        44 => (16.0, 8.0),  // Ender Dragon
-        59 => (4.0, 4.0),   // Ghast
-        155 => (0.6, 1.8),  // Player
-        156 => (0.6, 1.95), // Zombie
+    let (w, base_h) = match entity_kind {
+        EntityKind::EnderDragon => (16.0, 8.0),
+        EntityKind::Ghast | EntityKind::HappyGhast => (4.0, 4.0),
+        EntityKind::Player => (0.6, 1.8),
+        EntityKind::Zombie | EntityKind::Husk | EntityKind::Drowned => (0.6, 1.95),
         _ => (fallback_w, fallback_h),
     };
     let h = if (metadata_flags & 0x80) != 0 {

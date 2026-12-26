@@ -292,10 +292,30 @@ pub fn localize_server_chat(raw: &str) -> String {
 
 pub fn localize_item_name(en_name: &str) -> String {
     let code = active_lang_code();
+    let trimmed = en_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_lowercase();
+    // Query the loaded Vanilla language dictionary (`zh_cn.json` / `en_us.json`, etc.) first so
+    // all 1,300+ dynamic 26.4.1 blocks and items (e.g. `leaf_litter` -> `枯叶`) translate natively.
+    let slug = key
+        .strip_prefix("minecraft:")
+        .unwrap_or(&key)
+        .replace(' ', "_");
+    if let Ok(g) = global_store().read() {
+        let block_key = format!("block.minecraft.{slug}");
+        if let Some(val) = g.entries.get(&block_key) {
+            return val.clone();
+        }
+        let item_key = format!("item.minecraft.{slug}");
+        if let Some(val) = g.entries.get(&item_key) {
+            return val.clone();
+        }
+    }
     if code == "en_us" {
         return en_name.to_owned();
     }
-    let key = en_name.trim().to_ascii_lowercase();
     let mapped: Option<&'static str> = match code.as_str() {
         "zh_cn" => match key.as_str() {
             "diamond pickaxe" => Some("钻石镐"),
@@ -1879,11 +1899,16 @@ impl VanillaI18n {
     }
 
     /// Reset language entries back to built-in defaults and reload `assets/minecraft/lang/<lang_code>.json`
-    /// from local Vanilla asset data (client JAR or extracted lang file), dropping any server pack overrides.
+    /// from local Vanilla asset data (client JAR, Mojang `indexes/*.json` -> `objects/`, or extracted lang file),
+    /// dropping any server pack overrides.
     pub fn reload_vanilla_base(&mut self, assets_root: &Path, lang_code: &str) -> usize {
         *self = Self::for_language(lang_code);
         let code = self.lang_code.clone();
+        let mut loaded = 0usize;
+
+        // 1. Load official base (`en_us.json` + `<code >.json` if present) from local client JAR.
         let jar_candidates = [
+            assets_root.join("minecraft.jar"),
             assets_root.join("client").join("client.jar"),
             assets_root
                 .join("versions")
@@ -1895,19 +1920,67 @@ impl VanillaI18n {
             if jar.is_file() {
                 let n = self.load_from_zip(jar, &code);
                 if n > 0 {
-                    return n;
+                    loaded += n;
+                    break;
                 }
             }
         }
-        let json_path = assets_root
-            .join("assets")
-            .join("minecraft")
-            .join("lang")
-            .join(format!("{code}.json"));
-        if let Ok(text) = std::fs::read_to_string(&json_path) {
-            return self.load_json_str(&code, &text);
+
+        // 2. Overlay official Mojang hashed asset object (`minecraft/lang/<code>.json`) via `indexes/*.json`.
+        if code != "en_us" {
+            let lang_asset_key = format!("minecraft/lang/{code}.json");
+            let index_dirs = [
+                assets_root.join("indexes"),
+                assets_root.join("assets").join("indexes"),
+            ];
+            let obj_dirs = [
+                assets_root.join("objects"),
+                assets_root.join("assets").join("objects"),
+            ];
+            'idx_scan: for idx_dir in &index_dirs {
+                let Ok(rd) = std::fs::read_dir(idx_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(idx_text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if let Some(hash) = extract_asset_index_hash(&idx_text, &lang_asset_key) {
+                        if hash.len() >= 2 {
+                            let prefix = &hash[..2];
+                            for obj_dir in &obj_dirs {
+                                let obj_path = obj_dir.join(prefix).join(&hash);
+                                if let Ok(text) = std::fs::read_to_string(&obj_path) {
+                                    loaded += self.load_json_str(&code, &text);
+                                    break 'idx_scan;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        0
+
+        // 3. Overlay directly extracted lang file if present.
+        let json_candidates = [
+            assets_root
+                .join("assets")
+                .join("minecraft")
+                .join("lang")
+                .join(format!("{code}.json")),
+            assets_root.join("lang").join(format!("{code}.json")),
+        ];
+        for json_path in &json_candidates {
+            if let Ok(text) = std::fs::read_to_string(json_path) {
+                loaded += self.load_json_str(&code, &text);
+                break;
+            }
+        }
+        loaded
     }
 
     /// Translate a Vanilla key, falling back to `key` if absent.
@@ -1922,6 +1995,70 @@ impl VanillaI18n {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Extract the SHA-1 `"hash"` string for `asset_key` inside a Mojang `assets/indexes/*.json` file,
+/// strictly scoped to that entry's `{...}` object so missing hashes never bleed into neighboring entries.
+fn extract_asset_index_hash(index_json: &str, asset_key: &str) -> Option<String> {
+    let needle = format!("\"{asset_key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = index_json[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        let tail = index_json[after_key..].trim_start();
+        let Some(after_colon) = tail.strip_prefix(':') else {
+            search_from = after_key;
+            continue;
+        };
+        let obj_tail = after_colon.trim_start();
+        if !obj_tail.starts_with('{') {
+            search_from = after_key;
+            continue;
+        }
+        // Balance braces strictly for this entry's object
+        let bytes = obj_tail.as_bytes();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut obj_end = None;
+        for (idx, &ch) in bytes.iter().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == b'\\' {
+                    esc = true;
+                } else if ch == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match ch {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            obj_end = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let obj_slice = &obj_tail[..obj_end?];
+        let hash_pos = obj_slice.find("\"hash\"")? + "\"hash\"".len();
+        let rest = obj_slice[hash_pos..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start()
+            .strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let hash = &rest[..end];
+        if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_owned());
+        }
+        return None;
+    }
+    None
 }
 
 /// Read `pack.mcmeta` from a Resource Pack ZIP archive.

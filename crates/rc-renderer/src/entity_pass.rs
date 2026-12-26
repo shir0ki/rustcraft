@@ -89,8 +89,10 @@ impl GpuRenderer {
                 continue; // Vanilla Invisible entity flag (no glowing or fire)
             }
             // W30: Independent camera-frustum & light-frustum sphere culling (with giant mob radius headroom)
-            let (sphere_c, sphere_r) =
-                rc_entity_meshes::entity_meshes::entity_cull_bounding_sphere(ent.entity_type, ent.pos);
+            let (sphere_c, sphere_r) = rc_entity_meshes::entity_meshes::entity_cull_bounding_sphere(
+                ent.entity_kind,
+                ent.pos,
+            );
             let in_cam = !overlay.video_settings.use_entity_culling
                 || cam_frustum.intersects_sphere(sphere_c, sphere_r);
             let in_shadow =
@@ -106,7 +108,7 @@ impl GpuRenderer {
             // W60: Full third-person F5 dual-hand rendering (left/right mirror, 3D blocks, shield block, ranged draw, offhand)
             if !is_invisible
                 && camera.perspective != rc_gameplay::camera::CameraPerspective::FirstPerson
-                && ent.entity_type == 161
+                && ent.entity_kind == rc_entity_meshes::EntityKind::Player
                 && (held_item.occupied || held_item.offhand.occupied)
             {
                 let crouch = (ent.metadata_flags & 0x02) != 0 && (ent.metadata_flags & 0x90) == 0;
@@ -141,7 +143,8 @@ impl GpuRenderer {
                 }
                 // F21 (v101): Lightweight silhouette glowing outline for metadata flag 0x40 using scoreboard team color.
                 if (ent.metadata_flags & 0x40) != 0 {
-                    let player_name = if ent.entity_type == 161 {
+                    let player_name =
+                        if ent.entity_kind == rc_entity_meshes::EntityKind::Player {
                         overlay
                             .mp_hud
                             .players
@@ -684,7 +687,7 @@ impl GpuRenderer {
                 let rel_y = (overlay.cursor_ndc.1 - dcy).clamp(-1.0, 1.0);
                 let body_yaw = (rel_x * 0.52).clamp(-0.42, 0.42);
                 let head_yaw = (rel_x * 0.65).clamp(-0.58, 0.58);
-                let head_pitch = (-rel_y * 0.68).clamp(-0.50, 0.50);
+                let head_pitch = (rel_y * 0.68).clamp(-0.50, 0.50);
 
                 let doll_ent = EntityRenderInfo {
                     pos: [0.0, 0.0, 0.0],
@@ -693,7 +696,7 @@ impl GpuRenderer {
                     head_pitch,
                     walk_phase: elapsed_secs * 1.4,
                     limb_swing_amount: 0.06,
-                    entity_type: 161, // Official 26.4.1 minecraft:player (Classic Steve)
+                    entity_kind: rc_entity_meshes::EntityKind::Player,
                     hurt_flash: 0.0,
                     death_progress: 0.0,
                     swell: 0.0,

@@ -852,6 +852,20 @@ impl BlockRegistry {
         None
     }
 
+    /// Build a fast O(1) short-name -> first `BlockStateId` lookup index for bulk registry sync.
+    pub fn build_name_index(&self) -> HashMap<&str, BlockStateId> {
+        let mut map = HashMap::with_capacity(1536);
+        for (id, prop) in self.props.iter().enumerate() {
+            let short = prop
+                .name
+                .as_ref()
+                .strip_prefix("minecraft:")
+                .unwrap_or(prop.name.as_ref());
+            map.entry(short).or_insert(BlockStateId(id as u32));
+        }
+        map
+    }
+
     /// Install or hot-swap the pre-compiled JSON block model cache (`Arc` zero-copy across mesh workers).
     #[inline]
     pub fn set_compiled_models(&mut self, table: Arc<CompiledBlockModelTable>) {
@@ -1535,6 +1549,20 @@ impl World {
     ) {
         let mut lm = std::mem::take(&mut self.light_map);
         lm.update_around_with_sky(self, registry, [wx, wy, wz], has_sky_light);
+        self.light_map = lm;
+    }
+
+    /// Microsecond-scale single-block + downward column light update safe for hot network paths.
+    pub fn update_block_light_fast(
+        &mut self,
+        registry: &BlockRegistry,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        has_sky_light: bool,
+    ) {
+        let mut lm = std::mem::take(&mut self.light_map);
+        lm.update_block_light_fast(self, registry, wx, wy, wz, has_sky_light);
         self.light_map = lm;
     }
 

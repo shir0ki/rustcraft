@@ -8,10 +8,11 @@ use crate::types::EntityVertex;
 use crate::{EntityRenderInfo, HeldItemRenderInfo};
 
 use super::first_person::push_vanilla_shield_3d;
+use crate::types::EntityKind;
 use super::{
     EntityArchetype, EntityAtlasLookup, MobBuildCtx, append_rig_quads, atlas_box_face_uvs,
-    push_entity_box, push_entity_box_ex, push_entity_box_rot, push_entity_box_uv64,
-    push_entity_sprite_slice, resolve_default_player_skin, tint_hurt,
+    push_entity_box, push_entity_box_ex, push_entity_box_rot, push_entity_sprite_slice,
+    resolve_default_player_skin, tint_hurt,
 };
 
 pub(super) fn append_humanoid(
@@ -63,14 +64,13 @@ pub(super) fn append_humanoid(
                 &quads,
                 white_tint,
                 entity_atlas,
-                &["entity/witch"],
-                18,
+                &["entity/witch/witch"],
             );
             return;
         }
         let rig = EntityRig::preset(EntityRigKind::Villager);
         let base_quads = rig.evaluate_quads(&pose);
-        if ent.entity_type == 147 {
+        if ent.entity_kind == EntityKind::WanderingTrader {
             // Wandering Trader
             append_rig_quads(
                 out,
@@ -79,8 +79,7 @@ pub(super) fn append_humanoid(
                 &base_quads,
                 white_tint,
                 entity_atlas,
-                &["entity/wandering_trader", "entity/villager/villager"],
-                18,
+                &["entity/wandering_trader/wandering_trader"],
             );
             return;
         }
@@ -93,7 +92,6 @@ pub(super) fn append_humanoid(
             white_tint,
             entity_atlas,
             &["entity/villager/villager"],
-            18,
         );
         // 2. Biome clothing layer (`entity/villager/type/*.png`)
         const VILLAGER_BIOMES: &[&str] = &[
@@ -120,7 +118,6 @@ pub(super) fn append_humanoid(
                 white_tint,
                 entity_atlas,
                 &[biome_key],
-                18,
             );
         }
         // 3. Profession clothing layer (`entity/villager/profession/*.png`)
@@ -155,7 +152,6 @@ pub(super) fn append_humanoid(
                 white_tint,
                 entity_atlas,
                 &[prof_key],
-                18,
             );
         }
         return;
@@ -164,8 +160,8 @@ pub(super) fn append_humanoid(
     // W26: Illager family — Pillager (106, dual-arm crossbow), Vindicator (146, idle folded / attacking axe), Evoker (47, spellcasting trembling arms)
     if archetype == EntityArchetype::Pillager {
         let white_tint = tint_hurt([1.0, 1.0, 1.0], hurt);
-        match ent.entity_type {
-            146 => {
+        match ent.entity_kind {
+            EntityKind::Vindicator => {
                 // Vindicator: idle folded arms OR attacking with raised 3D Iron Axe
                 let attacking =
                     amp > 0.35 || ent.equipment[0] != 0 || (ent.metadata_flags & 0x01) != 0;
@@ -198,7 +194,6 @@ pub(super) fn append_humanoid(
                     white_tint,
                     entity_atlas,
                     &["entity/illager/vindicator"],
-                    18,
                 );
                 if attacking {
                     append_humanoid_held_weapon(
@@ -213,7 +208,7 @@ pub(super) fn append_humanoid(
                     );
                 }
             }
-            47 => {
+            EntityKind::Evoker => {
                 // Evoker: black-and-gold robe + raised trembling arms while casting
                 let casting =
                     (ent.metadata_flags & 0x01) != 0 || (ent.walk_phase * 0.5).sin() > 0.35;
@@ -246,7 +241,6 @@ pub(super) fn append_humanoid(
                     white_tint,
                     entity_atlas,
                     &["entity/illager/evoker"],
-                    18,
                 );
             }
             _ => {
@@ -276,7 +270,6 @@ pub(super) fn append_humanoid(
                     white_tint,
                     entity_atlas,
                     &["entity/illager/pillager"],
-                    18,
                 );
                 append_humanoid_held_weapon(
                     out,
@@ -310,75 +303,7 @@ pub(super) fn append_humanoid(
         return;
     }
 
-    // 18 = Villager (64x64 UV unibrow/emerald eyes, iconic nose, belted brown robe)
-    if ent.entity_type == 18 {
-        let skin = tint_hurt([0.84, 0.64, 0.48], hurt);
-        push_entity_box_uv64(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(0.0, 1.62, 0.0),
-            head_rot,
-            Vec3::new(0.22, 0.28, 0.22),
-            white_tint,
-            18,
-            (0, 0, 8, 8, 8),
-        );
-        push_entity_box_rot(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(0.0, 1.50, 0.25),
-            head_rot,
-            Vec3::new(0.055, 0.10, 0.055),
-            skin,
-        );
-        push_entity_box_uv64(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(0.0, 0.96, 0.0),
-            glam::Mat3::IDENTITY,
-            Vec3::new(0.25, 0.40, 0.16),
-            white_tint,
-            18,
-            (16, 16, 8, 12, 4),
-        );
-        push_entity_box_uv64(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(0.0, 1.02, 0.20),
-            glam::Mat3::IDENTITY,
-            Vec3::new(0.26, 0.10, 0.09),
-            white_tint,
-            18,
-            (40, 16, 4, 12, 4),
-        );
-        push_entity_box_uv64(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(-0.12, 0.30, 0.0),
-            glam::Mat3::from_rotation_x(-swing),
-            Vec3::new(0.11, 0.30, 0.11),
-            white_tint,
-            18,
-            (0, 16, 4, 12, 4),
-        );
-        push_entity_box_uv64(
-            out,
-            origin,
-            rot_y,
-            Vec3::new(0.12, 0.30, 0.0),
-            glam::Mat3::from_rotation_x(swing),
-            Vec3::new(0.11, 0.30, 0.11),
-            white_tint,
-            18,
-            (0, 16, 4, 12, 4),
-        );
-        return;
-    }
+
 
     // W23: Real skeletal `rc_mesh::entity_rig` + `EntityTextureAtlas` humanoids
     // Covers Players (9 modern default wide/slim skins + 6 dual-layer overlays),
@@ -389,110 +314,75 @@ pub(super) fn append_humanoid(
     let crouch_blend = if crouch { 1.0 } else { 0.0 };
     let ear_flap_rad = (ent.walk_phase * 0.85).sin() * (0.14 + 0.28 * amp);
 
-    let (rig_kind, base_keys, outer_keys, fallback_arch, scale, arm_raise_bias, weapon): (
+    let (rig_kind, base_key, outer_key, scale, arm_raise_bias, weapon): (
         EntityRigKind,
-        [&str; 2],
-        Option<[&str; 2]>,
-        u32,
+        &str,
+        Option<&str>,
         f32,
         f32,
         Option<HumanoidWeapon>,
-    ) = match ent.entity_type {
+    ) = match ent.entity_kind {
         // Zombie family (64x64)
-        156 => {
+        EntityKind::Zombie => {
             let w = if ent.equipment[0] != 0 || (ent.skin_seed % 5 == 0) {
                 Some(HumanoidWeapon::IronShovel)
             } else {
                 None
             };
-            (
-                EntityRigKind::Zombie,
-                ["entity/zombie/zombie", "entity/zombie/zombie"],
-                None,
-                13,
-                1.0,
-                0.0,
-                w,
-            )
+            (EntityRigKind::Zombie, "entity/zombie/zombie", None, 1.0, 0.0, w)
         }
-        69 => (
+        EntityKind::Husk => (EntityRigKind::Zombie, "entity/zombie/husk", None, 1.0625, 0.0, None),
+        EntityKind::Drowned => (
             EntityRigKind::Zombie,
-            ["entity/zombie/husk", "entity/zombie/zombie"],
-            None,
-            13,
-            1.0625,
-            0.0,
-            None,
-        ),
-        39 => (
-            EntityRigKind::Zombie,
-            ["entity/zombie/drowned", "entity/zombie/zombie"],
-            Some([
-                "entity/zombie/drowned_outer_layer",
-                "entity/zombie/drowned_outer_layer",
-            ]),
-            13,
+            "entity/zombie/drowned",
+            Some("entity/zombie/drowned_outer_layer"),
             1.0,
             0.0,
             Some(HumanoidWeapon::Trident),
         ),
-        160 => (
+        EntityKind::ZombifiedPiglin => (
             EntityRigKind::Piglin,
-            ["entity/piglin/zombified_piglin", "entity/zombie/zombie"],
+            "entity/piglin/zombified_piglin",
             None,
-            13,
             1.0,
             -std::f32::consts::FRAC_PI_2 * 0.92,
             Some(HumanoidWeapon::GoldSword),
         ),
         // Skeleton family (64x32 thin 2x12x2 limbs + cutout ribs)
-        120 => (
+        EntityKind::Skeleton => (
             EntityRigKind::Skeleton,
-            ["entity/skeleton/skeleton", "entity/skeleton/skeleton"],
+            "entity/skeleton/skeleton",
             None,
-            14,
             1.0,
             -1.15,
             Some(HumanoidWeapon::Bow),
         ),
-        152 => (
+        EntityKind::WitherSkeleton => (
             EntityRigKind::Skeleton,
-            [
-                "entity/skeleton/wither_skeleton",
-                "entity/skeleton/skeleton",
-            ],
+            "entity/skeleton/wither_skeleton",
             None,
-            14,
             1.2,
             -0.35,
             Some(HumanoidWeapon::StoneSword),
         ),
-        133 => (
+        EntityKind::Stray => (
             EntityRigKind::Skeleton,
-            ["entity/skeleton/stray", "entity/skeleton/skeleton"],
-            Some([
-                "entity/skeleton/stray_overlay",
-                "entity/skeleton/stray_clothes",
-            ]),
-            14,
+            "entity/skeleton/stray",
+            Some("entity/skeleton/stray_overlay"),
             1.0,
             -1.15,
             Some(HumanoidWeapon::Bow),
         ),
-        16 => (
+        EntityKind::Bogged => (
             EntityRigKind::Skeleton,
-            ["entity/skeleton/bogged", "entity/skeleton/skeleton"],
-            Some([
-                "entity/skeleton/bogged_overlay",
-                "entity/skeleton/bogged_outer",
-            ]),
-            14,
+            "entity/skeleton/bogged",
+            Some("entity/skeleton/bogged_overlay"),
             1.0,
             -1.15,
             Some(HumanoidWeapon::Bow),
         ),
         // Nether Piglins (flapping fan ears + 3D snout)
-        104 => {
+        EntityKind::Piglin => {
             let w = if ent.skin_seed % 2 == 0 {
                 HumanoidWeapon::GoldSword
             } else {
@@ -500,9 +390,8 @@ pub(super) fn append_humanoid(
             };
             (
                 EntityRigKind::Piglin,
-                ["entity/piglin/piglin", "entity/piglin/piglin"],
+                "entity/piglin/piglin",
                 None,
-                13,
                 1.0,
                 if matches!(w, HumanoidWeapon::Crossbow) {
                     -1.05
@@ -512,19 +401,17 @@ pub(super) fn append_humanoid(
                 Some(w),
             )
         }
-        105 => (
+        EntityKind::PiglinBrute => (
             EntityRigKind::Piglin,
-            ["entity/piglin/piglin_brute", "entity/piglin/piglin"],
+            "entity/piglin/piglin_brute",
             None,
-            13,
             1.0,
             -0.25,
             Some(HumanoidWeapon::GoldAxe),
         ),
-        // Players (custom online Mojang skin if loaded in EntityTextureAtlas, else 9 modern default skins)
+        // Players (custom online Mojang skin if loaded in EntityTextureAtlas, else 9 26.4.1 default skins)
         _ => {
-            let (skin_primary, skin_legacy, default_slim) =
-                resolve_default_player_skin(ent.skin_seed);
+            let (skin_primary, default_slim) = resolve_default_player_skin(ent.skin_seed);
             let is_slim = ent.custom_skin_slim.unwrap_or(default_slim);
             let kind = if is_slim {
                 EntityRigKind::PlayerSlim
@@ -542,7 +429,7 @@ pub(super) fn append_humanoid(
                 8 => Some(HumanoidWeapon::IronShovel),
                 _ => None,
             };
-            (kind, [skin_primary, skin_legacy], None, 0, 1.0, 0.0, held_w)
+            (kind, skin_primary, None, 1.0, 0.0, held_w)
         }
     };
 
@@ -561,20 +448,20 @@ pub(super) fn append_humanoid(
         scale,
     };
 
-    let custom_skin_key = if ent.entity_type == 161 && ent.uuid != [0u8; 16] {
+    let custom_skin_key = if ent.entity_kind == EntityKind::Player && ent.uuid != [0u8; 16] {
         Some(rc_assets::dynamic_skin_atlas_key(ent.uuid))
     } else {
         None
     };
     let resolved_base_keys: Vec<&str> = if let Some(ref dyn_key) = custom_skin_key {
-        vec![dyn_key.as_str(), base_keys[0], base_keys[1]]
+        vec![dyn_key.as_str(), base_key]
     } else {
-        vec![base_keys[0], base_keys[1]]
+        vec![base_key]
     };
 
     let base_rig = EntityRig::preset(rig_kind);
     let mut base_quads = base_rig.evaluate_quads(&pose);
-    if ent.entity_type == 161 {
+    if ent.entity_kind == EntityKind::Player {
         let mask = ent.skin_layers_mask;
         base_quads.retain(|q| {
             if !q.is_overlay {
@@ -599,11 +486,10 @@ pub(super) fn append_humanoid(
         white_tint,
         entity_atlas,
         &resolved_base_keys,
-        fallback_arch,
     );
 
     // W24: Dynamic 3D Player Cape (10x16x1 px) fluttering with run speed & fall velocity
-    if ent.entity_type == 161 && (ent.skin_layers_mask & 0x01) != 0 && ent.equipment[3] != 7 && !is_gliding {
+    if ent.entity_kind == EntityKind::Player && (ent.skin_layers_mask & 0x01) != 0 && ent.equipment[3] != 7 && !is_gliding {
         let cape_key = if ent.uuid != [0u8; 16] {
             Some(rc_assets::dynamic_cape_atlas_key(ent.uuid))
         } else {
@@ -627,7 +513,7 @@ pub(super) fn append_humanoid(
         }
     }
 
-    if let Some(o_keys) = outer_keys {
+    if let Some(o_key) = outer_key {
         let outer_rig = base_rig.inflated_outer_layer(0.25);
         let outer_quads = outer_rig.evaluate_quads(&pose);
         append_rig_quads(
@@ -637,8 +523,7 @@ pub(super) fn append_humanoid(
             &outer_quads,
             white_tint,
             entity_atlas,
-            &o_keys,
-            fallback_arch,
+            &[o_key],
         );
     }
 
@@ -1937,7 +1822,7 @@ mod armor_stand_tests {
             head_pitch: 0.0,
             walk_phase: 0.0,
             limb_swing_amount: 0.0,
-            entity_type: 5,
+            entity_kind: crate::EntityKind::ArmorStand,
             hurt_flash: 0.0,
             death_progress: 0.0,
             swell: 0.0,

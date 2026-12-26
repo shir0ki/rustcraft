@@ -19,6 +19,8 @@ pub enum StartupWizardAction {
     UseLocalPath(String),
     SkipWithPlaceholders,
     StartOnlineDownload { mirror_url: String },
+    /// Temporary dev-only bypass (`dev-offline` && `!release-strict`) to skip Microsoft login gate.
+    BypassLoginAndDownload { mirror_url: String },
     CancelOnlineDownload,
 }
 
@@ -69,15 +71,21 @@ pub fn show_startup_wizard_card(
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 220)))
         .show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
-                Frame::NONE
-                    .fill(BG_PRIMARY)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(CARD_WIDTH_PX);
-                        ui.spacing_mut().item_spacing.y = 12.0;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let top_pad = ((ui.available_height() - 560.0) * 0.5).max(20.0);
+                    ui.add_space(top_pad);
+                    ui.vertical_centered(|ui| {
+                        Frame::NONE
+                            .fill(BG_PRIMARY)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_width(CARD_WIDTH_PX);
+                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 10.0;
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -178,6 +186,21 @@ pub fn show_startup_wizard_card(
                                             mirror_url: state.mirror_url.trim().to_owned(),
                                         };
                                     }
+                                    if cfg!(all(feature = "dev-offline", not(feature = "release-strict"))) {
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 30.0],
+                                                egui::Button::new("跳过正版登录直接下载（临时开发绕过）"),
+                                            )
+                                            .clicked()
+                                        {
+                                            rc_assets::source::reset_asset_download_cancel();
+                                            state.downloading = true;
+                                            action = StartupWizardAction::BypassLoginAndDownload {
+                                                mirror_url: state.mirror_url.trim().to_owned(),
+                                            };
+                                        }
+                                    }
                                 }
                             });
 
@@ -199,8 +222,11 @@ pub fn show_startup_wizard_card(
                                     .color(egui::Color32::from_rgb(0x8E, 0x97, 0xA8)),
                             );
                         }
+                                });
+                            });
                     });
-            });
+                    ui.add_space(20.0);
+                });
         });
 
     action
@@ -211,6 +237,8 @@ pub fn show_startup_wizard_card(
 pub enum LoginCardAction {
     None,
     EnterOffline { username: String },
+    /// Temporary dev-only bypass (`dev-offline` && `!release-strict`) to skip Microsoft login gate.
+    BypassMicrosoftLogin { username: String },
     SwitchAccount { uuid: String },
     ClearSavedAccounts,
     StartMicrosoftLogin,
@@ -261,15 +289,21 @@ pub fn show_offline_login_card(
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 220)))
         .show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
-                Frame::NONE
-                    .fill(BG_PRIMARY)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(CARD_WIDTH_PX);
-                        ui.spacing_mut().item_spacing.y = 12.0;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let top_pad = ((ui.available_height() - 420.0) * 0.5).max(20.0);
+                    ui.add_space(top_pad);
+                    ui.vertical_centered(|ui| {
+                        Frame::NONE
+                            .fill(BG_PRIMARY)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_width(CARD_WIDTH_PX);
+                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 10.0;
 
                         ui.label(RichText::new("账号与登录").size(20.0).strong());
 
@@ -349,9 +383,21 @@ pub fn show_offline_login_card(
                                         .size(12.0)
                                         .color(egui::Color32::from_rgb(0x9A, 0xA3, 0xB5)),
                                 );
-                                if ui.button("发起设备码登录").clicked() {
-                                    action = LoginCardAction::StartMicrosoftLogin;
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("发起设备码登录").clicked() {
+                                        action = LoginCardAction::StartMicrosoftLogin;
+                                    }
+                                    if offline_allowed
+                                        && ui.button("跳过正版登录（临时开发绕过）").clicked()
+                                    {
+                                        let name = state.offline_username.trim();
+                                        let final_name =
+                                            if name.is_empty() { "Steve" } else { name };
+                                        action = LoginCardAction::BypassMicrosoftLogin {
+                                            username: final_name.to_owned(),
+                                        };
+                                    }
+                                });
                             });
 
                         if !state.status_text.is_empty() {
@@ -361,8 +407,11 @@ pub fn show_offline_login_card(
                                     .color(egui::Color32::from_rgb(0x8E, 0x97, 0xA8)),
                             );
                         }
+                                });
+                            });
                     });
-            });
+                    ui.add_space(20.0);
+                });
         });
 
     action
@@ -376,7 +425,6 @@ pub fn show_startup_or_login_card(
     state: &mut ModernStartupState,
 ) -> (StartupWizardAction, LoginCardAction) {
     if state.show_login_card {
-        let login_action = show_offline_login_card(ctx, &mut state.login);
         let mut back_clicked = false;
         egui::TopBottomPanel::top("modern_login_nav_bar")
             .frame(Frame::NONE.inner_margin(Margin::same(10)))
@@ -387,6 +435,7 @@ pub fn show_startup_or_login_card(
                     }
                 });
             });
+        let login_action = show_offline_login_card(ctx, &mut state.login);
         if back_clicked {
             state.show_login_card = false;
         }

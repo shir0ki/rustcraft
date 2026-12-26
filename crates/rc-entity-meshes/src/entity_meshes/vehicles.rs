@@ -2,47 +2,47 @@
 
 use glam::Vec3;
 
-use crate::types::EntityVertex;
+use crate::types::{EntityKind, EntityVertex};
 
 use super::{EntityAtlasLookup, push_entity_box, push_entity_box_ex};
 
-/// Resolve `(texture_key, is_raft, has_chest, fallback_wood_rgb)` for a boat/raft entity type ID.
-fn boat_variant_spec(entity_type: i32) -> (&'static str, bool, bool, [f32; 3]) {
-    match entity_type {
-        1 => ("entity/boat/acacia", false, false, [0.66, 0.35, 0.20]),
-        0 => ("entity/chest_boat/acacia", false, true, [0.66, 0.35, 0.20]),
-        8 => ("entity/boat/bamboo", true, false, [0.76, 0.67, 0.31]),
-        9 => ("entity/chest_boat/bamboo", true, true, [0.76, 0.67, 0.31]),
-        13 => ("entity/boat/birch", false, false, [0.78, 0.72, 0.49]),
-        12 => ("entity/chest_boat/birch", false, true, [0.78, 0.72, 0.49]),
-        23 => ("entity/boat/cherry", false, false, [0.89, 0.70, 0.68]),
-        24 => ("entity/chest_boat/cherry", false, true, [0.89, 0.70, 0.68]),
-        34 => ("entity/boat/dark_oak", false, false, [0.27, 0.17, 0.09]),
-        35 => (
+/// Resolve `(texture_key, is_raft, has_chest, fallback_wood_rgb)` for a boat/raft `EntityKind`.
+fn boat_variant_spec(kind: EntityKind) -> (&'static str, bool, bool, [f32; 3]) {
+    match kind {
+        EntityKind::AcaciaBoat => ("entity/boat/acacia", false, false, [0.66, 0.35, 0.20]),
+        EntityKind::AcaciaChestBoat => ("entity/chest_boat/acacia", false, true, [0.66, 0.35, 0.20]),
+        EntityKind::BambooRaft => ("entity/boat/bamboo", true, false, [0.76, 0.67, 0.31]),
+        EntityKind::BambooChestRaft => ("entity/chest_boat/bamboo", true, true, [0.76, 0.67, 0.31]),
+        EntityKind::BirchBoat => ("entity/boat/birch", false, false, [0.78, 0.72, 0.49]),
+        EntityKind::BirchChestBoat => ("entity/chest_boat/birch", false, true, [0.78, 0.72, 0.49]),
+        EntityKind::CherryBoat => ("entity/boat/cherry", false, false, [0.89, 0.70, 0.68]),
+        EntityKind::CherryChestBoat => ("entity/chest_boat/cherry", false, true, [0.89, 0.70, 0.68]),
+        EntityKind::DarkOakBoat => ("entity/boat/dark_oak", false, false, [0.27, 0.17, 0.09]),
+        EntityKind::DarkOakChestBoat => (
             "entity/chest_boat/dark_oak",
             false,
             true,
             [0.27, 0.17, 0.09],
         ),
-        78 => ("entity/boat/jungle", false, false, [0.62, 0.45, 0.32]),
-        79 => ("entity/chest_boat/jungle", false, true, [0.62, 0.45, 0.32]),
-        84 => ("entity/boat/mangrove", false, false, [0.47, 0.21, 0.19]),
-        85 => (
+        EntityKind::JungleBoat => ("entity/boat/jungle", false, false, [0.62, 0.45, 0.32]),
+        EntityKind::JungleChestBoat => ("entity/chest_boat/jungle", false, true, [0.62, 0.45, 0.32]),
+        EntityKind::MangroveBoat => ("entity/boat/mangrove", false, false, [0.47, 0.21, 0.19]),
+        EntityKind::MangroveChestBoat => (
             "entity/chest_boat/mangrove",
             false,
             true,
             [0.47, 0.21, 0.19],
         ),
-        97 => ("entity/boat/pale_oak", false, false, [0.82, 0.80, 0.78]),
-        98 => (
+        EntityKind::PaleOakBoat => ("entity/boat/pale_oak", false, false, [0.82, 0.80, 0.78]),
+        EntityKind::PaleOakChestBoat => (
             "entity/chest_boat/pale_oak",
             false,
             true,
             [0.82, 0.80, 0.78],
         ),
-        130 => ("entity/boat/spruce", false, false, [0.43, 0.30, 0.18]),
-        131 => ("entity/chest_boat/spruce", false, true, [0.43, 0.30, 0.18]),
-        92 => ("entity/chest_boat/oak", false, true, [0.64, 0.50, 0.31]),
+        EntityKind::SpruceBoat => ("entity/boat/spruce", false, false, [0.43, 0.30, 0.18]),
+        EntityKind::SpruceChestBoat => ("entity/chest_boat/spruce", false, true, [0.43, 0.30, 0.18]),
+        EntityKind::OakChestBoat => ("entity/chest_boat/oak", false, true, [0.64, 0.50, 0.31]),
         _ => ("entity/boat/oak", false, false, [0.64, 0.50, 0.31]),
     }
 }
@@ -52,7 +52,7 @@ pub fn append_boat(
     out: &mut Vec<EntityVertex>,
     origin: Vec3,
     yaw: f32,
-    entity_type: i32,
+    entity_type: EntityKind,
     walk_phase: f32,
     speed_xz: f32,
     entity_atlas: Option<&EntityAtlasLookup<'_>>,
@@ -248,11 +248,11 @@ pub fn append_minecart(
     origin: Vec3,
     yaw: f32,
     slope_pitch: f32,
-    entity_type: i32,
+    entity_type: EntityKind,
     entity_atlas: Option<&EntityAtlasLookup<'_>>,
 ) {
     let basis = glam::Mat3::from_rotation_y(yaw) * glam::Mat3::from_rotation_x(-slope_pitch);
-    let cart_rect = entity_atlas.and_then(|a| a.uv_rect("entity/minecart"));
+    let cart_rect = entity_atlas.and_then(|a| a.uv_rect("entity/minecart/minecart"));
     let (uvs, mode, col) = if let Some([u0, v0, u1, v1]) = cart_rect {
         ([[u0, v0, u1, v1]; 6], 3u32, [1.0; 3])
     } else {
@@ -349,7 +349,7 @@ pub fn append_minecart(
     // Nested 3D cargo block by minecart variant
     let cargo_center = Vec3::new(0.0, 0.46, 0.0);
     match entity_type {
-        25 => {
+        EntityKind::ChestMinecart => {
             // Chest Minecart
             let chest_rect = entity_atlas.and_then(|a| a.uv_rect("entity/chest/normal"));
             let (c_uvs, c_mode, c_col) = if let Some([u0, v0, u1, v1]) = chest_rect {
@@ -379,7 +379,7 @@ pub fn append_minecart(
                 [0.80, 0.82, 0.84],
             );
         }
-        57 => {
+        EntityKind::FurnaceMinecart => {
             // Furnace Minecart
             push_entity_box(
                 out,
@@ -400,7 +400,7 @@ pub fn append_minecart(
                 [0.16, 0.14, 0.13],
             );
         }
-        67 => {
+        EntityKind::HopperMinecart => {
             // Hopper Minecart
             push_entity_box(
                 out,
@@ -421,7 +421,7 @@ pub fn append_minecart(
                 [0.26, 0.27, 0.30],
             );
         }
-        138 => {
+        EntityKind::TntMinecart => {
             // TNT Minecart
             push_entity_box(
                 out,

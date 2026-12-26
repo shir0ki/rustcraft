@@ -1349,3 +1349,209 @@ pub fn build_vanilla_item_catalog() -> Vec<ItemDef> {
         },
     ]
 }
+
+/// Deduplicating global string interner for dynamic `minecraft:item` registry entries.
+/// Bounded strictly by the unique vanilla item set (~1,400 items) with zero growth across reloads.
+fn intern_item_str(s: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static INTERNER: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let set = INTERNER.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
+/// Format a snake_case item ID (e.g. `"cobbled_deepslate"`) into Title Case (`"Cobbled Deepslate"`).
+fn format_item_display_name(short_id: &str) -> String {
+    let mut out = String::with_capacity(short_id.len());
+    for (idx, part) in short_id.split('_').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        short_id.to_owned()
+    } else {
+        out
+    }
+}
+
+/// Dynamically construct a full [`ItemDef`] for any `minecraft:item` registry entry not present
+/// in the core bootstrap subset, eliminating silent fallbacks to `catalog[0]` (Stone).
+pub fn build_dynamic_item_def(
+    short_id: &str,
+    block_state: Option<BlockStateId>,
+    has_item_tex: bool,
+    has_block_tex: bool,
+) -> ItemDef {
+    let id = intern_item_str(short_id);
+    let name = intern_item_str(&format_item_display_name(short_id));
+
+    let is_tool_shape = short_id.ends_with("_sword")
+        || short_id.ends_with("_pickaxe")
+        || short_id.ends_with("_axe")
+        || short_id.ends_with("_shovel")
+        || short_id.ends_with("_hoe")
+        || short_id.ends_with("_spear")
+        || short_id.ends_with("_rod")
+        || matches!(
+            short_id,
+            "bow" | "crossbow" | "trident" | "mace" | "shears" | "brush" | "spyglass" | "stick"
+        );
+
+    let is_armor = short_id.ends_with("_helmet")
+        || short_id.ends_with("_chestplate")
+        || short_id.ends_with("_leggings")
+        || short_id.ends_with("_boots")
+        || short_id.ends_with("_horse_armor")
+        || short_id.ends_with("_wolf_armor")
+        || short_id.ends_with("_nautilus_armor")
+        || short_id.ends_with("_harness")
+        || matches!(short_id, "elytra" | "shield" | "turtle_helmet" | "saddle");
+
+    let is_unstackable = is_tool_shape
+        || is_armor
+        || short_id.ends_with("_bucket")
+        || short_id.ends_with("_bed")
+        || short_id.ends_with("_boat")
+        || short_id.ends_with("_chest_boat")
+        || short_id.ends_with("_raft")
+        || short_id.ends_with("_chest_raft")
+        || short_id.ends_with("_minecart")
+        || short_id.ends_with("_stew")
+        || short_id.ends_with("_soup")
+        || short_id.starts_with("music_disc_")
+        || short_id.ends_with("potion")
+        || matches!(
+            short_id,
+            "flint_and_steel"
+                | "totem_of_undying"
+                | "cake"
+                | "enchanted_book"
+                | "written_book"
+                | "writable_book"
+                | "milk_bucket"
+                | "bundle"
+                | "goat_horn"
+        );
+
+    let is_stack_16 = !is_unstackable
+        && (short_id.ends_with("_sign")
+            || short_id.ends_with("_hanging_sign")
+            || short_id.ends_with("_banner")
+            || matches!(
+                short_id,
+                "egg"
+                    | "blue_egg"
+                    | "brown_egg"
+                    | "snowball"
+                    | "ender_pearl"
+                    | "bucket"
+                    | "honey_bottle"
+                    | "armor_stand"
+                    | "wind_charge"
+            ));
+
+    let max_stack = if is_unstackable {
+        1
+    } else if is_stack_16 {
+        16
+    } else {
+        64
+    };
+
+    let is_block = block_state.is_some() || (has_block_tex && !has_item_tex);
+    let category = if is_block {
+        ItemCategory::Blocks
+    } else if is_tool_shape || is_armor {
+        ItemCategory::Tools
+    } else if short_id.contains("potion")
+        || short_id.contains("apple")
+        || short_id.contains("berry")
+        || short_id.contains("berries")
+        || short_id.contains("cooked_")
+        || short_id.contains("stew")
+        || short_id.contains("soup")
+        || matches!(
+            short_id,
+            "bread" | "carrot" | "potato" | "baked_potato" | "beetroot" | "melon_slice" | "cookie"
+                | "pumpkin_pie" | "dried_kelp" | "beef" | "porkchop" | "mutton" | "chicken"
+                | "rabbit" | "cod" | "salmon" | "tropical_fish" | "pufferfish" | "rotten_flesh"
+                | "spider_eye" | "honey_bottle"
+        )
+    {
+        ItemCategory::FoodAndPotions
+    } else {
+        ItemCategory::Materials
+    };
+
+    let tex_key_str = if is_block && !has_item_tex {
+        format!("block/{short_id}")
+    } else if has_item_tex {
+        format!("item/{short_id}")
+    } else if has_block_tex {
+        format!("block/{short_id}")
+    } else {
+        format!("item/{short_id}")
+    };
+    let texture_key = intern_item_str(&tex_key_str);
+
+    let tool_kind = if short_id.ends_with("_pickaxe") {
+        Some(ToolKind::Pickaxe)
+    } else if short_id.ends_with("_axe") {
+        Some(ToolKind::Axe)
+    } else if short_id.ends_with("_shovel") {
+        Some(ToolKind::Shovel)
+    } else if short_id.ends_with("_sword") {
+        Some(ToolKind::Sword)
+    } else {
+        None
+    };
+    let action = if let Some(bs) = block_state {
+        ItemAction::PlaceBlock(bs)
+    } else if let Some(kind) = tool_kind {
+        let tier = if short_id.starts_with("wooden_") {
+            ToolTier::Wood
+        } else if short_id.starts_with("stone_") || short_id.starts_with("copper_") {
+            ToolTier::Stone
+        } else if short_id.starts_with("iron_") {
+            ToolTier::Iron
+        } else if short_id.starts_with("diamond_")
+            || short_id.starts_with("netherite_")
+            || short_id.starts_with("golden_")
+        {
+            ToolTier::Diamond
+        } else {
+            ToolTier::None
+        };
+        ItemAction::Tool { kind, tier }
+    } else {
+        ItemAction::Material
+    };
+
+    ItemDef {
+        id,
+        name,
+        category,
+        texture_key,
+        tint: [1.0; 3],
+        hand_color: [0.68, 0.68, 0.68],
+        is_tool_shape,
+        max_stack,
+        action,
+    }
+}

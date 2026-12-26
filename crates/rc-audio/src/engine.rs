@@ -13,7 +13,7 @@ use crate::vanilla_sounds::{BlockSoundGroup, BlockSoundKind};
 
 use super::dsp::linear_attenuation;
 use super::registry::{
-    MusicContext, SoundEvent, discover_vanilla_audio, event_folder_name, jukebox_disc_by_id,
+    MusicContext, SoundEvent, discover_vanilla_audio, event_folder_name, jukebox_disc_by_name,
     map_data_category, note_block_instrument_event, note_block_pitch,
 };
 use super::worker::{AUDIO_CMD_QUEUE_CAPACITY, AudioCmd, JUKEBOX_MAX_DIST, spawn_audio_worker};
@@ -486,12 +486,13 @@ impl SoundEngine {
         pos: [f32; 3],
     ) {
         let seed = self.next_rng();
+        let jitter = (((seed % 1000) as f32) / 1000.0) * 2.0 - 1.0; // [-1.0, +1.0)
         let (vol, pitch) = match kind {
-            BlockSoundKind::Break => (1.0, 0.8),
-            BlockSoundKind::Place => (1.0, 0.8),
-            BlockSoundKind::Step => (0.15, 1.0),
-            BlockSoundKind::Hit => (0.25, 0.5),
-            BlockSoundKind::Fall => (0.50, 0.75),
+            BlockSoundKind::Break => (1.0, 0.80 + jitter * 0.06),
+            BlockSoundKind::Place => (1.0, 0.82 + jitter * 0.06),
+            BlockSoundKind::Step => (0.15, 1.0 + jitter * 0.07),
+            BlockSoundKind::Hit => (0.25, 0.52 + jitter * 0.05),
+            BlockSoundKind::Fall => (0.50, 0.75 + jitter * 0.05),
         };
         let cat = match kind {
             BlockSoundKind::Step | BlockSoundKind::Fall => SoundCategory::Players,
@@ -711,9 +712,10 @@ impl SoundEngine {
         self.music_silence_timer = (base_delay * freq_mult).max(0.5);
     }
 
-    /// N36 (v205): Start a 64-block 3D streaming Jukebox disc and duck global background music.
-    pub fn play_jukebox(&mut self, block_pos: [i32; 3], record_id: i32) -> Option<&'static str> {
-        let disc = jukebox_disc_by_id(record_id)?;
+    /// Start a 64-block 3D streaming Jukebox disc strictly from the dynamic `minecraft:jukebox_song`
+    /// registry resource name synced during Configuration.
+    pub fn play_jukebox(&mut self, block_pos: [i32; 3], song_name: &str) -> Option<&'static str> {
+        let disc = jukebox_disc_by_name(song_name)?;
         let path = self.resolve_event_path(disc.sound_event);
         let rec_audible = self.settings.category_gain(SoundCategory::Records) > 0.001;
         if rec_audible {

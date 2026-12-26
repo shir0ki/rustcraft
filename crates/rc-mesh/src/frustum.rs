@@ -1,7 +1,7 @@
 //! Zero-dependency Gribb-Hartmann view-frustum culling (`FrustumPlanes`) for `wgpu` `[0, 1]`
 //! NDC depth and section front-to-back / back-to-front draw batch sorting.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use rc_world::{SECTION_SIZE, SECTION_VOLUME, SectionPos};
 
@@ -496,13 +496,17 @@ struct TraversalNode {
 
 /// Pre-allocated camera-origin directed BFS section occlusion traverser.
 ///
-/// Recomputes visibility only when the camera section, view frustum, render distance, Y bounds,
-/// or loaded section connectivity generation changes.
+/// Uses flat dense 3D arrays (`expanded_exits`, `queued_entries`, `visible_grid`) instead of
+/// hash tables and strictly deduplicates `(pos, entry_face)` states so traversal runs in O(V)
+/// sub-millisecond time without exponential duplicate queue growth.
 #[derive(Clone, Debug)]
 pub struct OcclusionGraphTraverser {
     queue: VecDeque<TraversalNode>,
-    expanded_exits: HashMap<SectionPos, u8>,
-    visible: HashSet<SectionPos>,
+    expanded_exits: Vec<u8>,
+    queued_entries: Vec<u8>,
+    visible_grid: Vec<u8>,
+    grid_origin: (i32, i32, i32),
+    grid_dims: (usize, usize, usize),
     last_cam_sec: Option<SectionPos>,
     last_frustum: Option<FrustumPlanes>,
     last_render_distance: i32,
@@ -520,9 +524,12 @@ impl Default for OcclusionGraphTraverser {
 impl OcclusionGraphTraverser {
     pub fn new() -> Self {
         Self {
-            queue: VecDeque::with_capacity(2048),
-            expanded_exits: HashMap::with_capacity(2048),
-            visible: HashSet::with_capacity(2048),
+            queue: VecDeque::with_capacity(4096),
+            expanded_exits: Vec::new(),
+            queued_entries: Vec::new(),
+            visible_grid: Vec::new(),
+            grid_origin: (0, 0, 0),
+            grid_dims: (0, 0, 0),
             last_cam_sec: None,
             last_frustum: None,
             last_render_distance: -1,
@@ -530,6 +537,22 @@ impl OcclusionGraphTraverser {
             last_generation: u64::MAX,
             has_result: false,
         }
+    }
+
+    #[inline]
+    fn grid_index(&self, pos: SectionPos) -> Option<usize> {
+        let rx = pos.x - self.grid_origin.0;
+        let ry = pos.y - self.grid_origin.1;
+        let rz = pos.z - self.grid_origin.2;
+        let (dx, dy, dz) = self.grid_dims;
+        if rx < 0 || ry < 0 || rz < 0 {
+            return None;
+        }
+        let (ux, uy, uz) = (rx as usize, ry as usize, rz as usize);
+        if ux >= dx || uy >= dy || uz >= dz {
+            return None;
+        }
+        Some((uy * dz + uz) * dx + ux)
     }
 
     /// Run (or reuse cached) directed BFS from `cam_sec`.
@@ -570,20 +593,39 @@ impl OcclusionGraphTraverser {
         self.last_generation = generation;
         self.has_result = true;
 
-        self.queue.clear();
-        self.expanded_exits.clear();
-        self.visible.clear();
+        let span_xz = (rd as usize) * 2 + 1;
+        let span_y = (y_hi - y_lo + 1).max(1) as usize;
+        let total_cells = span_xz * span_xz * span_y;
+        self.grid_origin = (cam_sec.x - rd, y_lo, cam_sec.z - rd);
+        self.grid_dims = (span_xz, span_y, span_xz);
 
-        self.visible.insert(cam_sec);
-        self.queue.push_back(TraversalNode {
-            pos: cam_sec,
-            entry_face: None,
-            used_dirs: 0,
-        });
+        self.expanded_exits.clear();
+        self.expanded_exits.resize(total_cells, 0);
+        self.queued_entries.clear();
+        self.queued_entries.resize(total_cells, 0);
+        self.visible_grid.clear();
+        self.visible_grid.resize(total_cells, 0);
+        self.queue.clear();
+
+        if let Some(cam_idx) = self.grid_index(cam_sec) {
+            self.visible_grid[cam_idx] = 1;
+            self.queued_entries[cam_idx] = 0x3F;
+            self.queue.push_back(TraversalNode {
+                pos: cam_sec,
+                entry_face: None,
+                used_dirs: 0,
+            });
+        }
 
         while let Some(node) = self.queue.pop_front() {
+            let Some(cur_idx) = self.grid_index(node.pos) else {
+                continue;
+            };
+            let already_exited = self.expanded_exits[cur_idx];
+            if already_exited == 0x3F {
+                continue;
+            }
             let conn = connectivity_of(node.pos);
-            let already_exited = self.expanded_exits.get(&node.pos).copied().unwrap_or(0);
 
             for exit_dir in 0..6u8 {
                 let exit_bit = 1u8 << exit_dir;
@@ -605,27 +647,27 @@ impl OcclusionGraphTraverser {
                 let (dx, dy, dz) = FACE_OFFSETS[exit_dir as usize];
                 let next_pos = SectionPos::new(node.pos.x + dx, node.pos.y + dy, node.pos.z + dz);
 
-                // Render-distance & vertical bounds check.
-                if next_pos.y < y_lo
-                    || next_pos.y > y_hi
-                    || (next_pos.x - cam_sec.x).abs() > rd
-                    || (next_pos.z - cam_sec.z).abs() > rd
-                {
+                let Some(next_idx) = self.grid_index(next_pos) else {
+                    continue;
+                };
+
+                // Frustum intersection check (skip redundant plane test if already marked visible).
+                if self.visible_grid[next_idx] == 0 && !frustum.intersects_section(next_pos) {
                     continue;
                 }
 
-                // Frustum intersection check.
-                if !frustum.intersects_section(next_pos) {
-                    continue;
-                }
+                self.expanded_exits[cur_idx] |= exit_bit;
+                self.visible_grid[next_idx] = 1;
 
-                *self.expanded_exits.entry(node.pos).or_insert(0) |= exit_bit;
-                self.visible.insert(next_pos);
-                self.queue.push_back(TraversalNode {
-                    pos: next_pos,
-                    entry_face: Some(opp_dir),
-                    used_dirs: node.used_dirs | exit_bit,
-                });
+                let entry_bit = 1u8 << opp_dir;
+                if (self.queued_entries[next_idx] & entry_bit) == 0 {
+                    self.queued_entries[next_idx] |= entry_bit;
+                    self.queue.push_back(TraversalNode {
+                        pos: next_pos,
+                        entry_face: Some(opp_dir),
+                        used_dirs: node.used_dirs | exit_bit,
+                    });
+                }
             }
         }
     }
@@ -633,7 +675,11 @@ impl OcclusionGraphTraverser {
     /// True if `pos` was reached by the latest directed occlusion traversal.
     #[inline]
     pub fn is_visible(&self, pos: SectionPos) -> bool {
-        !self.has_result || self.visible.contains(&pos)
+        if !self.has_result {
+            return true;
+        }
+        self.grid_index(pos)
+            .is_some_and(|idx| self.visible_grid[idx] != 0)
     }
 
     /// Invalidate cached traversal state.

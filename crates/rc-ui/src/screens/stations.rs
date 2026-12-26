@@ -1,4 +1,6 @@
-use super::inventory::{draw_rich_item_tooltip, push_slot_decorations};
+use super::inventory::{
+    draw_rich_item_tooltip, push_quick_craft_slot_preview, push_slot_decorations,
+};
 use super::{maybe_push_slot_hover, push_java_bevel_panel};
 use rc_inventory::PlayerInventory;
 use rc_hud::{
@@ -198,6 +200,23 @@ fn draw_player_inventory_grid(
                     *hovered_out = Some((st.clone(), None));
                 }
             }
+            if let Some(ref c) = inv.active_container {
+                let proto_slot = (c.container_slot_count() + row * 9 + col) as i16;
+                push_quick_craft_slot_preview(
+                    tex_out,
+                    top_out,
+                    sx0,
+                    sy0,
+                    sx1,
+                    sy1,
+                    px,
+                    py,
+                    safe_aspect,
+                    inv,
+                    proto_slot,
+                    inv.storage[row * 9 + col].as_ref(),
+                );
+            }
             maybe_push_slot_hover(top_out, cursor_ndc, sx0, sy0, sx1, sy1);
             hitboxes.push(UiHitbox {
                 x0: sx0,
@@ -237,6 +256,23 @@ fn draw_player_inventory_grid(
             {
                 *hovered_out = Some((st.clone(), inv.hotbar_durability[col]));
             }
+        }
+        if let Some(ref c) = inv.active_container {
+            let proto_slot = (c.container_slot_count() + 27 + col) as i16;
+            push_quick_craft_slot_preview(
+                tex_out,
+                top_out,
+                sx0,
+                sy0,
+                sx1,
+                sy1,
+                px,
+                py,
+                safe_aspect,
+                inv,
+                proto_slot,
+                inv.hotbar[col].as_ref(),
+            );
         }
         maybe_push_slot_hover(top_out, cursor_ndc, sx0, sy0, sx1, sy1);
         hitboxes.push(UiHitbox {
@@ -293,6 +329,20 @@ fn draw_remote_container_slot(
             *hovered = Some((st.clone(), None));
         }
     }
+    push_quick_craft_slot_preview(
+        tex_out,
+        top_out,
+        sx0,
+        sy0,
+        sx1,
+        sy1,
+        px,
+        py,
+        safe_aspect,
+        inv,
+        slot_idx as i16,
+        inv.protocol_slot_get(slot_idx as i16),
+    );
     maybe_push_slot_hover(top_out, cursor_ndc, sx0, sy0, sx1, sy1);
     hitboxes.push(UiHitbox {
         x0: sx0,

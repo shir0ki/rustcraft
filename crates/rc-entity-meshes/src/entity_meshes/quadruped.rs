@@ -49,13 +49,9 @@ pub(super) fn append_quadruped(
         };
         let quads = rig.evaluate_quads(&pose);
         let keys: &[&str] = if ent.is_baby {
-            &[
-                "entity/ghast/happy_ghast_baby",
-                "entity/ghast/happy_ghast",
-                "entity/ghast/ghast",
-            ]
+            &["entity/ghast/happy_ghast_baby", "entity/ghast/happy_ghast"]
         } else {
-            &["entity/ghast/happy_ghast", "entity/ghast/ghast"]
+            &["entity/ghast/happy_ghast"]
         };
         append_rig_quads(
             out,
@@ -65,14 +61,12 @@ pub(super) fn append_quadruped(
             white_tint,
             entity_atlas,
             keys,
-            12,
         );
         // Harness / pilot goggles overlay layer when harnessed (`mob_bool_flag` or chest armor slot)
         if !ent.is_baby && (ent.mob_bool_flag || ent.equipment[3] != 0) {
             let harness_keys = [
                 "entity/equipment/happy_ghast_body/blue_harness",
                 "entity/equipment/happy_ghast_body/red_harness",
-                "entity/ghast/happy_ghast_harness",
             ];
             let harness_rig = rig.inflated_outer_layer(0.35);
             let h_quads: Vec<_> = harness_rig
@@ -92,7 +86,6 @@ pub(super) fn append_quadruped(
                     white_tint,
                     entity_atlas,
                     &harness_keys,
-                    12,
                 );
             } else {
                 let harness = tint_hurt([0.52, 0.30, 0.16], hurt);
@@ -299,16 +292,16 @@ pub(super) fn append_quadruped(
             "entity/horse/horse_gray",
             "entity/horse/horse_darkbrown",
         ];
-        let tex_key = match ent.entity_type {
-            37 => "entity/horse/donkey",
-            90 => "entity/horse/mule",
-            19 => "entity/camel/camel",
+        let tex_key = match ent.entity_kind {
+            crate::types::EntityKind::Donkey => "entity/horse/donkey",
+            crate::types::EntityKind::Mule => "entity/horse/mule",
+            crate::types::EntityKind::Camel => "entity/camel/camel",
             _ => HORSE_COATS[(ent.skin_seed as usize) % HORSE_COATS.len()],
         };
-        let scale = match ent.entity_type {
-            37 => 0.87,
-            90 => 0.92,
-            19 => 1.15,
+        let scale = match ent.entity_kind {
+            crate::types::EntityKind::Donkey => 0.87,
+            crate::types::EntityKind::Mule => 0.92,
+            crate::types::EntityKind::Camel => 1.15,
             _ => 1.0,
         };
         let rig = EntityRig::preset(EntityRigKind::Horse);
@@ -335,7 +328,6 @@ pub(super) fn append_quadruped(
             white_tint,
             entity_atlas,
             &[tex_key, "entity/horse/horse_chestnut"],
-            11,
         );
         return true;
     }
@@ -385,7 +377,6 @@ pub(super) fn append_quadruped(
                 white_tint,
                 entity_atlas,
                 &tex_keys,
-                12,
             );
             if tamed {
                 let collar_rig = rig.inflated_outer_layer(0.15);
@@ -399,24 +390,23 @@ pub(super) fn append_quadruped(
                     collar_tint,
                     entity_atlas,
                     &["entity/wolf/wolf_collar"],
-                    12,
                 );
             }
         } else {
             const CAT_VARIANTS: &[&str] = &[
-                "entity/cat/tabby",
-                "entity/cat/tuxedo",
-                "entity/cat/red",
-                "entity/cat/siamese",
-                "entity/cat/british_shorthair",
-                "entity/cat/calico",
-                "entity/cat/persian",
-                "entity/cat/ragdoll",
-                "entity/cat/white",
-                "entity/cat/jellie",
-                "entity/cat/all_black",
+                "entity/cat/cat_tabby",
+                "entity/cat/cat_black",
+                "entity/cat/cat_red",
+                "entity/cat/cat_siamese",
+                "entity/cat/cat_british_shorthair",
+                "entity/cat/cat_calico",
+                "entity/cat/cat_persian",
+                "entity/cat/cat_ragdoll",
+                "entity/cat/cat_white",
+                "entity/cat/cat_jellie",
+                "entity/cat/cat_all_black",
             ];
-            let tex_key = if ent.entity_type == 94 {
+            let tex_key = if ent.entity_kind == crate::types::EntityKind::Ocelot {
                 "entity/cat/ocelot"
             } else {
                 CAT_VARIANTS[(ent.skin_seed as usize) % CAT_VARIANTS.len()]
@@ -445,23 +435,35 @@ pub(super) fn append_quadruped(
                 white_tint,
                 entity_atlas,
                 &[tex_key, "entity/cat/ocelot"],
-                12,
             );
         }
         return true;
     }
 
-    // W27: Rabbit (angled leaping hind legs + long ears + 64x32 variants)
+    // W27: Rabbit (angled leaping hind legs + long ears + 26.4.1 rabbit_* variants)
     if archetype == EntityArchetype::Rabbit {
         const RABBIT_SKINS: &[&str] = &[
-            "entity/rabbit/brown",
-            "entity/rabbit/white",
-            "entity/rabbit/black",
-            "entity/rabbit/gold",
-            "entity/rabbit/salt",
-            "entity/rabbit/white_splotched",
+            "entity/rabbit/rabbit_brown",
+            "entity/rabbit/rabbit_white",
+            "entity/rabbit/rabbit_black",
+            "entity/rabbit/rabbit_gold",
+            "entity/rabbit/rabbit_salt",
+            "entity/rabbit/rabbit_white_splotched",
         ];
-        let tex_key = RABBIT_SKINS[(ent.skin_seed as usize) % RABBIT_SKINS.len()];
+        const RABBIT_BABY_SKINS: &[&str] = &[
+            "entity/rabbit/rabbit_brown_baby",
+            "entity/rabbit/rabbit_white_baby",
+            "entity/rabbit/rabbit_black_baby",
+            "entity/rabbit/rabbit_gold_baby",
+            "entity/rabbit/rabbit_salt_baby",
+            "entity/rabbit/rabbit_white_splotched_baby",
+        ];
+        let idx = (ent.skin_seed as usize) % RABBIT_SKINS.len();
+        let keys: &[&str] = if ent.is_baby {
+            &[RABBIT_BABY_SKINS[idx], RABBIT_SKINS[idx]]
+        } else {
+            &[RABBIT_SKINS[idx]]
+        };
         let hop = (ent.walk_phase * 2.2).sin().abs() * 0.75 * amp;
         let rig = EntityRig::preset(EntityRigKind::Rabbit);
         let pose = RigPose {
@@ -486,8 +488,7 @@ pub(super) fn append_quadruped(
             &quads,
             tint_hurt([1.0, 1.0, 1.0], hurt),
             entity_atlas,
-            &[tex_key, "entity/rabbit/brown"],
-            12,
+            keys,
         );
         return true;
     }
@@ -511,10 +512,11 @@ pub(super) fn append_quadruped(
         };
         if archetype == EntityArchetype::Fox {
             let snow = ent.variant_id == 1;
-            let keys: [&str; 2] = if snow {
-                ["entity/fox/snow_fox", "entity/fox/fox"]
-            } else {
-                ["entity/fox/fox", "entity/fox/snow_fox"]
+            let keys: &[&str] = match (snow, ent.is_baby) {
+                (true, true) => &["entity/fox/fox_snow_baby", "entity/fox/fox_snow"],
+                (true, false) => &["entity/fox/fox_snow"],
+                (false, true) => &["entity/fox/fox_baby", "entity/fox/fox"],
+                (false, false) => &["entity/fox/fox"],
             };
             let rig = EntityRig::preset(EntityRigKind::Fox);
             let quads = rig.evaluate_quads(&pose);
@@ -525,15 +527,14 @@ pub(super) fn append_quadruped(
                 &quads,
                 white_tint,
                 entity_atlas,
-                &keys,
-                10,
+                keys,
             );
         } else {
             const PANDA_SKINS: &[&str] = &[
                 "entity/panda/panda",
-                "entity/panda/lazy_panda",
-                "entity/panda/playful_panda",
-                "entity/panda/brown_panda",
+                "entity/panda/panda_lazy",
+                "entity/panda/panda_playful",
+                "entity/panda/panda_brown",
             ];
             let key = PANDA_SKINS[(ent.skin_seed as usize) % PANDA_SKINS.len()];
             let rig = EntityRig::preset(EntityRigKind::Panda);
@@ -546,13 +547,12 @@ pub(super) fn append_quadruped(
                 white_tint,
                 entity_atlas,
                 &[key, "entity/panda/panda"],
-                12,
             );
         }
         return true;
     }
 
-    // W27: Chicken (64x32 UV rig: flat beak, red wattle, rapid wing flap while falling)
+    // W27: Chicken (26.4.1 chicken_temperate UV rig: flat beak, red wattle, rapid wing flap while falling)
     if archetype == EntityArchetype::Chicken {
         let white_tint = tint_hurt([1.0, 1.0, 1.0], hurt);
         let falling = ent.vel_y < -0.5;
@@ -577,6 +577,14 @@ pub(super) fn append_quadruped(
             scale: 1.0,
         };
         let quads = rig.evaluate_quads(&pose);
+        let keys: &[&str] = if ent.is_baby {
+            &[
+                "entity/chicken/chicken_temperate_baby",
+                "entity/chicken/chicken_temperate",
+            ]
+        } else {
+            &["entity/chicken/chicken_temperate"]
+        };
         append_rig_quads(
             out,
             origin,
@@ -584,8 +592,7 @@ pub(super) fn append_quadruped(
             &quads,
             white_tint,
             entity_atlas,
-            &["entity/chicken/temperate_chicken", "entity/chicken"],
-            12,
+            keys,
         );
         return true;
     }
@@ -631,13 +638,20 @@ pub(super) fn append_quadruped(
         };
         match archetype {
             EntityArchetype::Cow => {
-                let is_mooshroom = ent.entity_type == 89;
+                let is_mooshroom = ent.entity_kind == crate::types::EntityKind::Mooshroom;
                 let rig = EntityRig::preset(EntityRigKind::QuadrupedCow);
                 let quads = rig.evaluate_quads(&pose);
-                let keys: [&str; 2] = if is_mooshroom {
-                    ["entity/cow/red_mooshroom", "entity/cow/cow"]
-                } else {
-                    ["entity/cow/temperate_cow", "entity/cow/cow"]
+                let keys: &[&str] = match (is_mooshroom, ent.is_baby) {
+                    (true, true) => &[
+                        "entity/cow/mooshroom_red_baby",
+                        "entity/cow/mooshroom_red",
+                    ],
+                    (true, false) => &["entity/cow/mooshroom_red"],
+                    (false, true) => &[
+                        "entity/cow/cow_temperate_baby",
+                        "entity/cow/cow_temperate",
+                    ],
+                    (false, false) => &["entity/cow/cow_temperate"],
                 };
                 append_rig_quads(
                     out,
@@ -646,8 +660,7 @@ pub(super) fn append_quadruped(
                     &quads,
                     white_tint,
                     entity_atlas,
-                    &keys,
-                    11,
+                    keys,
                 );
                 if is_mooshroom {
                     // Crossed 3D red mushrooms sprouting from Mooshroom's back
@@ -678,6 +691,11 @@ pub(super) fn append_quadruped(
             EntityArchetype::Pig => {
                 let rig = EntityRig::preset(EntityRigKind::QuadrupedPig);
                 let quads = rig.evaluate_quads(&pose);
+                let keys: &[&str] = if ent.is_baby {
+                    &["entity/pig/pig_temperate_baby", "entity/pig/pig_temperate"]
+                } else {
+                    &["entity/pig/pig_temperate"]
+                };
                 append_rig_quads(
                     out,
                     origin,
@@ -685,8 +703,7 @@ pub(super) fn append_quadruped(
                     &quads,
                     white_tint,
                     entity_atlas,
-                    &["entity/pig/temperate_pig", "entity/pig/pig"],
-                    10,
+                    keys,
                 );
                 let saddled = ent.mob_bool_flag || ent.equipment[3] != 0;
                 if saddled {
@@ -699,22 +716,23 @@ pub(super) fn append_quadruped(
                         &saddle_quads,
                         white_tint,
                         entity_atlas,
-                        &[
-                            "entity/pig/pig_saddle",
-                            "entity/equipment/pig_saddle/saddle",
-                        ],
-                        10,
+                        &["entity/equipment/pig_saddle/saddle"],
                     );
                 }
             }
             _ => {
-                // Sheep: bare inner layer (`entity/sheep/sheep`) + 16-color dyed inflated wool (`entity/sheep/sheep_fur`)
+                // Sheep: bare inner layer (`entity/sheep/sheep`) + 16-color dyed inflated wool (`entity/sheep/sheep_wool`)
                 // Vanilla Sheep metadata index 17 byte: bit 0x10 = sheared, bits 0x0F = wool dye index (0..=15).
                 let sheared = (ent.mob_data_byte & 0x10) != 0;
                 let dye_idx = (ent.mob_data_byte & 0x0F) as usize;
                 let wool_rgb = tint_hurt(SHEEP_WOOL_RGB[dye_idx], hurt);
                 let rig = EntityRig::preset(EntityRigKind::QuadrupedSheep);
                 let base_quads = rig.evaluate_quads(&pose);
+                let base_keys: &[&str] = if ent.is_baby {
+                    &["entity/sheep/sheep_baby", "entity/sheep/sheep"]
+                } else {
+                    &["entity/sheep/sheep"]
+                };
                 append_rig_quads(
                     out,
                     origin,
@@ -722,12 +740,16 @@ pub(super) fn append_quadruped(
                     &base_quads,
                     white_tint,
                     entity_atlas,
-                    &["entity/sheep/sheep"],
-                    12,
+                    base_keys,
                 );
                 if !sheared {
-                    let fur_rig = rig.inflated_outer_layer(0.6);
+                    let fur_rig = EntityRig::sheep_wool_64x32();
                     let fur_quads = fur_rig.evaluate_quads(&pose);
+                    let wool_keys: &[&str] = if ent.is_baby {
+                        &["entity/sheep/sheep_wool_baby", "entity/sheep/sheep_wool"]
+                    } else {
+                        &["entity/sheep/sheep_wool"]
+                    };
                     append_rig_quads(
                         out,
                         origin,
@@ -735,8 +757,7 @@ pub(super) fn append_quadruped(
                         &fur_quads,
                         wool_rgb,
                         entity_atlas,
-                        &["entity/sheep/sheep_fur", "entity/sheep/sheep_wool"],
-                        12,
+                        wool_keys,
                     );
                 }
             }

@@ -3,6 +3,7 @@
 use super::*;
 
 mod dig_math;
+mod mining;
 mod outlines;
 
 pub use dig_math::{
@@ -23,24 +24,27 @@ impl App {
 
     pub(crate) fn current_target(&self) -> Option<RaycastHit> {
         let fwd = self.camera.forward();
+        let eye = self.camera.pos + self.camera.view_bob_offset;
         raycast_block(
             &self.world,
             &self.registry,
-            SimVec3::new(
-                self.camera.pos.x as f64,
-                self.camera.pos.y as f64,
-                self.camera.pos.z as f64,
-            ),
+            SimVec3::new(eye.x as f64, eye.y as f64, eye.z as f64),
             SimVec3::new(fwd.x as f64, fwd.y as f64, fwd.z as f64),
             REACH_DISTANCE,
         )
     }
 
     pub(crate) fn remesh_around(&mut self, wx: i32, wy: i32, wz: i32) {
-        // Fast local incremental 16-level sky & torch/glowstone light BFS (3x3 chunk neighborhood)
         let has_sky = self.dimension == Dimension::Overworld;
-        self.world
-            .update_light_around_with_sky(&self.registry, wx, wy, wz, has_sky);
+        if self.net.is_none() {
+            self.world
+                .update_light_around_with_sky(&self.registry, wx, wy, wz, has_sky);
+        } else {
+            // Fast 5us column+neighbor skylight update for instant 0-frame dig lighting without
+            // triggering full-world light recomputation on the main thread.
+            self.world
+                .update_block_light_fast(&self.registry, wx, wy, wz, has_sky);
+        }
 
         let sx = wx.div_euclid(16);
         let sy = wy.div_euclid(16);
@@ -48,6 +52,23 @@ impl App {
         let lx = wx.rem_euclid(16);
         let ly = wy.rem_euclid(16);
         let lz = wz.rem_euclid(16);
+        let center_sp = SectionPos::new(sx, sy, sz);
+
+        // Synchronously remesh ONLY the single modified section for instant 0-frame feedback.
+        if self.world.section(center_sp).is_some() {
+            let mesh = mesh_section(&self.world, &self.registry, center_sp);
+            let tints = self.resolve_section_biome_tints(center_sp);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.upsert_section_mesh(center_sp, &mesh, tints);
+            }
+            if mesh.is_empty() {
+                self.mesh_cache.remove(&center_sp);
+            } else {
+                self.mesh_cache.insert(center_sp, mesh);
+            }
+        }
+
+        // Submit touched border neighbor sections asynchronously via Urgent priority (zero main-thread stall).
         let dxs: &[i32] = if lx == 0 {
             &[-1, 0]
         } else if lx == 15 {
@@ -69,48 +90,23 @@ impl App {
         } else {
             &[0]
         };
-        let mut dirty = Vec::with_capacity(14);
-        // Always include face neighbors for smooth light propagation + full edge/corner neighbors on section borders
-        for (dx, dy, dz) in [
-            (0, 0, 0),
-            (-1, 0, 0),
-            (1, 0, 0),
-            (0, -1, 0),
-            (0, 1, 0),
-            (0, 0, -1),
-            (0, 0, 1),
-        ] {
-            dirty.push(SectionPos::new(sx + dx, sy + dy, sz + dz));
-        }
+        let mut neighbors = Vec::with_capacity(8);
         for &dx in dxs {
             for &dy in dys {
                 for &dz in dzs {
-                    dirty.push(SectionPos::new(sx + dx, sy + dy, sz + dz));
+                    let sp = SectionPos::new(sx + dx, sy + dy, sz + dz);
+                    if sp != center_sp && self.world.section(sp).is_some() {
+                        neighbors.push(sp);
+                    }
                 }
             }
         }
-        dirty.sort_unstable_by_key(|p| (p.x, p.y, p.z));
-        dirty.dedup();
-        dirty.retain(|p| self.world.section(*p).is_some());
-
-        let built: Vec<(SectionPos, SectionMesh)> = {
-            use rayon::prelude::*;
-            let world = &self.world;
-            let registry = &self.registry;
-            dirty
-                .par_iter()
-                .map(|&dsp| (dsp, mesh_section(world, registry, dsp)))
-                .collect()
-        };
-        for (dsp, mesh) in built {
-            let tints = self.resolve_section_biome_tints(dsp);
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.upsert_section_mesh(dsp, &mesh, tints);
-            }
-            if mesh.is_empty() {
-                self.mesh_cache.remove(&dsp);
-            } else {
-                self.mesh_cache.insert(dsp, mesh);
+        if !neighbors.is_empty() {
+            let reg_arc = self.shared_registry();
+            for sp in neighbors {
+                let world_arc = Arc::new(self.world.section_window(sp));
+                self.async_mesher
+                    .submit_urgent(sp, world_arc, Arc::clone(&reg_arc));
             }
         }
     }
@@ -210,261 +206,8 @@ impl App {
     #[cfg(not(feature = "offline-sandbox"))]
     pub(crate) fn propagate_redstone(&mut self, _origin: [i32; 3]) {}
 
-    pub(crate) fn complete_break_block(&mut self, hit: RaycastHit) {
-        self.gamepad.trigger_rumble(
-            crate::gamepad::RumblePreset::BlockBreak,
-            self.settings.controls.gamepad_rumble,
-        );
-        let [bx, by, bz] = hit.block;
-        let old = self.world.get_block(bx, by, bz);
-        let old_props = self.registry.get(old);
-        let unbreakable = rc_world::block_dig_spec(&old_props.name).hardness < 0.0
-            || mining_props(old).hardness < 0.0;
-        if self.inventory.mode == GameMode::Survival && unbreakable {
-            return;
-        }
-        let replacement = if old_props.is_waterlogged && !old_props.is_water {
-            self.registry.water_state_id()
-        } else {
-            BlockStateId::AIR
-        };
-        let partner_y = match old_props.state_prop("half") {
-            Some("lower") => Some(by + 1),
-            Some("upper") => Some(by - 1),
-            _ => None,
-        };
-        self.world.set_block(bx, by, bz, replacement);
-        if let Some(py) = partner_y {
-            let p_state = self.world.get_block(bx, py, bz);
-            let p_props = self.registry.get(p_state);
-            if p_props.name == old_props.name {
-                let p_repl = if p_props.is_waterlogged && !p_props.is_water {
-                    self.registry.water_state_id()
-                } else {
-                    BlockStateId::AIR
-                };
-                self.world.set_block(bx, py, bz, p_repl);
-            }
-        }
-        if self.chests.active_pos == Some([bx, by, bz]) {
-            self.chests.active_pos = None;
-            if self.screen == ScreenState::Chest {
-                self.screen = ScreenState::InGame;
-            }
-        }
-        let chest_spilled = self.chests.remove_at([bx, by, bz]);
-        if self.net.is_none() {
-            for stack in chest_spilled {
-                if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
-                    self.drops.spawn(
-                        Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                        def.id,
-                        stack.count,
-                        def.hand_color,
-                    );
-                }
-            }
-        }
-        let broken_furnace = if self.block_entities.active_furnace_pos == Some([bx, by, bz]) {
-            self.block_entities.active_furnace_pos = None;
-            self.block_entities.furnaces.remove(&[bx, by, bz]);
-            if self.screen == ScreenState::Furnace {
-                self.screen = ScreenState::InGame;
-            }
-            Some(std::mem::take(&mut self.inventory.furnace))
-        } else {
-            self.block_entities.remove_furnace_at([bx, by, bz])
-        };
-        if self.net.is_none() {
-            if let Some(fs) = broken_furnace {
-                for stack in [fs.input, fs.fuel, fs.output].into_iter().flatten() {
-                    if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
-                        self.drops.spawn(
-                            Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                            def.id,
-                            stack.count,
-                            def.hand_color,
-                        );
-                    }
-                }
-            }
-        }
-        let spilled = self.block_entities.remove_at([bx, by, bz]);
-        if self.net.is_none() {
-            for item_id in spilled {
-                let col = self
-                    .inventory
-                    .find_catalog_idx(item_id)
-                    .map(|idx| self.inventory.catalog[idx].hand_color)
-                    .unwrap_or([0.75, 0.45, 0.35]);
-                self.drops.spawn(
-                    Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                    item_id,
-                    1,
-                    col,
-                );
-            }
-        }
-        self.remesh_around(bx, by, bz);
-        let (tid, tint) = self.particle_tile_and_tint(old, hit.block);
-        self.particles
-            .spawn_block_break_textured(hit.block, old, tid, tint);
-        let old_name = self.registry.get(old).name.to_ascii_lowercase();
-        let ore_xp = if old_name.contains("diamond_ore") || old_name.contains("emerald_ore") {
-            5
-        } else if old_name.contains("redstone_ore")
-            || old_name.contains("lapis_ore")
-            || old_name.contains("quartz_ore")
-        {
-            3
-        } else if old_name.contains("coal_ore")
-            || old_name.contains("nether_gold_ore")
-            || old_name.contains("sculk")
-        {
-            1
-        } else {
-            0
-        };
-        if self.net.is_none() && ore_xp > 0 {
-            self.inventory.add_xp_points(ore_xp);
-        }
-
-        #[cfg(feature = "offline-sandbox")]
-        if RedstoneNetwork::is_redstone_block(old) {
-            self.propagate_redstone([bx, by, bz]);
-        }
-        if self.net.is_none() && self.inventory.mode == GameMode::Survival {
-            let (tool_kind, tool_tier) = self.inventory.held_tool();
-            if can_harvest_drop(old, tool_kind, tool_tier) {
-                if let Some(drop_id) = mining_props(old).drop_item_id {
-                    let col = self
-                        .inventory
-                        .find_catalog_idx(drop_id)
-                        .map(|idx| self.inventory.catalog[idx].hand_color)
-                        .unwrap_or([0.65, 0.65, 0.65]);
-                    self.drops.spawn(
-                        Vec3::new(bx as f32 + 0.5, by as f32 + 0.45, bz as f32 + 0.5),
-                        drop_id,
-                        1,
-                        col,
-                    );
-                }
-            }
-        }
-
-        let old_name = self.registry.get(old).name.as_ref();
-        let group = crate::vanilla_sounds::BlockSoundGroup::from_block_name(old_name);
-        self.audio.play_block_sound(
-            group,
-            crate::vanilla_sounds::BlockSoundKind::Break,
-            [
-                hit.block[0] as f32 + 0.5,
-                hit.block[1] as f32 + 0.5,
-                hit.block[2] as f32 + 0.5,
-            ],
-        );
-        if let Some(net) = self.net.as_mut() {
-            let seq = net.send_dig(bx, by, bz, normal_to_mc_face(hit.normal));
-            self.block_predictions.record_with_seq(seq, [bx, by, bz], old);
-        }
-    }
-
-    pub(crate) fn try_primary_attack_or_mine(&mut self) {
-        self.hand_swing = 1.0;
-        self.edition_state.on_swing();
-        if let Some(net) = self.net.as_ref() {
-            net.send_swing(true);
-            let origin = [self.camera.pos.x, self.camera.pos.y, self.camera.pos.z];
-            let block_dist = self
-                .current_target()
-                .map(|hit| {
-                    let cx = origin[0].clamp(hit.block[0] as f32, hit.block[0] as f32 + 1.0);
-                    let cy = origin[1].clamp(hit.block[1] as f32, hit.block[1] as f32 + 1.0);
-                    let cz = origin[2].clamp(hit.block[2] as f32, hit.block[2] as f32 + 1.0);
-                    ((cx - origin[0]).powi(2) + (cy - origin[1]).powi(2) + (cz - origin[2]).powi(2))
-                        .sqrt()
-                })
-                .unwrap_or(f32::INFINITY);
-            let fwd = self.camera.forward();
-            let dir = [fwd.x, fwd.y, fwd.z];
-            if let Some((eid, dist)) =
-                self.entities
-                    .raycast_entity(origin, dir, 4.2, Some(self.local_entity_id))
-            {
-                if dist < block_dist {
-                    self.combat.attack_speed_hz = self.inventory.held_attack_speed_hz();
-                    self.combat.cooldown_secs =
-                        (1.0 / self.combat.attack_speed_hz.max(0.4)).max(0.1);
-                    net.send_interact_entity(eid, true, self.was_sneaking);
-                    self.entities.trigger_hurt(eid);
-                    self.audio.play(SoundEvent::Hurt);
-                    return;
-                }
-            }
-        }
-        let (_, tool_tier) = self.inventory.held_tool();
-        let base_dmg = self.inventory.armor_loadout.melee_bonus()
-            + match tool_tier {
-                rc_data::blocks::ToolTier::Diamond => 7.0,
-                rc_data::blocks::ToolTier::Iron => 6.0,
-                rc_data::blocks::ToolTier::Stone => 5.0,
-                rc_data::blocks::ToolTier::Wood => 4.0,
-                rc_data::blocks::ToolTier::None => 2.0,
-            };
-        let (dmg, is_crit, _) = self.combat.strike_with_sprint(
-            base_dmg,
-            self.player.vel.y < -0.05,
-            self.player.on_ground,
-            self.was_sprinting,
-        );
-        #[cfg(not(feature = "offline-sandbox"))]
-        let _ = (dmg, is_crit);
-        #[cfg(feature = "offline-sandbox")]
-        if self.net.is_none() {
-        if let Some(outcome) = self.mobs.try_melee_attack(
-            self.camera.pos,
-            self.camera.forward(),
-            dmg,
-            4.2,
-            &self.world,
-            &self.registry,
-        ) {
-            self.audio.play(SoundEvent::Hurt);
-            if is_crit {
-                self.particles.spawn_crit_stars(outcome.mob_pos);
-                self.particles.spawn_death_puff(outcome.mob_pos);
-            } else {
-                self.particles.spawn_crit_stars(outcome.mob_pos);
-            }
-            if self.inventory.damage_selected_tool(0.025) {
-                self.audio.play(SoundEvent::BreakWood);
-                self.set_toast("TOOL BROKE!");
-            }
-            if outcome.killed {
-                self.inventory.add_xp_points(outcome.xp);
-                if let Some((item_id, qty)) = outcome.loot_item {
-                    let col = self
-                        .inventory
-                        .find_catalog_idx(item_id)
-                        .map(|idx| self.inventory.catalog[idx].hand_color)
-                        .unwrap_or([0.85, 0.72, 0.42]);
-                    self.drops.spawn(outcome.mob_pos, item_id, qty, col);
-                    self.set_toast(format!("Slain {} (+{qty} {item_id})", outcome.mob_name));
-                }
-            }
-            return;
-        }
-        }
-        if self.inventory.mode == GameMode::Creative {
-            if let Some(hit) = self.current_target() {
-                self.complete_break_block(hit);
-            }
-        } else {
-            self.mining_held = true;
-        }
-    }
-
     pub(crate) fn try_interact_or_place(&mut self) {
+        self.sync_held_slot_to_server();
         self.hand_swing = 1.0;
 
         let block_hit = self.current_target();
@@ -499,21 +242,19 @@ impl App {
                 let [bx, by, bz] = hit.block;
                 let target_blk = self.world.get_block(bx, by, bz);
                 let target_props = self.registry.get(target_blk);
-                let workstation_screen = if target_blk == CRAFTING_TABLE {
-                    Some(ScreenState::CraftingTable)
-                } else if target_blk == FURNACE {
-                    Some(ScreenState::Furnace)
-                } else if target_blk == CHEST {
-                    Some(ScreenState::Chest)
-                } else if target_blk == ENCHANTING_TABLE {
-                    Some(ScreenState::EnchantingTable)
-                } else {
-                    workstation_screen_for_block_name(&target_props.name)
-                };
                 let target_name_low = target_props.name.to_ascii_lowercase();
                 let bare_target = target_name_low
                     .strip_prefix("minecraft:")
                     .unwrap_or(&target_name_low);
+                let workstation_screen = match bare_target {
+                    "crafting_table" => Some(ScreenState::CraftingTable),
+                    "furnace" | "blast_furnace" | "smoker" => Some(ScreenState::Furnace),
+                    "chest" | "trapped_chest" | "ender_chest" | "barrel" => {
+                        Some(ScreenState::Chest)
+                    }
+                    "enchanting_table" => Some(ScreenState::EnchantingTable),
+                    _ => workstation_screen_for_block_name(&target_props.name),
+                };
                 if matches!(
                     bare_target,
                     "command_block" | "chain_command_block" | "repeating_command_block"
@@ -581,14 +322,11 @@ impl App {
                             | "dragon_egg"
                             | "beacon"
                     );
+                let is_bed = bare_target.ends_with("_bed")
+                    || target_props.shape == rc_world::BlockShape::Bed;
                 let is_functional = workstation_screen.is_some()
                     || is_interactive_vanilla
-                    || target_blk == LEVER_OFF
-                    || target_blk == LEVER_ON
-                    || target_blk == OAK_DOOR_CLOSED
-                    || target_blk == OAK_DOOR_OPEN
-                    || target_blk == RED_BED
-                    || target_props.shape == rc_world::BlockShape::Bed
+                    || is_bed
                     || is_respawn_anchor
                     || is_campfire;
 
@@ -602,7 +340,7 @@ impl App {
                     return;
                 }
 
-                if target_blk == RED_BED || target_props.shape == rc_world::BlockShape::Bed {
+                if is_bed {
                     match rc_world::dimension::use_bed_in_dimension(self.dimension) {
                         rc_world::dimension::BedUseOutcome::Explode { power } => {
                             self.world.set_block(bx, by, bz, BlockStateId::AIR);
@@ -859,7 +597,13 @@ impl App {
                     self.push_chat(format!("[SIGN] {msg}"));
                     return;
                 }
-                if target_blk == LEVER_OFF || target_blk == LEVER_ON {
+                let target_short = self
+                    .registry
+                    .get(target_blk)
+                    .name
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(self.registry.get(target_blk).name.as_ref());
+                if target_short == "lever" && (target_blk == LEVER_OFF || target_blk == LEVER_ON) {
                     let toggled = if target_blk == LEVER_OFF {
                         LEVER_ON
                     } else {
@@ -876,7 +620,9 @@ impl App {
                     });
                     return;
                 }
-                if target_blk == OAK_DOOR_CLOSED || target_blk == OAK_DOOR_OPEN {
+                if matches!(target_short, "oak_door" | "oak_door_open")
+                    && (target_blk == OAK_DOOR_CLOSED || target_blk == OAK_DOOR_OPEN)
+                {
                     let toggled = if target_blk == OAK_DOOR_CLOSED {
                         OAK_DOOR_OPEN
                     } else {
@@ -1028,13 +774,26 @@ impl App {
                         if let Some(hit) = self.current_target() {
                             let [bx, by, bz] = hit.block;
                             let [px, py, pz] = hit.place_pos;
-                            if self.world.get_block(bx, by, bz) == rc_data::blocks::OBSIDIAN {
+                            let hit_blk_name = self
+                                .registry
+                                .get(self.world.get_block(bx, by, bz))
+                                .name
+                                .as_ref();
+                            let hit_blk_short = hit_blk_name
+                                .strip_prefix("minecraft:")
+                                .unwrap_or(hit_blk_name);
+                            if hit_blk_short == "obsidian" {
                                 // O(width + height) outward ray scan per axis (max 2 frame validations)
+                                let portal_state = self
+                                    .registry
+                                    .find_by_name("nether_portal")
+                                    .unwrap_or(NETHER_PORTAL);
                                 let mut lit = false;
                                 for axis_x in [true, false] {
                                     let is_interior = |w: &World, x: i32, y: i32, z: i32| {
                                         let blk = w.get_block(x, y, z);
-                                        blk == BlockStateId::AIR || blk == NETHER_PORTAL
+                                        blk == BlockStateId::AIR
+                                            || self.registry.get(blk).name.contains("nether_portal")
                                     };
                                     if !is_interior(&self.world, px, py, pz) {
                                         continue;
@@ -1082,8 +841,9 @@ impl App {
                                     } else {
                                         [px, py + min_v - 1, pz + min_u - 1]
                                     };
-                                    if rc_world::dimension::is_valid_nether_portal_frame(
+                                    if rc_world::dimension::is_valid_nether_portal_frame_with_registry(
                                         &self.world,
+                                        &self.registry,
                                         origin,
                                         axis_x,
                                         width,
@@ -1096,7 +856,7 @@ impl App {
                                                 } else {
                                                     (origin[0], origin[1] + fv, origin[2] + fu)
                                                 };
-                                                self.world.set_block(wx, wy, wz, NETHER_PORTAL);
+                                                self.world.set_block(wx, wy, wz, portal_state);
                                                 self.remesh_around(wx, wy, wz);
                                             }
                                         }
@@ -1137,17 +897,19 @@ impl App {
                         if let Some(hit) = self.current_target() {
                             let [px, py, pz] = hit.place_pos;
                             let [bx, by, bz] = hit.block;
-                            let target_pos = if self.world.get_block(px, py, pz)
-                                == rc_data::blocks::WATER
+                            let target_pos = if self
+                                .registry
+                                .get(self.world.get_block(px, py, pz))
+                                .is_water
                             {
                                 Some([px, py, pz])
-                            } else if self.world.get_block(bx, by, bz) == rc_data::blocks::WATER {
+                            } else if self.registry.get(self.world.get_block(bx, by, bz)).is_water {
                                 Some([bx, by, bz])
                             } else {
                                 None
                             };
                             if let Some([wx, wy, wz]) = target_pos {
-                                self.world.set_block(wx, wy, wz, rc_data::blocks::AIR);
+                                self.world.set_block(wx, wy, wz, BlockStateId::AIR);
                                 self.remesh_around(wx, wy, wz);
                                 self.inventory.replace_selected_item("water_bucket");
                                 self.audio.play(SoundEvent::Drink);
@@ -1157,7 +919,8 @@ impl App {
                     } else if def.id == "water_bucket" {
                         if let Some(hit) = self.current_target() {
                             let [px, py, pz] = hit.place_pos;
-                            self.world.set_block(px, py, pz, rc_data::blocks::WATER);
+                            let water_state = self.registry.water_state_id();
+                            self.world.set_block(px, py, pz, water_state);
                             self.remesh_around(px, py, pz);
                             self.inventory.replace_selected_item("bucket");
                             self.audio.play_at(
@@ -1170,13 +933,17 @@ impl App {
                         if let Some(hit) = self.current_target() {
                             let [bx, by, bz] = hit.block;
                             let blk = self.world.get_block(bx, by, bz);
-                            if (blk == GRASS || blk == DIRT)
-                                && self.world.get_block(bx, by + 1, bz) == rc_data::blocks::AIR
+                            let blk_name = self.registry.get(blk).name.as_ref();
+                            let blk_short = blk_name.strip_prefix("minecraft:").unwrap_or(blk_name);
+                            if matches!(blk_short, "grass_block" | "dirt" | "moss_block")
+                                && self.world.get_block(bx, by + 1, bz) == BlockStateId::AIR
                             {
                                 let flora = if (bx + bz) & 1 == 0 {
-                                    TALL_GRASS
+                                    self.registry
+                                        .find_by_name("short_grass")
+                                        .unwrap_or(TALL_GRASS)
                                 } else {
-                                    POPPY
+                                    self.registry.find_by_name("poppy").unwrap_or(POPPY)
                                 };
                                 self.world.set_block(bx, by + 1, bz, flora);
                                 self.remesh_around(bx, by + 1, bz);
@@ -1234,29 +1001,64 @@ impl App {
                         ));
                     }
                 }
-                ItemAction::PlaceBlock(block) => {
+                ItemAction::PlaceBlock(fallback_block) => {
+                    let block = self
+                        .registry
+                        .find_by_name(def.id)
+                        .unwrap_or(fallback_block);
                     if let Some(hit) = self.current_target() {
-                        let [px, py, pz] = hit.place_pos;
+                        let [hx, hy, hz] = hit.block;
+                        let hit_blk = self.world.get_block(hx, hy, hz);
+                        let hit_name = self.registry.get(hit_blk).name.as_ref();
+                        let hit_short = hit_name.strip_prefix("minecraft:").unwrap_or(hit_name);
+                        let is_replaceable = matches!(
+                            hit_short,
+                            "air"
+                                | "cave_air"
+                                | "void_air"
+                                | "short_grass"
+                                | "tall_grass"
+                                | "fern"
+                                | "large_fern"
+                                | "dead_bush"
+                                | "vine"
+                                | "glow_lichen"
+                                | "seagrass"
+                                | "tall_seagrass"
+                                | "water"
+                                | "lava"
+                                | "fire"
+                                | "soul_fire"
+                        );
+                        let [px, py, pz] = if is_replaceable {
+                            hit.block
+                        } else {
+                            hit.place_pos
+                        };
                         if !(-64..=319).contains(&py)
                             || (!self.fly_mode && self.player.overlaps_block(px, py, pz))
                         {
                             return;
                         }
+                        let prev_block_state = self.world.get_block(px, py, pz);
                         self.world.set_block(px, py, pz, block);
-                        if block == CHEST {
+                        let placed_name = self.registry.get(block).name.to_ascii_lowercase();
+                        let placed_short = placed_name
+                            .strip_prefix("minecraft:")
+                            .unwrap_or(&placed_name);
+                        if placed_short == "chest" || placed_short == "trapped_chest" {
                             self.block_entities.register_chest([px, py, pz], 0.0);
-                        } else if block == TORCH {
+                        } else if placed_short == "torch" || placed_short == "soul_torch" {
                             self.block_entities.register_torch([px, py, pz]);
-                        } else if block == FURNACE {
+                        } else if placed_short == "furnace" {
                             self.block_entities.register_lit_furnace([px, py, pz]);
                             self.block_entities.register_furnace_state(
                                 [px, py, pz],
                                 crate::block_entities::FurnaceVariant::Furnace,
                             );
-                        } else if block == ENCHANTING_TABLE {
+                        } else if placed_short == "enchanting_table" {
                             self.block_entities.register_enchanting_table([px, py, pz]);
                         } else {
-                            let placed_name = self.registry.get(block).name.to_ascii_lowercase();
                             if placed_name.contains("copper_chest") {
                                 self.block_entities
                                     .register_chest_ex([px, py, pz], 0.0, true);
@@ -1330,11 +1132,13 @@ impl App {
                             crate::vanilla_sounds::BlockSoundKind::Place,
                             [px as f32 + 0.5, py as f32 + 0.5, pz as f32 + 0.5],
                         );
+                        self.fp_arm.trigger_swing();
                         if let Some(net) = self.net.as_mut() {
                             let [bx, by, bz] = hit.block;
                             let seq = net.send_place(bx, by, bz, normal_to_mc_face(hit.normal) as i32);
+                            net.send_swing(true);
                             self.block_predictions
-                                .record_with_seq(seq, [px, py, pz], BlockStateId::AIR);
+                                .record_with_seq(seq, [px, py, pz], prev_block_state);
                         }
                     }
                 }

@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod gamepad_actions;
+mod mining_tick;
+mod vehicle_tick;
+
 impl App {
     pub(crate) fn step_simulation(&mut self, dt: f32, elapsed: f32) {
         // Exact Vanilla Minecraft 20-minute full day cycle (TAU / 1200.0 rad/s), paused in PauseMenu
@@ -60,13 +64,12 @@ impl App {
         let open_chest = if self.screen == ScreenState::Chest {
             if let Some(pos) = self.chests.active_pos {
                 let blk = self.world.get_block(pos[0], pos[1], pos[2]);
-                let is_chest = blk == rc_data::blocks::CHEST
-                    || self
-                        .registry
-                        .get(blk)
-                        .name
-                        .to_ascii_lowercase()
-                        .contains("chest");
+                let is_chest = self
+                    .registry
+                    .get(blk)
+                    .name
+                    .to_ascii_lowercase()
+                    .contains("chest");
                 if is_chest {
                     Some(pos)
                 } else {
@@ -126,11 +129,9 @@ impl App {
                 let below = [hx, hy - 1, hz];
                 let below_blk = self.world.get_block(below[0], below[1], below[2]);
                 let below_name = self.registry.get(below_blk).name.to_ascii_lowercase();
-                let below_is_chest =
-                    below_blk == rc_data::blocks::CHEST || below_name.contains("chest");
-                let below_is_furnace = below_blk == rc_data::blocks::FURNACE
-                    || below_name.contains("furnace")
-                    || below_name.contains("smoker");
+                let below_is_chest = below_name.contains("chest");
+                let below_is_furnace =
+                    below_name.contains("furnace") || below_name.contains("smoker");
                 if !below_is_chest && !below_is_furnace {
                     continue;
                 }
@@ -187,11 +188,9 @@ impl App {
                 // 1) Try pulling from chest above, 2) furnace output above, 3) dropped item above
                 let above_blk = self.world.get_block(above[0], above[1], above[2]);
                 let above_name = self.registry.get(above_blk).name.to_ascii_lowercase();
-                let above_is_chest =
-                    above_blk == rc_data::blocks::CHEST || above_name.contains("chest");
-                let above_is_furnace = above_blk == rc_data::blocks::FURNACE
-                    || above_name.contains("furnace")
-                    || above_name.contains("smoker");
+                let above_is_chest = above_name.contains("chest");
+                let above_is_furnace =
+                    above_name.contains("furnace") || above_name.contains("smoker");
 
                 let pulled_cat: Option<usize> = if above_is_chest {
                     self.chests
@@ -523,20 +522,37 @@ impl App {
             && self.screen == ScreenState::InGame
             && self.inventory.health <= 0.0
         {
-            let has_totem = self.inventory.count_item("totem_of_undying") > 0
-                || self
-                    .offhand_slot
-                    .and_then(|(_, cid)| self.inventory.catalog.get(cid as usize))
-                    .map(|d| d.id == "totem_of_undying")
-                    .unwrap_or(false);
+            let offhand_is_totem = self
+                .inventory
+                .offhand_stack
+                .as_ref()
+                .and_then(|st| self.inventory.catalog.get(st.catalog_idx))
+                .map(|d| d.id == "totem_of_undying")
+                .unwrap_or_else(|| {
+                    self.offhand_slot
+                        .map(|(_, cid)| {
+                            let (cat_idx, resolved_name) =
+                                self.inventory.resolve_protocol_item_id(cid);
+                            resolved_name
+                                .as_deref()
+                                .map(|n| {
+                                    n.strip_prefix("minecraft:").unwrap_or(n) == "totem_of_undying"
+                                })
+                                .unwrap_or_else(|| {
+                                    self.inventory
+                                        .catalog
+                                        .get(cat_idx)
+                                        .map(|d| d.id == "totem_of_undying")
+                                        .unwrap_or(false)
+                                })
+                        })
+                        .unwrap_or(false)
+                });
+            let has_totem = self.inventory.count_item("totem_of_undying") > 0 || offhand_is_totem;
             if has_totem {
-                if self
-                    .offhand_slot
-                    .and_then(|(_, cid)| self.inventory.catalog.get(cid as usize))
-                    .map(|d| d.id == "totem_of_undying")
-                    .unwrap_or(false)
-                {
+                if offhand_is_totem {
                     self.offhand_slot = None;
+                    self.inventory.offhand_stack = None;
                 } else {
                     self.inventory.consume_item("totem_of_undying", 1);
                 }
@@ -576,7 +592,12 @@ impl App {
             let pbx = self.player.pos.x.floor() as i32;
             let pby = (self.player.pos.y + 0.5).floor() as i32;
             let pbz = self.player.pos.z.floor() as i32;
-            if self.world.get_block(pbx, pby, pbz) == NETHER_PORTAL {
+            if self
+                .registry
+                .get(self.world.get_block(pbx, pby, pbz))
+                .name
+                .contains("nether_portal")
+            {
                 self.portal_timer += dt;
                 if self.portal_timer >= 0.6 {
                     self.portal_timer = 0.0;
@@ -782,9 +803,62 @@ impl App {
             self.inventory.tick(dt, underwater, sprinting);
         }
 
+        if self.screen == ScreenState::Dead {
+            self.reset_mining();
+            self.double_tap_sprinting = false;
+            self.death_anim_secs = (self.death_anim_secs + dt).min(10.0);
+            // Authentic Vanilla 90-degree death camera fall-over roll over 0.5s
+            let roll_t = (self.death_anim_secs / 0.5).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - roll_t) * (1.0 - roll_t);
+            self.camera.damage_tilt_roll = ease * std::f32::consts::FRAC_PI_2;
+            return;
+        }
+        let is_pre_game_menu = matches!(
+            self.screen,
+            ScreenState::MainMenu
+                | ScreenState::SingleplayerWorlds
+                | ScreenState::CreateWorld
+                | ScreenState::EditWorld
+                | ScreenState::Multiplayer
+                | ScreenState::EditServer
+                | ScreenState::DirectConnect
+                | ScreenState::Realms
+                | ScreenState::ConnectingLocalServer
+                | ScreenState::AssetSetupWizard
+        );
+        let is_offline_paused = self.net.is_none()
+            && matches!(
+                self.screen,
+                ScreenState::PauseMenu
+                    | ScreenState::Options
+                    | ScreenState::SkinCustomization
+                    | ScreenState::ChatSettings
+                    | ScreenState::AccessibilitySettings
+                    | ScreenState::OnlineOptions
+                    | ScreenState::CreditsAttribution
+                    | ScreenState::OpenToLan
+                    | ScreenState::Controls
+                    | ScreenState::MouseSettings
+                    | ScreenState::KeyBinds
+                    | ScreenState::VideoSettings
+                    | ScreenState::MusicSounds
+                    | ScreenState::FontSettings
+                    | ScreenState::ResourcePacks
+                    | ScreenState::ShaderPacks
+                    | ScreenState::Language
+            );
+        if is_pre_game_menu || is_offline_paused {
+            self.reset_mining();
+            self.double_tap_sprinting = false;
+            return;
+        }
         if self.screen != ScreenState::InGame {
             self.reset_mining();
-            return;
+            self.double_tap_sprinting = false;
+        } else if !self.settings.controls.is_action_pressed(0, &self.keys)
+            || self.player.horizontal_collision
+        {
+            self.double_tap_sprinting = false;
         }
 
         // N21 (v190): Flush debounced Brigadier `CommandSuggest` request while chat is open
@@ -805,138 +879,22 @@ impl App {
             }
         }
 
-        // N19 (v188): Progressive Survival Mining using exact `calc_dig_progress_per_tick`
-        if self.mining_held && self.cursor_grabbed && self.inventory.mode == GameMode::Survival {
-            if let Some(hit) = self.current_target() {
-                let [bx, by, bz] = hit.block;
-                let blk = self.world.get_block(bx, by, bz);
-                let (tool_kind, tool_tier) = self.inventory.held_tool();
-                let dig_tool = match tool_kind {
-                    rc_data::blocks::ToolKind::Pickaxe => rc_world::DigToolKind::Pickaxe,
-                    rc_data::blocks::ToolKind::Axe => rc_world::DigToolKind::Axe,
-                    rc_data::blocks::ToolKind::Shovel => rc_world::DigToolKind::Shovel,
-                    rc_data::blocks::ToolKind::Sword => rc_world::DigToolKind::Sword,
-                    rc_data::blocks::ToolKind::Hand => rc_world::DigToolKind::Hand,
-                };
-                let held_id = self.inventory.hotbar[self.inventory.selected_slot]
-                    .as_ref()
-                    .map(|st| self.inventory.catalog[st.catalog_idx].id)
-                    .unwrap_or("");
-                let dig_tier = if held_id.starts_with("netherite_") {
-                    5
-                } else if held_id.starts_with("golden_") {
-                    6
-                } else {
-                    tool_tier as u8
-                };
-                let eff_lvl = self
-                    .inventory
-                    .hotbar
-                    .get(self.inventory.selected_slot)
-                    .and_then(|s| s.as_ref())
-                    .map(|s| s.enchantment_level("efficiency"))
-                    .filter(|&lvl| lvl > 0)
-                    .unwrap_or(self.inventory.armor_loadout.efficiency);
-                let haste_lvl = if self.haste_level > 0 {
-                    self.haste_level
-                } else if self.inventory.has_effect(StatusEffectKind::Haste) {
-                    1
-                } else {
-                    0
-                };
-                let underwater = self.is_eye_underwater();
-                let spec = rc_world::block_dig_spec(self.registry.get(blk).name.as_ref());
-                let prog = crate::interaction::calc_dig_progress_per_tick(
-                    spec,
-                    crate::interaction::DigContext {
-                        tool_kind: dig_tool,
-                        tool_tier: dig_tier,
-                        efficiency_level: eff_lvl,
-                        haste_level: haste_lvl,
-                        mining_fatigue_level: self.mining_fatigue_level,
-                        in_water: underwater,
-                        has_aqua_affinity: self
-                            .inventory
-                            .protocol_slot_get(5)
-                            .is_some_and(|h| h.enchantment_level("aqua_affinity") > 0),
-                        on_ground: self.player.on_ground,
-                    },
-                );
-                if prog > 0.0 {
-                    let dur = if prog >= 1.0 {
-                        0.0
-                    } else {
-                        (1.0 / (prog * 20.0)).max(0.05)
-                    };
-                    if self.mining_target != Some(hit.block) {
-                        self.mining_target = Some(hit.block);
-                        self.mining_elapsed = 0.0;
-                    }
-                    self.mining_duration = dur;
-                    let prev_elapsed = self.mining_elapsed;
-                    self.mining_elapsed += dt;
-                    if (prev_elapsed / 0.08).floor() < (self.mining_elapsed / 0.08).floor() {
-                        let (tid, tint) = self.particle_tile_and_tint(blk, hit.block);
-                        self.particles
-                            .spawn_mining_chip_textured(hit.block, blk, tid, tint);
-                    }
-                    // N33 (v202): Vanilla mining hit sound every 4 ticks (0.20s)
-                    if (prev_elapsed / 0.20).floor() < (self.mining_elapsed / 0.20).floor() {
-                        let blk_name = self.registry.get(blk).name.as_ref();
-                        let group =
-                            crate::vanilla_sounds::BlockSoundGroup::from_block_name(blk_name);
-                        self.audio.play_block_sound(
-                            group,
-                            crate::vanilla_sounds::BlockSoundKind::Hit,
-                            [
-                                hit.block[0] as f32 + 0.5,
-                                hit.block[1] as f32 + 0.5,
-                                hit.block[2] as f32 + 0.5,
-                            ],
-                        );
-                    }
-                    if self.hand_swing <= 0.05 {
-                        self.hand_swing = 1.0;
-                    }
-                    if self.mining_elapsed >= dur {
-                        self.complete_break_block(hit);
-                        if self.net.is_none() && self.inventory.damage_selected_tool(0.015) {
-                            self.audio.play(SoundEvent::BreakWood);
-                            self.particles.spawn_death_puff(Vec3::new(
-                                hit.block[0] as f32 + 0.5,
-                                hit.block[1] as f32 + 0.5,
-                                hit.block[2] as f32 + 0.5,
-                            ));
-                            self.set_toast("TOOL BROKE!");
-                        }
-                        self.mining_target = None;
-                        self.mining_elapsed = 0.0;
-                        self.mining_duration = 0.0;
-                    }
-                } else {
-                    self.mining_target = None;
-                    self.mining_elapsed = 0.0;
-                    self.mining_duration = 0.0;
-                }
-            } else {
-                self.mining_target = None;
-                self.mining_elapsed = 0.0;
-                self.mining_duration = 0.0;
-            }
-        }
+        self.step_survival_mining(dt);
 
-        let turn_speed = 1.8 * dt;
-        if self.keys.contains(&KeyCode::ArrowLeft) {
-            self.camera.rotate(-turn_speed, 0.0);
-        }
-        if self.keys.contains(&KeyCode::ArrowRight) {
-            self.camera.rotate(turn_speed, 0.0);
-        }
-        if self.keys.contains(&KeyCode::ArrowUp) {
-            self.camera.rotate(0.0, turn_speed);
-        }
-        if self.keys.contains(&KeyCode::ArrowDown) {
-            self.camera.rotate(0.0, -turn_speed);
+        if self.screen == ScreenState::InGame {
+            let turn_speed = 1.8 * dt;
+            if self.keys.contains(&KeyCode::ArrowLeft) {
+                self.camera.rotate(-turn_speed, 0.0);
+            }
+            if self.keys.contains(&KeyCode::ArrowRight) {
+                self.camera.rotate(turn_speed, 0.0);
+            }
+            if self.keys.contains(&KeyCode::ArrowUp) {
+                self.camera.rotate(0.0, turn_speed);
+            }
+            if self.keys.contains(&KeyCode::ArrowDown) {
+                self.camera.rotate(0.0, -turn_speed);
+            }
         }
 
         // N34 (v203): Update 3D binaural listener transform (`pos`, `right`, `forward`) & underwater LPF/loop
@@ -1018,162 +976,81 @@ impl App {
         } else {
             let _ = self.touch.take_look_delta();
         }
-        let in_modal = self.screen.is_modal();
-        let is_container = matches!(
-            self.screen,
-            ScreenState::Inventory
-                | ScreenState::CraftingTable
-                | ScreenState::Furnace
-                | ScreenState::Chest
-        );
-        for act in gp.actions {
-            match act {
-                // N45 (v214): D-Pad magnetic focus navigation across menus & inventory grids
-                GamepadAction::NavUp
-                | GamepadAction::NavDown
-                | GamepadAction::NavLeft
-                | GamepadAction::NavRight
-                    if in_modal =>
-                {
-                    let dir = match act {
-                        GamepadAction::NavUp => (0.0, 1.0),
-                        GamepadAction::NavDown => (0.0, -1.0),
-                        GamepadAction::NavLeft => (-1.0, 0.0),
-                        _ => (1.0, 0.0),
-                    };
-                    if let Some(idx) = crate::ui::screens::find_magnetic_hitbox(
-                        &self.ui_hitboxes,
-                        self.cursor_ndc,
-                        dir,
-                    ) {
-                        let hb = self.ui_hitboxes[idx];
-                        self.cursor_ndc = (0.5 * (hb.x0 + hb.x1), 0.5 * (hb.y0 + hb.y1));
-                        self.audio.play(SoundEvent::UiClick);
-                    }
-                }
-                // N45 (v214): Modal container actions — A=pickup/place, X=half/single, Y=quick-move, B=close
-                GamepadAction::UiConfirmA if is_container => {
-                    if let Some(hit) =
-                        crate::ui::UiHitbox::hit_test_ndc(&self.ui_hitboxes, self.cursor_ndc)
-                    {
-                        if let Some(proto_slot) = self.protocol_slot_for_action(hit.action) {
-                            self.dispatch_container_click(proto_slot, 0, 0);
-                            self.audio.play(SoundEvent::UiClick);
-                        }
-                    }
-                }
-                GamepadAction::UiHalfX if is_container => {
-                    if let Some(hit) =
-                        crate::ui::UiHitbox::hit_test_ndc(&self.ui_hitboxes, self.cursor_ndc)
-                    {
-                        if let Some(proto_slot) = self.protocol_slot_for_action(hit.action) {
-                            self.dispatch_container_click(proto_slot, 1, 0);
-                            self.audio.play(SoundEvent::UiClick);
-                        }
-                    }
-                }
-                GamepadAction::UiQuickMoveY if is_container => {
-                    if let Some(hit) =
-                        crate::ui::UiHitbox::hit_test_ndc(&self.ui_hitboxes, self.cursor_ndc)
-                    {
-                        if let Some(proto_slot) = self.protocol_slot_for_action(hit.action) {
-                            self.dispatch_container_click(proto_slot, 0, 1);
-                            self.audio.play(SoundEvent::UiClick);
-                        }
-                    }
-                }
-                GamepadAction::UiCancelB if in_modal => {
-                    if is_container || self.screen == ScreenState::PauseMenu {
-                        self.set_screen(ScreenState::InGame);
-                    } else {
-                        self.pop_screen();
-                    }
-                    self.audio.play(SoundEvent::UiClick);
-                }
-                GamepadAction::HotbarPrev if !in_modal => self.cycle_slot(-1),
-                GamepadAction::HotbarNext if !in_modal => self.cycle_slot(1),
-                GamepadAction::UseItem if self.screen == ScreenState::InGame => {
-                    self.try_interact_or_place();
-                }
-                GamepadAction::AttackTap if self.screen == ScreenState::InGame => {
-                    self.fp_arm.trigger_swing();
-                    self.try_primary_attack_or_mine();
-                }
-                GamepadAction::ToggleInventory if !is_container => {
-                    if self.screen == ScreenState::InGame {
-                        self.set_screen(ScreenState::Inventory);
-                    }
-                }
-                GamepadAction::TogglePause => {
-                    if self.screen == ScreenState::InGame {
-                        self.set_screen(ScreenState::PauseMenu);
-                    } else if self.screen.is_modal() {
-                        self.set_screen(ScreenState::InGame);
-                    }
-                }
-                GamepadAction::ToggleDebug => {
-                    self.show_debug_hud = !self.show_debug_hud;
-                }
-                GamepadAction::ToggleFly if !in_modal => {
-                    self.fly_mode = !self.fly_mode;
-                    self.set_toast(if self.fly_mode { "FLY: ON" } else { "FLY: OFF" });
-                }
-                GamepadAction::ToggleCameraF5 if !in_modal => {
-                    self.camera.perspective = self.camera.perspective.cycle();
-                    self.set_toast(format!("Camera -> {}", self.camera.perspective.label()));
-                }
-                GamepadAction::ToggleSneak if !in_modal => {
-                    self.touch.sneak_toggled = !self.touch.sneak_toggled;
-                }
-                _ => {}
-            }
-        }
+        self.dispatch_gamepad_actions(gp.actions);
 
-        let (touch_strafe, touch_fwd) = self.touch.stick_axes(vp_w, vp_h);
+        let controls_active = self.screen == ScreenState::InGame;
+        let (touch_strafe, touch_fwd) = if controls_active {
+            self.touch.stick_axes(vp_w, vp_h)
+        } else {
+            (0.0, 0.0)
+        };
         self.tick_accum = (self.tick_accum + dt as f64).min(0.25);
-        let kb_forward = (self.settings.controls.is_action_pressed(0, &self.keys) as i32
-            - self.settings.controls.is_action_pressed(1, &self.keys) as i32)
-            as f64;
-        let kb_strafe = (self.settings.controls.is_action_pressed(3, &self.keys) as i32
-            - self.settings.controls.is_action_pressed(2, &self.keys) as i32)
-            as f64;
-        let forward = (kb_forward + gp.move_y as f64 + touch_fwd as f64).clamp(-1.0, 1.0);
-        let strafe = (kb_strafe + gp.move_x as f64 + touch_strafe as f64).clamp(-1.0, 1.0);
-        let sprint_kb = if self.settings.controls.sprint_toggle {
-            self.sprint_toggled_on
+        let kb_forward = if controls_active {
+            (self.settings.controls.is_action_pressed(0, &self.keys) as i32
+                - self.settings.controls.is_action_pressed(1, &self.keys) as i32) as f64
         } else {
-            self.settings.controls.is_action_pressed(6, &self.keys)
+            0.0
         };
-        let sneak_kb = if self.settings.controls.sneak_toggle {
-            self.sneak_toggled_on
+        let kb_strafe = if controls_active {
+            (self.settings.controls.is_action_pressed(3, &self.keys) as i32
+                - self.settings.controls.is_action_pressed(2, &self.keys) as i32) as f64
         } else {
-            self.settings.controls.is_action_pressed(5, &self.keys)
+            0.0
         };
+        let forward = if controls_active {
+            (kb_forward + gp.move_y as f64 + touch_fwd as f64).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let strafe = if controls_active {
+            (kb_strafe + gp.move_x as f64 + touch_strafe as f64).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let sprint_kb = controls_active
+            && if self.settings.controls.sprint_toggle {
+                self.sprint_toggled_on
+            } else {
+                self.settings.controls.is_action_pressed(6, &self.keys)
+            };
+        let sneak_kb = controls_active
+            && if self.settings.controls.sneak_toggle {
+                self.sneak_toggled_on
+            } else {
+                self.settings.controls.is_action_pressed(5, &self.keys)
+            };
         let input = MoveInput {
             forward,
             strafe,
             yaw: self.camera.yaw as f64,
-            jump: self.settings.controls.is_action_pressed(4, &self.keys)
-                || gp.jump_held
-                || self.touch.jump_held()
-                || (self.settings.controls.auto_jump
-                    && self.player.on_ground
-                    && forward > 0.15
-                    && {
-                        let fwd = self.camera.forward();
-                        let hlen = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt().max(0.001);
-                        let ax = (self.player.pos.x + (fwd.x / hlen) as f64 * 0.65).floor() as i32;
-                        let ay = self.player.pos.y.floor() as i32;
-                        let az = (self.player.pos.z + (fwd.z / hlen) as f64 * 0.65).floor() as i32;
-                        let b0 = self.world.get_block(ax, ay, az);
-                        let b1 = self.world.get_block(ax, ay + 1, az);
-                        let b2 = self.world.get_block(ax, ay + 2, az);
-                        self.registry.is_solid(b0)
-                            && !self.registry.is_solid(b1)
-                            && !self.registry.is_solid(b2)
-                    }),
-            sprint: sprint_kb || gp.sprint_held || self.touch.sprint_held(vp_w, vp_h),
-            sneak: sneak_kb || gp.sneak_held || self.touch.sneak_toggled,
+            jump: controls_active
+                && (self.settings.controls.is_action_pressed(4, &self.keys)
+                    || gp.jump_held
+                    || self.touch.jump_held()
+                    || (self.settings.controls.auto_jump
+                        && self.player.on_ground
+                        && forward > 0.15
+                        && {
+                            let fwd = self.camera.forward();
+                            let hlen = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt().max(0.001);
+                            let ax = (self.player.pos.x + (fwd.x / hlen) as f64 * 0.65).floor()
+                                as i32;
+                            let ay = self.player.pos.y.floor() as i32;
+                            let az = (self.player.pos.z + (fwd.z / hlen) as f64 * 0.65).floor()
+                                as i32;
+                            let b0 = self.world.get_block(ax, ay, az);
+                            let b1 = self.world.get_block(ax, ay + 1, az);
+                            let b2 = self.world.get_block(ax, ay + 2, az);
+                            self.registry.is_solid(b0)
+                                && !self.registry.is_solid(b1)
+                                && !self.registry.is_solid(b2)
+                        })),
+            sprint: controls_active
+                && (sprint_kb
+                    || self.double_tap_sprinting
+                    || gp.sprint_held
+                    || self.touch.sprint_held(vp_w, vp_h)),
+            sneak: controls_active && (sneak_kb || gp.sneak_held || self.touch.sneak_toggled),
             wearing_leather_boots: self.inventory.armor_loadout.slots
                 [crate::armor::ArmorSlot::Boots as usize]
                 == Some(crate::armor::ArmorTier::Leather),
@@ -1219,121 +1096,7 @@ impl App {
                 self.last_vehicle_input_flags = p_flags;
             }
             if let Some(vid) = self.riding_vehicle_id {
-                // N18 (v187): Vehicle riding & piloting closed loop (Boats/Rafts + Horse jump charge + Shift dismount)
-                if let Some(ent) = self.entities.get(vid).cloned() {
-                    let is_boat_or_raft = matches!(ent.entity_type, 10..=23)
-                        || self
-                            .registry
-                            .get(self.world.get_block(
-                                ent.pos[0].floor() as i32,
-                                (ent.pos[1] - 0.1).floor() as i32,
-                                ent.pos[2].floor() as i32,
-                            ))
-                            .is_water;
-                    if is_boat_or_raft {
-                        // Boat/raft steering & water/ice friction physics
-                        let turn_delta = (input.strafe as f32) * (4.0_f32.to_radians());
-                        self.riding_vehicle_yaw += turn_delta;
-                        let (sin_y, cos_y) = (self.riding_vehicle_yaw as f64).sin_cos();
-                        let thrust = if input.forward > 0.1 {
-                            0.04
-                        } else if input.forward < -0.1 {
-                            -0.005
-                        } else {
-                            0.0
-                        };
-                        self.riding_vehicle_vel.x += cos_y * thrust;
-                        self.riding_vehicle_vel.z += sin_y * thrust;
-
-                        let bx = ent.pos[0].floor() as i32;
-                        let by = (ent.pos[1] - 0.1).floor() as i32;
-                        let bz = ent.pos[2].floor() as i32;
-                        let under_props = self.registry.get(self.world.get_block(bx, by, bz));
-                        let drag = if under_props.is_water {
-                            0.90
-                        } else {
-                            let slip = rc_sim::vanilla_physics::block_slipperiness(
-                                under_props.name.as_ref(),
-                            );
-                            if slip > 0.9 { slip } else { 0.45 }
-                        };
-                        self.riding_vehicle_vel.x *= drag;
-                        self.riding_vehicle_vel.z *= drag;
-
-                        // P1-F5-04: Separate-axis shore collision sweep (boat half-width ~0.68) prevents clipping into banks.
-                        let boat_hw = 0.68_f64;
-                        let boat_y = (ent.pos[1] + 0.15).floor() as i32;
-                        let is_solid_at = |tx: f64, tz: f64| -> bool {
-                            for sx in [-boat_hw, boat_hw] {
-                                for sz in [-boat_hw, boat_hw] {
-                                    let st = self.world.get_block(
-                                        (tx + sx).floor() as i32,
-                                        boat_y,
-                                        (tz + sz).floor() as i32,
-                                    );
-                                    let pr = self.registry.get(st);
-                                    if pr.solid && !pr.is_water {
-                                        return true;
-                                    }
-                                }
-                            }
-                            false
-                        };
-                        let mut nx = ent.pos[0] + self.riding_vehicle_vel.x;
-                        if is_solid_at(nx, ent.pos[2]) {
-                            nx = ent.pos[0];
-                            self.riding_vehicle_vel.x = 0.0;
-                        }
-                        let ny = ent.pos[1];
-                        let mut nz = ent.pos[2] + self.riding_vehicle_vel.z;
-                        if is_solid_at(nx, nz) {
-                            nz = ent.pos[2];
-                            self.riding_vehicle_vel.z = 0.0;
-                        }
-                        self.entities.set_local_vehicle_pos(
-                            vid,
-                            [nx, ny, nz],
-                            self.riding_vehicle_yaw,
-                        );
-                        self.player.prev_pos = self.player.pos;
-                        self.player.pos = SimVec3::new(nx, ny + 0.15, nz);
-                        self.player.vel = self.riding_vehicle_vel;
-                        self.player.on_ground = true;
-
-                        let left_paddle = input.forward > 0.1 || input.strafe > 0.1;
-                        let right_paddle = input.forward > 0.1 || input.strafe < -0.1;
-                        if let Some(net) = self.net.as_ref() {
-                            net.send_move_vehicle(
-                                nx,
-                                ny,
-                                nz,
-                                self.riding_vehicle_yaw.to_degrees(),
-                                0.0,
-                            );
-                            net.send_paddle_boat(left_paddle, right_paddle);
-                        }
-                    } else {
-                        // Mount (Horse/Donkey/Mule/Camel/Minecart): lock seat offset + Spacebar jump charge bar
-                        self.player.prev_pos = self.player.pos;
-                        self.player.pos = SimVec3::new(ent.pos[0], ent.pos[1] + 1.05, ent.pos[2]);
-                        self.player.vel = SimVec3::default();
-                        self.player.on_ground = true;
-                        if input.jump {
-                            self.horse_jump_charging = true;
-                            self.horse_jump_charge = (self.horse_jump_charge + 0.10).min(1.0);
-                        } else if self.horse_jump_charging {
-                            let power =
-                                (self.horse_jump_charge.clamp(0.0, 1.0) * 100.0).round() as i32;
-                            if let Some(net) = self.net.as_ref() {
-                                net.send_player_command_jump(self.local_entity_id, 5, power);
-                            }
-                            self.horse_jump_charge = 0.0;
-                            self.horse_jump_charging = false;
-                        }
-                    }
-                }
-                self.fall_peak_y = self.player.pos.y;
-                self.was_on_ground = true;
+                self.step_vehicle_riding_tick(vid, &input);
                 self.tick_accum -= TICK_DT_SECS;
                 continue;
             }
@@ -1377,16 +1140,33 @@ impl App {
                 continue;
             }
             self.player.tick(&self.world, &self.registry, input);
+            if forward <= 0.1 || self.player.horizontal_collision || input.sneak {
+                self.double_tap_sprinting = false;
+            }
             if has_speed && (forward != 0.0 || strafe != 0.0) && self.net.is_none() {
                 self.player.vel.x *= 1.07;
                 self.player.vel.z *= 1.07;
+            }
+            let tick_horiz_dist = (self.player.pos.x - self.player.prev_pos.x)
+                .hypot(self.player.pos.z - self.player.prev_pos.z) as f32;
+            if self.player.on_ground && !self.fly_mode && tick_horiz_dist > 0.005 {
+                // Synchronize view-bob phase directly to real ground travel (0.6*PI per block ~ Vanilla stride)
+                self.walk_bob += tick_horiz_dist * 0.6 * std::f32::consts::PI;
+            }
+            if (self.player.on_ground || self.player.in_water)
+                && tick_horiz_dist > 0.005
+                && !self.fly_mode
+            {
+                // Vanilla Entity.moveDist += horizontalDistance * 0.6 per 20Hz physics tick
+                self.move_dist += tick_horiz_dist * 0.6;
             }
             let fx_p = self.player.pos.x.floor() as i32;
             let fy_p = self.player.pos.y.floor() as i32;
             let fz_p = self.player.pos.z.floor() as i32;
             let feet_blk = self.world.get_block(fx_p, fy_p, fz_p);
-            let feet_in_water = feet_blk == WATER || self.player.in_water;
-            let feet_name = self.registry.get(feet_blk).name.as_ref();
+            let feet_props = self.registry.get(feet_blk);
+            let feet_in_water = feet_props.is_water || self.player.in_water;
+            let feet_name = feet_props.name.as_ref();
             if rc_sim::vanilla_physics::is_climbable_block(feet_name)
                 || rc_sim::vanilla_physics::is_scaffolding_block(feet_name)
                 || rc_sim::vanilla_physics::is_cobweb_block(feet_name)
@@ -1447,15 +1227,20 @@ impl App {
                 self.fall_peak_y = self.player.pos.y;
             }
             self.was_on_ground = self.player.on_ground;
+            if let Some(net) = &self.net {
+                net.send_move_look(
+                    self.player.pos.x,
+                    self.player.pos.y,
+                    self.player.pos.z,
+                    self.camera.yaw.to_degrees(),
+                    -self.camera.pitch.to_degrees(),
+                    self.player.on_ground,
+                    self.player.horizontal_collision,
+                );
+            }
             self.tick_accum -= TICK_DT_SECS;
         }
 
-        let horiz_speed = (self.player.vel.x * self.player.vel.x
-            + self.player.vel.z * self.player.vel.z)
-            .sqrt() as f32;
-        if self.player.on_ground && horiz_speed > 0.02 {
-            self.walk_bob += dt * (horiz_speed * 42.0).clamp(4.0, 14.0);
-        }
         // N33 (v202): Vanilla `moveDist` stride footsteps (silent when sneaking, surface override for carpet/snow, wading in water)
         let speed_3d_bps = ((self.player.vel.x * self.player.vel.x
             + self.player.vel.y * self.player.vel.y
@@ -1465,10 +1250,7 @@ impl App {
         self.audio
             .update_elytra_wind(self.elytra_gliding, speed_3d_bps);
 
-        if (self.player.on_ground || self.player.in_water) && horiz_speed > 0.015 && !self.fly_mode
-        {
-            // Vanilla accumulates moveDist += horizontalDistance * 0.6 per tick (20 ticks/sec)
-            self.move_dist += horiz_speed * dt * 20.0 * 0.6;
+        if (self.player.on_ground || self.player.in_water) && !self.fly_mode {
             if self.move_dist >= self.next_step_dist {
                 self.next_step_dist = self.move_dist + 1.0;
                 if !self.player.sneaking {

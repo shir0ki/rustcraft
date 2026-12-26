@@ -182,7 +182,7 @@ impl HeadKind {
             Self::WitherSkeleton => &["entity/skeleton/wither_skeleton"],
             Self::Zombie => &["entity/zombie/zombie"],
             Self::Creeper => &["entity/creeper/creeper"],
-            Self::Player => &["entity/player/wide/steve", "entity/steve"],
+            Self::Player => &["entity/player/wide/steve"],
             Self::Piglin => &["entity/piglin/piglin"],
             Self::Dragon => &["entity/enderdragon/dragon"],
         }

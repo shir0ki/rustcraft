@@ -15,8 +15,8 @@ pub(crate) use std::time::{Duration, Instant};
 pub(crate) use glam::Vec3;
 pub(crate) use rayon::prelude::*;
 pub(crate) use rc_data::blocks::{
-    ENCHANTING_TABLE, LEVER_OFF, LEVER_ON, NETHER_PORTAL, OAK_DOOR_CLOSED, OAK_DOOR_OPEN, RED_BED,
-    can_harvest_drop, mining_props,
+    LEVER_OFF, LEVER_ON, NETHER_PORTAL, OAK_DOOR_CLOSED, OAK_DOOR_OPEN, can_harvest_drop,
+    mining_props,
 };
 pub(crate) use rc_mesh::{PackedVertex, SectionMesh, mesh_section};
 pub(crate) use rc_proto::{WorldEvent, ping_server};
@@ -67,6 +67,4 @@ pub(crate) use crate::upscaler::{UpscalerMode, detect_vendor_upscaler_hint};
 pub(crate) use crate::weather::{WeatherKind, WeatherState};
 #[cfg(feature = "offline-sandbox")]
 pub(crate) use crate::worldgen::{generate_end_world, generate_nether_world, generate_world};
-pub(crate) use rc_data::blocks::{
-    CHEST, CRAFTING_TABLE, DIRT, FURNACE, GRASS, POPPY, TALL_GRASS, TORCH, WATER,
-};
+pub(crate) use rc_data::blocks::{GRASS, POPPY, TALL_GRASS};

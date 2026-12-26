@@ -154,7 +154,7 @@ impl VanillaClientConn {
             }
             0x33 => {
                 // login (26.4.1 official): entity_id (i32) at byte 0
-                Self::parse_play_event(0x2C, body)
+                Self::parse_system_event(0x2C, body)
             }
             0x3F => {
                 // ping (26.4.1 Play S2C): id (i32) -> must echo C2S Pong (0x2D)
@@ -163,7 +163,7 @@ impl VanillaClientConn {
             }
             0x42 => {
                 // player_abilities (26.4.1 official): flags, fly_speed, fov_modifier
-                Self::parse_play_event(0x39, body)
+                Self::parse_system_event(0x39, body)
             }
             0x4A => {
                 let p = Self::parse_player_position_sync(body)?;

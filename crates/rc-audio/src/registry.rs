@@ -155,100 +155,168 @@ pub struct JukeboxDiscInfo {
     pub display_name: &'static str,
 }
 
-/// Map `LevelEvent 1010` / `JukeboxSong` registry/item IDs to vanilla music disc events & titles.
-pub fn jukebox_disc_by_id(record_id: i32) -> Option<JukeboxDiscInfo> {
-    if record_id < 0 {
-        return None;
-    }
-    const DISCS: &[JukeboxDiscInfo] = &[
+const JUKEBOX_DISCS: &[(&str, JukeboxDiscInfo)] = &[
+    (
+        "13",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.13",
             display_name: "C418 - 13",
         },
+    ),
+    (
+        "cat",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.cat",
             display_name: "C418 - cat",
         },
+    ),
+    (
+        "blocks",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.blocks",
             display_name: "C418 - blocks",
         },
+    ),
+    (
+        "chirp",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.chirp",
             display_name: "C418 - chirp",
         },
+    ),
+    (
+        "far",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.far",
             display_name: "C418 - far",
         },
+    ),
+    (
+        "mall",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.mall",
             display_name: "C418 - mall",
         },
+    ),
+    (
+        "mellohi",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.mellohi",
             display_name: "C418 - mellohi",
         },
+    ),
+    (
+        "stal",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.stal",
             display_name: "C418 - stal",
         },
+    ),
+    (
+        "strad",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.strad",
             display_name: "C418 - strad",
         },
+    ),
+    (
+        "ward",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.ward",
             display_name: "C418 - ward",
         },
+    ),
+    (
+        "11",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.11",
             display_name: "C418 - 11",
         },
+    ),
+    (
+        "wait",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.wait",
             display_name: "C418 - wait",
         },
+    ),
+    (
+        "pigstep",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.pigstep",
             display_name: "Lena Raine - Pigstep",
         },
+    ),
+    (
+        "otherside",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.otherside",
             display_name: "Lena Raine - otherside",
         },
+    ),
+    (
+        "5",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.5",
             display_name: "Samuel Åberg - 5",
         },
+    ),
+    (
+        "relic",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.relic",
             display_name: "Aaron Cherof - Relic",
         },
+    ),
+    (
+        "creator",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.creator",
             display_name: "Lena Raine - Creator",
         },
+    ),
+    (
+        "creator_music_box",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.creator_music_box",
             display_name: "Lena Raine - Creator (Music Box)",
         },
+    ),
+    (
+        "precipice",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.precipice",
             display_name: "Aaron Cherof - Precipice",
         },
+    ),
+    (
+        "tears",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.tears",
             display_name: "Amos Roddy - Tears",
         },
+    ),
+    (
+        "lava_chicken",
         JukeboxDiscInfo {
             sound_event: "minecraft:music_disc.lava_chicken",
             display_name: "Hyper Potions - Lava Chicken",
         },
-    ];
-    let idx = (record_id as usize) % DISCS.len();
-    Some(DISCS[idx])
+    ),
+];
+
+/// Resolve a `minecraft:jukebox_song` registry name (e.g. `"minecraft:pigstep"`, `"pigstep"`,
+/// or `"minecraft:music_disc.pigstep"`) to its vanilla music disc event & display title.
+pub fn jukebox_disc_by_name(song_name: &str) -> Option<JukeboxDiscInfo> {
+    let trimmed = song_name.trim();
+    let slug = trimmed.strip_prefix("minecraft:").unwrap_or(trimmed);
+    let slug = slug.strip_prefix("music_disc.").unwrap_or(slug);
+    JUKEBOX_DISCS
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(slug))
+        .map(|(_, info)| *info)
 }
+
 
 /// N36/N40: Vanilla Note Block semitone frequency curve (`0..=24` -> `0.5..=2.0`, `12 -> 1.0`).
 #[inline]
@@ -483,12 +551,12 @@ mod v10_audio_category_tests {
     }
 
     #[test]
-    fn jukebox_disc_is_zero_based_and_copper_trumpet_instruments_not_truncated() {
+    fn jukebox_disc_by_name_and_copper_trumpet_instruments_not_truncated() {
         assert_eq!(
-            jukebox_disc_by_id(0).map(|d| d.sound_event),
+            jukebox_disc_by_name("minecraft:13").map(|d| d.sound_event),
             Some("minecraft:music_disc.13")
         );
-        assert!(jukebox_disc_by_id(-1).is_none());
+        assert!(jukebox_disc_by_name("minecraft:nonexistent_disc").is_none());
         assert_eq!(note_block_instrument_from_block_below("minecraft:copper_block"), 16);
         assert_eq!(note_block_instrument_from_block_below("waxed_oxidized_copper"), 19);
         assert_eq!(

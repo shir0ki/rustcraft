@@ -1603,7 +1603,7 @@ mod w21_entity_atlas_tests {
     }
 
     #[test]
-    fn entity_zip_path_normalization_covers_legacy_and_26_4_1_equipment() {
+    fn entity_zip_path_normalization_covers_26_4_1_equipment() {
         assert_eq!(
             entity_texture_key_from_zip_path(
                 "assets/minecraft/textures/entity/creeper/creeper.png"
@@ -1621,9 +1621,8 @@ mod w21_entity_atlas_tests {
         assert_eq!(
             entity_texture_key_from_zip_path(
                 "assets/minecraft/textures/models/armor/diamond_layer_1.png"
-            )
-            .as_deref(),
-            Some("models/armor/diamond_layer_1")
+            ),
+            None
         );
         assert_eq!(
             entity_texture_key_from_zip_path("assets/minecraft/textures/block/stone.png"),

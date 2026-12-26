@@ -251,19 +251,19 @@ impl VanillaClientConn {
         match packet_id {
             0x10 => Ok(Some(Self::parse_command_suggestions_packet(body)?)), // command_suggestions
             0x11 => Ok(Some(Self::parse_commands_tree_packet_for_protocol(body, 779)?)), // commands (Brigadier tree)
-            0x0A => Self::parse_play_event(0x0A, body),                // boss_event
-            0x22 => Self::parse_play_event(0x1F, body),                // disguised_chat (26.4.1)
-            0x43 => Self::parse_player_chat_packet(body, 779),         // player_chat (26.4.1: prepends global_index VarInt)
-            0x47 => Self::parse_play_event(0x3F, body),                // player_info_remove (26.4.1)
-            0x48 => Self::parse_play_event(0x40, body),                // player_info_update (26.4.1)
-            0x51 => Self::parse_play_event(0x49, body),                // reset_score (26.4.1)
-            0x5A => Self::parse_play_event(0x50, body),                // set_action_bar_text (26.4.1)
-            0x65 => Self::parse_play_event(0x5D, body),                // set_display_objective (26.4.1)
-            0x6D => Self::parse_play_event(0x64, body),                // set_objective (26.4.1)
-            0x71 => Self::parse_play_event(0x68, body),                // set_score (26.4.1)
-            0x73 => Self::parse_play_event(0x69, body),                // set_subtitle_text (26.4.1)
-            0x75 => Self::parse_play_event(0x6B, body),                // set_title_text (26.4.1)
-            0x76 => Self::parse_play_event(0x6C, body),                // set_titles_animation (26.4.1)
+            0x0A => Self::parse_chat_ui_event(0x0A, body),                // boss_event
+            0x22 => Self::parse_chat_ui_event(0x1F, body),                // disguised_chat (26.4.1)
+            0x43 => Self::parse_player_chat_packet(body, 779),            // player_chat (26.4.1: prepends global_index VarInt)
+            0x47 => Self::parse_chat_ui_event(0x3F, body),                // player_info_remove (26.4.1)
+            0x48 => Self::parse_chat_ui_event(0x40, body),                // player_info_update (26.4.1)
+            0x51 => Self::parse_chat_ui_event(0x49, body),                // reset_score (26.4.1)
+            0x5A => Self::parse_chat_ui_event(0x50, body),                // set_action_bar_text (26.4.1)
+            0x65 => Self::parse_chat_ui_event(0x5D, body),                // set_display_objective (26.4.1)
+            0x6D => Self::parse_chat_ui_event(0x64, body),                // set_objective (26.4.1)
+            0x71 => Self::parse_chat_ui_event(0x68, body),                // set_score (26.4.1)
+            0x73 => Self::parse_chat_ui_event(0x69, body),                // set_subtitle_text (26.4.1)
+            0x75 => Self::parse_chat_ui_event(0x6B, body),                // set_title_text (26.4.1)
+            0x76 => Self::parse_chat_ui_event(0x6C, body),                // set_titles_animation (26.4.1)
             0x7D => {
                 // system_chat: NBT text component + overlay bool
                 let (comp, msg) = decode_network_text_component(body, &mut c);
@@ -283,11 +283,11 @@ impl VanillaClientConn {
                     }))
                 }
             }
-            0x7E => Self::parse_play_event(0x73, body),                // tab_list (26.4.1)
-            0x86 => Self::parse_play_event(0x7B, body),                // update_advancements (26.4.1)
+            0x7E => Self::parse_chat_ui_event(0x73, body),                // tab_list (26.4.1)
+            0x86 => Self::parse_chat_ui_event(0x7B, body),                // update_advancements (26.4.1)
             0x53 => {
                 // resource_pack_push (26.4.1 official)
-                Self::parse_play_event(0x4A, body)
+                Self::parse_system_event(0x4A, body)
             }
             _ => Ok(None),
         }

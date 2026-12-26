@@ -160,8 +160,10 @@ pub struct GamepadManager {
     #[cfg(target_os = "linux")]
     probe_cooldown: f32,
     #[cfg(target_os = "windows")]
+    #[cfg_attr(test, allow(dead_code))]
     xinput_fn: Option<win_xinput::XInputGetStateFn>,
     #[cfg(target_os = "windows")]
+    #[cfg_attr(test, allow(dead_code))]
     xinput_set_fn: Option<win_xinput::XInputSetStateFn>,
 }
 
@@ -522,6 +524,7 @@ impl GamepadManager {
     }
 
     #[cfg(target_os = "windows")]
+    #[cfg_attr(test, allow(dead_code))]
     fn poll_windows(&mut self) {
         let Some(get_state) = self.xinput_fn else {
             return;

@@ -8,6 +8,6 @@ pub mod types;
 
 pub use entity_meshes::*;
 pub use types::{
-    ActiveMapRenderInfo, CrossbowProjectile, EntityRenderInfo, EntityVertex, HandUsePose,
-    HeldItemRenderInfo, MapMarkerInfo, OffhandRenderInfo, RangedWeaponState,
+    ActiveMapRenderInfo, CrossbowProjectile, EntityKind, EntityRenderInfo, EntityVertex,
+    HandUsePose, HeldItemRenderInfo, MapMarkerInfo, OffhandRenderInfo, RangedWeaponState,
 };

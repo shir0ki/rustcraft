@@ -7,7 +7,9 @@ use super::types::{HeldItemRenderInfo, HotbarIcon, HudTexVertex, HudVertex, UiOv
 pub(super) struct UiPassUploads {
     pub(super) hud_count: u32,
     pub(super) hud_tex_count: u32,
+    pub(super) hud_tex_split: u32,
     pub(super) hud_top_count: u32,
+    pub(super) hud_top_split: u32,
     pub(super) crosshair_count: u32,
     pub(super) fade_count: u32,
 }
@@ -1104,6 +1106,74 @@ impl GpuRenderer {
             overlay.screen,
             overlay.gamepad_connected,
         );
+        // Record split point before floating cursor_item so the held cursor stack always draws
+        // ON TOP of all slot hover highlights, quick-craft overlays, and slot stack counts.
+        let hud_tex_split = hud_tex_verts.len() as u32;
+        let hud_top_split = hud_top_verts.len() as u32;
+        let is_container_screen = matches!(
+            overlay.screen,
+            rc_ui::ScreenState::Inventory
+                | rc_ui::ScreenState::CraftingTable
+                | rc_ui::ScreenState::Furnace
+                | rc_ui::ScreenState::Chest
+                | rc_ui::ScreenState::EnchantingTable
+                | rc_ui::ScreenState::Anvil
+                | rc_ui::ScreenState::Stonecutter
+                | rc_ui::ScreenState::Loom
+                | rc_ui::ScreenState::Grindstone
+                | rc_ui::ScreenState::CartographyTable
+                | rc_ui::ScreenState::Beacon
+                | rc_ui::ScreenState::Crafter
+                | rc_ui::ScreenState::SmithingTable
+                | rc_ui::ScreenState::BrewingStand
+                | rc_ui::ScreenState::VillagerTrade
+        );
+        if is_container_screen {
+            if let Some(cur) = &overlay.inventory.cursor_item {
+                let remaining = overlay.inventory.quick_craft.preview_remaining(cur.count);
+                if remaining > 0 {
+                    let safe_aspect = aspect.max(0.5);
+                    let gp = rc_ui::theme::vanilla_gui_px();
+                    let px = gp / safe_aspect;
+                    let py = gp;
+                    let (cx, cy) = overlay.cursor_ndc;
+                    let half_w = 8.0 * px;
+                    let half_h = 8.0 * py;
+                    super::hud_geom::push_inventory_stack_icon(
+                        &mut hud_tex_verts,
+                        cx - half_w,
+                        cy - half_h,
+                        cx + half_w,
+                        cy + half_h,
+                        overlay.inventory,
+                        cur,
+                        false,
+                    );
+                    if remaining > 1 {
+                        let count_str = format!("{remaining}");
+                        rc_ui::font::draw_text_right(
+                            &mut hud_top_verts,
+                            &count_str,
+                            cx + half_w + 0.6 * px,
+                            cy - half_h + 1.4 * py,
+                            0.0038,
+                            safe_aspect,
+                            [0.18, 0.18, 0.18, 0.95],
+                        );
+                        rc_ui::font::draw_text_right(
+                            &mut hud_top_verts,
+                            &count_str,
+                            cx + half_w,
+                            cy - half_h + 2.0 * py,
+                            0.0038,
+                            safe_aspect,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                    }
+                }
+            }
+        }
+
         let hud_count = self
             .scratch
             .hud_vb
@@ -1138,7 +1208,9 @@ impl GpuRenderer {
         UiPassUploads {
             hud_count,
             hud_tex_count,
+            hud_tex_split,
             hud_top_count,
+            hud_top_split,
             crosshair_count,
             fade_count,
         }
@@ -1161,7 +1233,9 @@ impl GpuRenderer {
         let hud_count = ui.hud_count;
         let crosshair_count = ui.crosshair_count;
         let hud_tex_count = ui.hud_tex_count;
+        let hud_tex_split = ui.hud_tex_split.min(hud_tex_count);
         let hud_top_count = ui.hud_top_count;
+        let hud_top_split = ui.hud_top_split.min(hud_top_count);
         let fade_count = ui.fade_count;
         // Pass 2: 2D Crosshair, Survival HUD, Inventory & Overlays.
         {
@@ -1245,26 +1319,56 @@ impl GpuRenderer {
                 pass.draw(0..crosshair_count, 0..1);
             }
 
-            if let Some(tslice) = self
-                .scratch
-                .hud_tex_vb
-                .slice_for::<HudTexVertex>(hud_tex_count)
-            {
-                pass.set_pipeline(&world.hud_tex_pipeline);
-                pass.set_bind_group(0, &world.main_bind_group, &[]);
-                pass.set_vertex_buffer(0, tslice);
-                pass.draw(0..hud_tex_count, 0..1);
+            if hud_tex_split > 0 {
+                if let Some(tslice) = self
+                    .scratch
+                    .hud_tex_vb
+                    .slice_for::<HudTexVertex>(hud_tex_count)
+                {
+                    pass.set_pipeline(&world.hud_tex_pipeline);
+                    pass.set_bind_group(0, &world.main_bind_group, &[]);
+                    pass.set_vertex_buffer(0, tslice);
+                    pass.draw(0..hud_tex_split, 0..1);
+                }
             }
 
-            if let Some(top_slice) = self
-                .scratch
-                .hud_top_vb
-                .slice_for::<HudVertex>(hud_top_count)
-            {
-                pass.set_pipeline(&self.hud_pipeline);
-                pass.set_bind_group(0, &self.glyph_bind_group, &[]);
-                pass.set_vertex_buffer(0, top_slice);
-                pass.draw(0..hud_top_count, 0..1);
+            if hud_top_split > 0 {
+                if let Some(top_slice) = self
+                    .scratch
+                    .hud_top_vb
+                    .slice_for::<HudVertex>(hud_top_count)
+                {
+                    pass.set_pipeline(&self.hud_pipeline);
+                    pass.set_bind_group(0, &self.glyph_bind_group, &[]);
+                    pass.set_vertex_buffer(0, top_slice);
+                    pass.draw(0..hud_top_split, 0..1);
+                }
+            }
+
+            if hud_tex_count > hud_tex_split {
+                if let Some(tslice) = self
+                    .scratch
+                    .hud_tex_vb
+                    .slice_for::<HudTexVertex>(hud_tex_count)
+                {
+                    pass.set_pipeline(&world.hud_tex_pipeline);
+                    pass.set_bind_group(0, &world.main_bind_group, &[]);
+                    pass.set_vertex_buffer(0, tslice);
+                    pass.draw(hud_tex_split..hud_tex_count, 0..1);
+                }
+            }
+
+            if hud_top_count > hud_top_split {
+                if let Some(top_slice) = self
+                    .scratch
+                    .hud_top_vb
+                    .slice_for::<HudVertex>(hud_top_count)
+                {
+                    pass.set_pipeline(&self.hud_pipeline);
+                    pass.set_bind_group(0, &self.glyph_bind_group, &[]);
+                    pass.set_vertex_buffer(0, top_slice);
+                    pass.draw(hud_top_split..hud_top_count, 0..1);
+                }
             }
 
             if let Some(fslice) = self.scratch.fade_vb.slice_for::<HudVertex>(fade_count) {

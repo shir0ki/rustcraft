@@ -5,7 +5,7 @@
 //! - Overhead canopies (drifting autumn poplar, cherry blossom, and pale oak leaves)
 
 use glam::Vec3;
-use rc_world::{BlockRegistry, BlockShape, BlockStateId, World, blocks::TORCH};
+use rc_world::{BlockRegistry, BlockShape, BlockStateId, World};
 
 use crate::particles::ParticleStore;
 
@@ -42,17 +42,15 @@ pub fn step_nearby_ambient_fx(
                 let props = registry.get(blk);
                 let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
 
-                if (blk == TORCH
-                    || matches!(
-                        short,
-                        "torch"
-                            | "wall_torch"
-                            | "copper_torch"
-                            | "copper_wall_torch"
-                            | "soul_torch"
-                            | "soul_wall_torch"
-                    ))
-                    && torch_spawned < 3
+                if matches!(
+                    short,
+                    "torch"
+                        | "wall_torch"
+                        | "copper_torch"
+                        | "copper_wall_torch"
+                        | "soul_torch"
+                        | "soul_wall_torch"
+                ) && torch_spawned < 3
                 {
                     particles.spawn_flame_smoke(
                         Vec3::new(bx as f32 + 0.5, by as f32 + 0.72, bz as f32 + 0.5),

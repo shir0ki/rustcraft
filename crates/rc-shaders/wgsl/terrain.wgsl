@@ -921,7 +921,13 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
             if (stage_code > 1u) {
                 let crack_tile = stage_code - 2u;
                 let crack_cols = globals.render_meta.x;
-                let crack_tex = sample_atlas_tile_bilinear(crack_tile % crack_cols, crack_tile / crack_cols, crack_uv, 0u);
+                let c_col = crack_tile % crack_cols;
+                let c_row = crack_tile / crack_cols;
+                let c_px = vec2<i32>(
+                    i32(c_col * 16u) + clamp(i32(floor(crack_uv.x * 16.0)), 0, 15),
+                    i32(c_row * 16u) + clamp(i32(floor(crack_uv.y * 16.0)), 0, 15),
+                );
+                let crack_tex = textureLoad(atlas_tex, c_px, 0);
                 base = mix(base, base * crack_tex.rgb * 0.30, crack_tex.a * 0.96);
             } else {
                 let crack = break_crack_mask(crack_uv, globals.weather_params.z);

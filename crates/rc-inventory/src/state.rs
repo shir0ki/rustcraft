@@ -339,6 +339,20 @@ impl QuickCraftDrag {
         }
     }
 
+    /// Remaining cursor stack count while a Quick Craft drag is active (shown on the floating cursor).
+    pub fn preview_remaining(&self, cursor_count: u8) -> u8 {
+        if !self.active || self.slots.is_empty() || self.drag_mode == 2 {
+            return cursor_count;
+        }
+        let per_slot = if self.drag_mode == 0 {
+            (cursor_count as usize / self.slots.len()).max(1)
+        } else {
+            1
+        };
+        let used = (per_slot * self.slots.len()).min(cursor_count as usize);
+        cursor_count.saturating_sub(used as u8)
+    }
+
     pub fn reset(&mut self) {
         self.active = false;
         self.drag_mode = 0;
@@ -360,8 +374,12 @@ pub struct ContainerClickTx {
 
 pub struct PlayerInventory {
     pub catalog: Vec<ItemDef>,
+    /// Fast O(1) short-ID -> `catalog` index map (covers bootstrap + dynamically synced vanilla items).
+    pub catalog_id_index: std::collections::HashMap<String, usize>,
     /// Synced `minecraft:item` registry ID -> canonical ResourceLocation table from server/registries.
     pub item_registry_names: Vec<String>,
+    /// Fast O(1) protocol `minecraft:item` network ID -> `catalog` index table.
+    pub protocol_to_catalog: Vec<Option<usize>>,
     pub resolved_tiles: Vec<u32>,
     pub block_icon_faces: Vec<Option<BlockIconFaces>>,
     pub atlas_bound: bool,
@@ -412,6 +430,8 @@ pub struct PlayerInventory {
     pub active_container: Option<ActiveContainer>,
     pub armor_stacks: [Option<ItemStack>; 4],
     pub offhand_stack: Option<ItemStack>,
+    pub craft_grid: [Option<ItemStack>; 4],
+    pub craft_output: Option<ItemStack>,
     pub quick_craft: QuickCraftDrag,
     pub last_left_click: Option<(i16, std::time::Instant)>,
     regen_accum: f32,
@@ -951,9 +971,16 @@ impl PlayerInventory {
             components: None,
         });
 
+        let catalog_id_index: std::collections::HashMap<String, usize> = catalog
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id.to_owned(), i))
+            .collect();
         Self {
             catalog,
+            catalog_id_index,
             item_registry_names: Vec::new(),
+            protocol_to_catalog: Vec::new(),
             resolved_tiles,
             block_icon_faces,
             atlas_bound: false,
@@ -997,6 +1024,8 @@ impl PlayerInventory {
             active_container: None,
             armor_stacks: [None, None, None, None],
             offhand_stack: None,
+            craft_grid: [None, None, None, None],
+            craft_output: None,
             quick_craft: QuickCraftDrag::default(),
             last_left_click: None,
             regen_accum: 0.0,
@@ -1008,9 +1037,16 @@ impl PlayerInventory {
         let catalog = build_vanilla_item_catalog();
         let resolved_tiles: Vec<u32> = vec![0; catalog.len()];
         let block_icon_faces = Self::build_block_icon_faces(&catalog, &resolved_tiles, None, None);
+        let catalog_id_index: std::collections::HashMap<String, usize> = catalog
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id.to_owned(), i))
+            .collect();
         Self {
             catalog,
+            catalog_id_index,
             item_registry_names: Vec::new(),
+            protocol_to_catalog: Vec::new(),
             resolved_tiles,
             block_icon_faces,
             atlas_bound: false,
@@ -1054,24 +1090,19 @@ impl PlayerInventory {
             active_container: None,
             armor_stacks: [None, None, None, None],
             offhand_stack: None,
+            craft_grid: [None, None, None, None],
+            craft_output: None,
             quick_craft: QuickCraftDrag::default(),
             last_left_click: None,
             regen_accum: 0.0,
         }
     }
 
-    /// Map an armor item ID to its Vanilla `(ArmorSlot, ArmorTier)`.
+    /// Map any vanilla armor item ID to its `(ArmorSlot, ArmorTier)`.
     pub fn armor_item_spec(
         item_id: &str,
     ) -> Option<(rc_assets::armor::ArmorSlot, rc_assets::armor::ArmorTier)> {
-        use rc_assets::armor::{ArmorSlot, ArmorTier};
-        match item_id {
-            "diamond_helmet" => Some((ArmorSlot::Helmet, ArmorTier::Diamond)),
-            "diamond_chestplate" => Some((ArmorSlot::Chestplate, ArmorTier::Diamond)),
-            "diamond_leggings" => Some((ArmorSlot::Leggings, ArmorTier::Diamond)),
-            "diamond_boots" => Some((ArmorSlot::Boots, ArmorTier::Diamond)),
-            _ => None,
-        }
+        rc_assets::armor::ArmorLoadout::parse_item_id(item_id)
     }
 
     /// Equip an armor piece from inventory into `self.armor_loadout` and sync `self.armor`.
@@ -1089,148 +1120,8 @@ impl PlayerInventory {
         ))
     }
 
-    pub fn find_catalog_idx(&self, item_id: &str) -> Option<usize> {
-        self.catalog.iter().position(|d| d.id == item_id)
-    }
-
-    fn build_block_icon_faces(
-        catalog: &[ItemDef],
-        resolved_tiles: &[u32],
-        atlas: Option<&VanillaAtlas>,
-        registry: Option<&rc_world::BlockRegistry>,
-    ) -> Vec<Option<BlockIconFaces>> {
-        let lookup = |key: &str, fallback: u32| -> u32 {
-            atlas
-                .and_then(|a| a.tile_index.get(key).copied())
-                .unwrap_or(fallback)
-        };
-        let has_real_tex = |key: &str| -> bool {
-            atlas
-                .map(|a| a.tile_index.contains_key(key))
-                .unwrap_or(false)
-        };
-
-        catalog
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                if item.category != ItemCategory::Blocks {
-                    return None;
-                }
-                let def_tile = resolved_tiles.get(i).copied().unwrap_or(0);
-                let real = has_real_tex(item.texture_key);
-                let base_tint = if real { [1.0, 1.0, 1.0] } else { item.tint };
-
-                // Single Source of Truth: derive 2D-vs-3D shape, per-face tiles, tint, and height
-                // directly from BlockRegistry whenever this item places a block.
-                if let (Some(reg), ItemAction::PlaceBlock(block_id)) = (registry, item.action) {
-                    let props = reg.get(block_id);
-                    if matches!(
-                        props.shape,
-                        rc_world::BlockShape::Torch
-                            | rc_world::BlockShape::CrossPlant
-                            | rc_world::BlockShape::RedstoneWire
-                            | rc_world::BlockShape::Door
-                    ) {
-                        return None;
-                    }
-                    // Special multi-part bed item texture when available
-                    if block_id == rc_data::blocks::RED_BED && has_real_tex("block/red_bed_head_up")
-                    {
-                        return Some(BlockIconFaces {
-                            top_tile: lookup("block/red_bed_head_up", def_tile),
-                            top_tint: [1.0, 1.0, 1.0],
-                            left_tile: lookup("block/red_bed_head_west", def_tile),
-                            right_tile: lookup("block/red_bed_foot_south", def_tile),
-                            side_tint: [1.0, 1.0, 1.0],
-                            height_ratio: 0.56,
-                            gui_icon_uv: atlas.and_then(|a| a.gui_icon_atlas.get_uv("red_bed")),
-                        });
-                    }
-                    let (top_tile, left_tile, right_tile) = if let Some(ft) = props.face_tiles {
-                        // face_tiles order: [+X, -X, +Y, -Y, +Z (front), -Z]
-                        (ft[2] as u32, ft[4] as u32, ft[0] as u32)
-                    } else {
-                        (def_tile, def_tile, def_tile)
-                    };
-                    let (top_tint, side_tint) = match props.tint {
-                        rc_world::BlockTint::Grass => ([0.49, 0.78, 0.30], [1.0, 1.0, 1.0]),
-                        rc_world::BlockTint::Foliage => ([0.42, 0.74, 0.28], [0.42, 0.74, 0.28]),
-                        _ => (base_tint, base_tint),
-                    };
-                    let height_ratio = match props.shape {
-                        rc_world::BlockShape::Bed => 0.56,
-                        rc_world::BlockShape::SlabBottom => {
-                            if block_id == rc_data::blocks::ENCHANTING_TABLE {
-                                0.75
-                            } else {
-                                0.50
-                            }
-                        }
-                        _ => 1.0,
-                    };
-                    return Some(BlockIconFaces {
-                        top_tile,
-                        top_tint,
-                        left_tile,
-                        right_tile,
-                        side_tint,
-                        height_ratio,
-                        gui_icon_uv: atlas.and_then(|a| a.gui_icon_atlas.get_uv(item.id)),
-                    });
-                }
-
-                // Fallback before atlas/registry binding (unit tests / headless)
-                if matches!(
-                    item.id,
-                    "torch"
-                        | "tall_grass"
-                        | "poppy"
-                        | "redstone_torch"
-                        | "redstone"
-                        | "lever"
-                        | "oak_door"
-                        | "redstone_repeater"
-                ) {
-                    return None;
-                }
-                Some(BlockIconFaces {
-                    top_tile: def_tile,
-                    top_tint: base_tint,
-                    left_tile: def_tile,
-                    right_tile: def_tile,
-                    side_tint: base_tint,
-                    height_ratio: if item.id == "oak_slab" { 0.50 } else { 1.0 },
-                    gui_icon_uv: atlas.and_then(|a| a.gui_icon_atlas.get_uv(item.id)),
-                })
-            })
-            .collect()
-    }
-
     pub fn bind_atlas(&mut self, atlas: &VanillaAtlas, registry: &rc_world::BlockRegistry) {
-        self.resolved_tiles = self
-            .catalog
-            .iter()
-            .map(|item| {
-                atlas
-                    .tile_index
-                    .get(item.texture_key)
-                    .copied()
-                    .or_else(|| match item.action {
-                        ItemAction::PlaceBlock(b) => {
-                            registry.get(b).face_tiles.map(|ft| ft[4] as u32)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(atlas.core.stone)
-            })
-            .collect();
-        self.block_icon_faces = Self::build_block_icon_faces(
-            &self.catalog,
-            &self.resolved_tiles,
-            Some(atlas),
-            Some(registry),
-        );
+        self.resolve_catalog_tiles_and_faces(Some(atlas), Some(registry));
         self.hud_sprites = HudSpriteTiles {
             heart_container: atlas.tile_index.get("hud/heart/container").copied(),
             heart_container_blinking: atlas

@@ -196,55 +196,116 @@ impl FurnaceState {
     }
 }
 
+/// Canonical `minecraft:menu` container type parsed strictly from registry resource names
+/// (zero hardcoded protocol numeric IDs).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MenuKind {
+    Generic9x1,
+    Generic9x2,
+    Generic9x3,
+    Generic9x4,
+    Generic9x5,
+    Generic9x6,
+    Generic3x3,
+    Crafter3x3,
+    Anvil,
+    Beacon,
+    BlastFurnace,
+    BrewingStand,
+    Crafting,
+    Enchantment,
+    Furnace,
+    Grindstone,
+    Hopper,
+    Lectern,
+    Loom,
+    Merchant,
+    ShulkerBox,
+    Smithing,
+    Smoker,
+    CartographyTable,
+    Stonecutter,
+}
+
+impl MenuKind {
+    /// Parse a canonical `minecraft:menu` resource name (with or without `minecraft:` prefix).
+    pub fn from_name(menu_name: &str) -> Self {
+        let short = menu_name.strip_prefix("minecraft:").unwrap_or(menu_name);
+        match short {
+            "generic_9x1" => Self::Generic9x1,
+            "generic_9x2" => Self::Generic9x2,
+            "generic_9x3" => Self::Generic9x3,
+            "generic_9x4" => Self::Generic9x4,
+            "generic_9x5" => Self::Generic9x5,
+            "generic_9x6" => Self::Generic9x6,
+            "generic_3x3" => Self::Generic3x3,
+            "crafter_3x3" => Self::Crafter3x3,
+            "anvil" => Self::Anvil,
+            "beacon" => Self::Beacon,
+            "blast_furnace" => Self::BlastFurnace,
+            "brewing_stand" => Self::BrewingStand,
+            "crafting" => Self::Crafting,
+            "enchantment" => Self::Enchantment,
+            "furnace" => Self::Furnace,
+            "grindstone" => Self::Grindstone,
+            "hopper" => Self::Hopper,
+            "lectern" => Self::Lectern,
+            "loom" => Self::Loom,
+            "merchant" => Self::Merchant,
+            "shulker_box" => Self::ShulkerBox,
+            "smithing" => Self::Smithing,
+            "smoker" => Self::Smoker,
+            "cartography_table" => Self::CartographyTable,
+            "stonecutter" => Self::Stonecutter,
+            _ => Self::Generic9x3,
+        }
+    }
+
+    /// Container slot count for this menu type.
+    #[inline]
+    pub fn slot_count(self) -> usize {
+        match self {
+            Self::Generic9x1 | Self::Generic3x3 => 9,
+            Self::Generic9x2 => 18,
+            Self::Generic9x3 | Self::ShulkerBox => 27,
+            Self::Generic9x4 => 36,
+            Self::Generic9x5 => 45,
+            Self::Generic9x6 => 54,
+            Self::Crafter3x3 | Self::Crafting => 10,
+            Self::Anvil
+            | Self::BlastFurnace
+            | Self::Furnace
+            | Self::Grindstone
+            | Self::Merchant
+            | Self::Smoker
+            | Self::CartographyTable => 3,
+            Self::Beacon | Self::Lectern => 1,
+            Self::BrewingStand | Self::Hopper => 5,
+            Self::Enchantment | Self::Stonecutter => 2,
+            Self::Loom | Self::Smithing => 4,
+        }
+    }
+}
+
 /// N23 (v192): Active server-synchronized container window state.
 #[derive(Clone, Debug)]
 pub struct ActiveContainer {
     pub window_id: i32,
-    pub window_type: i32,
+    pub menu_kind: MenuKind,
     pub state_id: i32,
     pub title: String,
     pub slots: Vec<Option<ItemStack>>,
 }
 
 impl ActiveContainer {
-    pub fn new(window_id: i32, window_type: i32, title: String) -> Self {
-        let count = Self::slot_count_for_type(window_type);
+    pub fn new(window_id: i32, menu_kind: MenuKind, title: String) -> Self {
+        let count = menu_kind.slot_count();
         Self {
             window_id,
-            window_type,
+            menu_kind,
             state_id: 0,
             title,
             slots: vec![None; count],
-        }
-    }
-
-    /// Exact Vanilla `BuiltInRegistries.MENU` (1.21.4 / 26.4.1, 25 entries 0..=24) container slot counts.
-    pub fn slot_count_for_type(window_type: i32) -> usize {
-        match window_type {
-            0 => 9,            // generic_9x1
-            1 => 18,           // generic_9x2
-            2 => 27,           // generic_9x3
-            3 => 36,           // generic_9x4
-            4 => 45,           // generic_9x5
-            5 => 54,           // generic_9x6
-            6 => 9,            // generic_3x3 (dispenser/dropper)
-            7 => 10,           // crafter_3x3 (9 inputs + 1 output)
-            8 => 3,            // anvil
-            9 => 1,            // beacon
-            10 | 14 | 22 => 3, // blast_furnace, furnace, smoker
-            11 => 5,           // brewing_stand
-            12 => 10,          // crafting (1 out + 9 in)
-            13 => 2,           // enchantment
-            15 => 3,           // grindstone
-            16 => 5,           // hopper
-            17 => 1,           // lectern
-            18 => 4,           // loom
-            19 => 3,           // merchant
-            20 => 27,          // shulker_box
-            21 => 4,           // smithing
-            23 => 3,           // cartography_table
-            24 => 2,           // stonecutter
-            _ => 27,
         }
     }
 
@@ -255,25 +316,32 @@ impl ActiveContainer {
 
     #[inline]
     pub fn is_furnace(&self) -> bool {
-        matches!(self.window_type, 10 | 14 | 22)
+        matches!(
+            self.menu_kind,
+            MenuKind::BlastFurnace | MenuKind::Furnace | MenuKind::Smoker
+        )
     }
 
     #[inline]
     pub fn is_crafter(&self) -> bool {
-        self.window_type == 7
+        self.menu_kind == MenuKind::Crafter3x3
     }
 
-    /// Exact Vanilla `BuiltInRegistries.MENU` (26.4.1) result/output slot index for double-click exclusion.
+    /// Result/output slot index for double-click exclusion.
     #[inline]
     pub fn output_slot(&self) -> Option<i16> {
-        match self.window_type {
-            7 => Some(9),                  // crafter_3x3 output
-            8 | 15 | 23 => Some(2),        // anvil, grindstone, cartography_table
-            10 | 14 | 22 | 19 => Some(2),  // blast_furnace, furnace, smoker, merchant
-            12 => Some(0),                 // crafting (3x3 table result)
-            18 => Some(3),                 // loom
-            21 => Some(3),                 // smithing
-            24 => Some(1),                 // stonecutter
+        match self.menu_kind {
+            MenuKind::Crafter3x3 => Some(9),
+            MenuKind::Anvil
+            | MenuKind::Grindstone
+            | MenuKind::CartographyTable
+            | MenuKind::BlastFurnace
+            | MenuKind::Furnace
+            | MenuKind::Smoker
+            | MenuKind::Merchant => Some(2),
+            MenuKind::Crafting => Some(0),
+            MenuKind::Loom | MenuKind::Smithing => Some(3),
+            MenuKind::Stonecutter => Some(1),
             _ => None,
         }
     }
@@ -590,10 +658,10 @@ impl PlayerInventory {
 
     /// F26 (v106): Resolve Vanilla Recipe Book category ID (`0`=Crafting, `1`=Furnace, `2`=BlastFurnace, `3`=Smoker).
     pub fn active_recipe_book_id(&self) -> i32 {
-        match self.active_container.as_ref().map(|c| c.window_type) {
-            Some(14) => 1, // furnace
-            Some(10) => 2, // blast_furnace
-            Some(22) => 3, // smoker
+        match self.active_container.as_ref().map(|c| c.menu_kind) {
+            Some(MenuKind::Furnace) => 1,
+            Some(MenuKind::BlastFurnace) => 2,
+            Some(MenuKind::Smoker) => 3,
             _ => 0,
         }
     }
@@ -891,11 +959,12 @@ impl PlayerInventory {
         }
     }
 
-    /// Open a server container window and cancel any unfinished drag state.
-    pub fn open_remote_container(&mut self, window_id: i32, window_type: i32, title: String) {
+    /// Open a server container window by canonical `minecraft:menu` resource name and cancel any unfinished drag state.
+    pub fn open_remote_container(&mut self, window_id: i32, menu_name: &str, title: String) {
         self.quick_craft.reset();
         self.last_left_click = None;
-        self.active_container = Some(ActiveContainer::new(window_id, window_type, title));
+        let menu_kind = MenuKind::from_name(menu_name);
+        self.active_container = Some(ActiveContainer::new(window_id, menu_kind, title));
     }
 
     /// Close matching server container window and cancel any unfinished drag state.
@@ -943,23 +1012,31 @@ impl PlayerInventory {
         })
     }
 
-    /// Resolve a protocol `minecraft:item` network ID using `item_registry_names` (if synced)
-    /// into `(catalog_idx, canonical_short_id)` without clamping away the wire ID.
+    /// Resolve a protocol `minecraft:item` network ID using the dynamically synced
+    /// `protocol_to_catalog` / `item_registry_names` tables in O(1) time.
     pub fn resolve_protocol_item_id(&self, id: i32) -> (usize, Option<String>) {
-        let max_cat = self.catalog.len().saturating_sub(1);
         if id >= 0 {
-            if let Some(reg_name) = self.item_registry_names.get(id as usize) {
+            let uid = id as usize;
+            if let Some(Some(cat_idx)) = self.protocol_to_catalog.get(uid) {
+                let name = self.catalog.get(*cat_idx).map(|d| d.id.to_owned());
+                return (*cat_idx, name);
+            }
+            if let Some(reg_name) = self.item_registry_names.get(uid) {
                 if !reg_name.is_empty() {
                     let short = reg_name
                         .strip_prefix("minecraft:")
                         .unwrap_or(reg_name.as_str());
-                    if let Some(pos) = self.catalog.iter().position(|d| d.id == short) {
+                    if let Some(pos) = self.find_catalog_idx(short) {
                         return (pos, Some(short.to_owned()));
                     }
                     return (0, Some(short.to_owned()));
                 }
             }
         }
+        if !self.protocol_to_catalog.is_empty() || !self.item_registry_names.is_empty() {
+            return (0, None);
+        }
+        let max_cat = self.catalog.len().saturating_sub(1);
         let fallback_idx = (id.max(0) as usize).min(max_cat);
         let fallback_name = self.catalog.get(fallback_idx).map(|d| d.id.to_owned());
         (fallback_idx, fallback_name)
@@ -997,7 +1074,7 @@ impl PlayerInventory {
         }
         Some(ItemStack {
             catalog_idx: cat_idx,
-            count: cnt.clamp(1, 64) as u8,
+            count: cnt.clamp(1, 99) as u8,
             components: comps,
         })
     }
@@ -1043,6 +1120,8 @@ impl PlayerInventory {
             }
         } else {
             match idx {
+                0 => self.craft_output.as_ref(),
+                1..=4 => self.craft_grid[idx - 1].as_ref(),
                 5..=8 => self.armor_stacks[idx - 5].as_ref(),
                 9..=35 => self.storage[idx - 9].as_ref(),
                 36..=44 => self.hotbar[idx - 36].as_ref(),
@@ -1082,6 +1161,14 @@ impl PlayerInventory {
             return false;
         }
         match idx {
+            0 => {
+                self.craft_output = stack;
+                true
+            }
+            1..=4 => {
+                self.craft_grid[idx - 1] = stack;
+                true
+            }
             5..=8 => {
                 let a = idx - 5;
                 self.armor_stacks[a] = stack;
@@ -1104,9 +1191,14 @@ impl PlayerInventory {
                 self.offhand_durability = stack
                     .as_ref()
                     .and_then(|s| s.durability_bar().map(|(f, _)| f));
-                *offhand_out = stack
-                    .as_ref()
-                    .map(|s| (s.count as i32, s.catalog_idx as i32));
+                *offhand_out = stack.as_ref().map(|s| {
+                    let wire_id = s
+                        .components
+                        .as_ref()
+                        .and_then(|c| c.server_item_id)
+                        .unwrap_or(s.catalog_idx as i32);
+                    (s.count as i32, wire_id)
+                });
                 self.offhand_stack = stack;
                 true
             }
@@ -1167,6 +1259,12 @@ impl PlayerInventory {
         if window_id == 0 {
             let idx = slot;
             match idx {
+                0 => {
+                    self.craft_output = st;
+                }
+                1..=4 => {
+                    self.craft_grid[(idx - 1) as usize] = st;
+                }
                 5..=8 => {
                     let a = (idx - 5) as usize;
                     self.armor_stacks[a] = st;
@@ -1224,6 +1322,12 @@ impl PlayerInventory {
                 let comps = slot_components.get(i).cloned().flatten();
                 let st = self.resolve_server_stack(cnt, id, comps);
                 match i {
+                    0 => {
+                        self.craft_output = st;
+                    }
+                    1..=4 => {
+                        self.craft_grid[i - 1] = st;
+                    }
                     5..=8 => {
                         let a = i - 5;
                         self.armor_stacks[a] = st;
@@ -1277,7 +1381,7 @@ mod crafter_and_recipe_book_tests {
     #[test]
     fn crafter_slot_toggle_tx_and_recipe_book_tx_helpers() {
         let mut inv = PlayerInventory::new();
-        inv.open_remote_container(7, 7, "Crafter".to_owned());
+        inv.open_remote_container(7, "minecraft:crafter_3x3", "Crafter".to_owned());
         assert!(inv.active_container.as_ref().unwrap().is_crafter());
         assert_eq!(
             inv.active_container
@@ -1312,8 +1416,8 @@ mod crafter_and_recipe_book_tests {
         assert_eq!(inv.crafter_disabled_mask, 0);
         assert!(inv.toggle_crafter_slot_tx(9).is_none());
 
-        // Recipe book ID maps BlastFurnace (10) -> 2, Furnace (14) -> 1, Smoker (22) -> 3, Crafting (12) -> 0
-        inv.open_remote_container(9, 14, "Furnace".to_owned());
+        // Recipe book ID maps BlastFurnace -> 2, Furnace -> 1, Smoker -> 3, Crafting -> 0
+        inv.open_remote_container(9, "minecraft:furnace", "Furnace".to_owned());
         assert_eq!(
             inv.prepare_recipe_book_settings_tx(true, true),
             RecipeBookSettingsTx {
@@ -1330,26 +1434,26 @@ mod crafter_and_recipe_book_tests {
                 make_all: true
             }
         );
-        inv.open_remote_container(10, 10, "Blast Furnace".to_owned());
+        inv.open_remote_container(10, "minecraft:blast_furnace", "Blast Furnace".to_owned());
         assert_eq!(inv.active_recipe_book_id(), 2);
-        inv.open_remote_container(11, 22, "Smoker".to_owned());
+        inv.open_remote_container(11, "minecraft:smoker", "Smoker".to_owned());
         assert_eq!(inv.active_recipe_book_id(), 3);
     }
 
     #[test]
     fn p1_m5_container_output_slot_matches_26_4_1_menu_registry() {
         let mut inv = PlayerInventory::new();
-        inv.open_remote_container(1, 7, "Crafter".to_owned());
+        inv.open_remote_container(1, "minecraft:crafter_3x3", "Crafter".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), Some(9));
-        inv.open_remote_container(2, 12, "Crafting".to_owned());
+        inv.open_remote_container(2, "minecraft:crafting", "Crafting".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), Some(0));
-        inv.open_remote_container(3, 14, "Furnace".to_owned());
+        inv.open_remote_container(3, "minecraft:furnace", "Furnace".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), Some(2));
-        inv.open_remote_container(4, 20, "Shulker Box".to_owned());
+        inv.open_remote_container(4, "minecraft:shulker_box", "Shulker Box".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), None);
-        inv.open_remote_container(5, 21, "Smithing".to_owned());
+        inv.open_remote_container(5, "minecraft:smithing", "Smithing".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), Some(3));
-        inv.open_remote_container(6, 24, "Stonecutter".to_owned());
+        inv.open_remote_container(6, "minecraft:stonecutter", "Stonecutter".to_owned());
         assert_eq!(inv.active_container.as_ref().unwrap().output_slot(), Some(1));
     }
 }

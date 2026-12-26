@@ -390,7 +390,9 @@ pub fn append_inventory_screen_with_tooltips(
                 && cursor_ndc.1 >= off_y1 - slot_h + py
                 && cursor_ndc.1 <= off_y1 - py
             {
-                hovered_slot_label = Some("Offhand / Shield");
+                if let Some(st) = &inv.offhand_stack {
+                    hovered_tooltip = Some((st.clone(), inv.offhand_durability));
+                }
             }
             maybe_push_slot_hover(
                 top_out,
@@ -401,7 +403,7 @@ pub fn append_inventory_screen_with_tooltips(
                 off_y1 - py,
             );
 
-            let armor_names: [[&str; 4]; 5] = [
+            let _armor_names: [[&str; 4]; 5] = [
                 [
                     "Leather Helmet",
                     "Leather Chestplate",
@@ -478,7 +480,11 @@ pub fn append_inventory_screen_with_tooltips(
                     && cursor_ndc.1 >= sy0 + py
                     && cursor_ndc.1 <= sy1 - py
                 {
-                    hovered_slot_label = Some(armor_names[tier_row][slot_idx]);
+                    if let Some(st) = &inv.armor_stacks[slot_idx] {
+                        hovered_tooltip = Some((st.clone(), None));
+                    } else if tier_row < 4 {
+                        hovered_slot_label = Some(_armor_names[tier_row][slot_idx]);
+                    }
                 }
                 maybe_push_slot_hover(top_out, cursor_ndc, sx0 + px, sy0 + py, sx1 - px, sy1 - py);
             }
@@ -561,31 +567,20 @@ pub fn append_inventory_screen_with_tooltips(
                         sy1 - py,
                     );
                     let storage_proto_slot = (9 + idx) as i16;
-                    if inv.quick_craft.is_slot_highlighted(storage_proto_slot) {
-                        push_rect(
-                            top_out,
-                            sx0 + px,
-                            sy0 + py,
-                            sx1 - px,
-                            sy1 - py,
-                            [0.75, 0.92, 1.0, 0.42],
-                        );
-                        let add = inv.quick_craft.preview_add_for_slot(
-                            storage_proto_slot,
-                            inv.cursor_item.as_ref().map_or(0, |c| c.count),
-                        );
-                        if add > 0 {
-                            draw_text_right(
-                                top_out,
-                                &format!("+{add}"),
-                                sx1 - 1.5 * px,
-                                sy1 - 4.5 * py,
-                                0.0036,
-                                safe_aspect,
-                                [1.0, 1.0, 0.55, 1.0],
-                            );
-                        }
-                    }
+                    push_quick_craft_slot_preview(
+                        tex_out,
+                        top_out,
+                        sx0 + px,
+                        sy0 + py,
+                        sx1 - px,
+                        sy1 - py,
+                        px,
+                        py,
+                        safe_aspect,
+                        inv,
+                        storage_proto_slot,
+                        inv.storage[idx].as_ref(),
+                    );
                     hitboxes.push(UiHitbox {
                         x0: sx0,
                         y0: sy0,
@@ -835,9 +830,8 @@ pub fn append_inventory_screen_with_tooltips(
             let sx1 = sx0 + slot_w;
             let sy1 = gy(111.0);
             let sy0 = sy1 - slot_h;
-            let selected = col == inv.selected_slot;
             if !has_official_creative {
-                push_mc_slot_18px(bg_out, sx0, sy0, sx1, sy1, gp, safe_aspect, selected);
+                push_mc_slot_18px(bg_out, sx0, sy0, sx1, sy1, gp, safe_aspect, false);
             }
             if let Some(stack) = &inv.hotbar[col] {
                 let has_ench = stack
@@ -935,23 +929,7 @@ pub fn append_inventory_screen_with_tooltips(
             }
         }
 
-        // Floating cursor_item if holding an item
-        if let Some(cur) = &inv.cursor_item {
-            let (cx, cy) = cursor_ndc;
-            let half_h = 8.0 * py;
-            let half_w = 8.0 * px;
-            push_inventory_stack_icon(
-                tex_out,
-                cx - half_w,
-                cy - half_h,
-                cx + half_w,
-                cy + half_h,
-                inv,
-                cur,
-                false,
-            );
-        }
-
+        // Floating cursor_item is rendered on top of all highlights & counts in `ui_pass.rs`.
         return hitboxes;
     }
 
@@ -998,10 +976,10 @@ pub fn append_inventory_screen_with_tooltips(
         );
     }
 
-    let mut hovered_slot_label: Option<&'static str> = None;
+    let hovered_slot_label: Option<&'static str> = None;
     if inv.mode == GameMode::Survival {
         // 1. TOP-LEFT: 4 Contiguous Vertical Armor Slots at u=7, v=7,25,43,61 (0px gap!)
-        let armor_names: [[&str; 4]; 5] = [
+        let _armor_names: [[&str; 4]; 5] = [
             [
                 "Leather Helmet",
                 "Leather Chestplate",
@@ -1045,7 +1023,7 @@ pub fn append_inventory_screen_with_tooltips(
                     push_mc_slot(bg_out, sx0, sy0, sx1, sy1, safe_aspect, false, false);
                 }
             }
-            let (official_tile, tier_row) = match inv.armor_loadout.slots[row] {
+            let (official_tile, _tier_row) = match inv.armor_loadout.slots[row] {
                 Some(rc_assets::armor::ArmorTier::Leather | rc_assets::armor::ArmorTier::Turtle) => {
                     (inv.hud_sprites.equipped_armor[row], 0)
                 }
@@ -1119,8 +1097,6 @@ pub fn append_inventory_screen_with_tooltips(
             {
                 if let Some(st) = &inv.armor_stacks[row] {
                     hovered_tooltip = Some((st.clone(), None));
-                } else {
-                    hovered_slot_label = Some(armor_names[tier_row][row]);
                 }
             }
             maybe_push_slot_hover(top_out, cursor_ndc, sx0 + px, sy0 + py, sx1 - px, sy1 - py);
@@ -1248,8 +1224,6 @@ pub fn append_inventory_screen_with_tooltips(
         {
             if let Some(st) = &inv.offhand_stack {
                 hovered_tooltip = Some((st.clone(), inv.offhand_durability));
-            } else {
-                hovered_slot_label = Some("Offhand / Shield");
             }
         }
         maybe_push_slot_hover(
@@ -1282,16 +1256,80 @@ pub fn append_inventory_screen_with_tooltips(
 
         for r in 0..2 {
             for c in 0..2 {
+                let grid_idx = r * 2 + c;
+                let proto_slot = 1 + grid_idx;
                 let sx0 = gx(97.0 + c as f32 * 18.0);
                 let sy1 = gy(17.0 + r as f32 * 18.0);
                 let sy0 = sy1 - slot_h;
                 let sx1 = sx0 + slot_w;
-                if is_java {
-                    push_mc_slot_18px(bg_out, sx0, sy0, sx1, sy1, gp, safe_aspect, false);
-                } else {
-                    push_mc_slot(bg_out, sx0, sy0, sx1, sy1, safe_aspect, false, false);
+                if !has_official_surv {
+                    if is_java {
+                        push_mc_slot_18px(bg_out, sx0, sy0, sx1, sy1, gp, safe_aspect, false);
+                    } else {
+                        push_mc_slot(bg_out, sx0, sy0, sx1, sy1, safe_aspect, false, false);
+                    }
+                }
+                if let Some(stack) = &inv.craft_grid[grid_idx] {
+                    let has_ench = stack
+                        .components
+                        .as_ref()
+                        .map(|comp| comp.has_glint())
+                        .unwrap_or(false);
+                    push_inventory_stack_icon(
+                        tex_out,
+                        sx0 + px,
+                        sy0 + py,
+                        sx1 - px,
+                        sy1 - py,
+                        inv,
+                        stack,
+                        has_ench,
+                    );
+                    push_slot_decorations(
+                        top_out,
+                        sx0 + px,
+                        sy0 + py,
+                        sx1 - px,
+                        sy1 - py,
+                        px,
+                        py,
+                        safe_aspect,
+                        inv,
+                        stack,
+                        None,
+                    );
+                }
+                push_quick_craft_slot_preview(
+                    tex_out,
+                    top_out,
+                    sx0 + px,
+                    sy0 + py,
+                    sx1 - px,
+                    sy1 - py,
+                    px,
+                    py,
+                    safe_aspect,
+                    inv,
+                    proto_slot as i16,
+                    inv.craft_grid[grid_idx].as_ref(),
+                );
+                if cursor_ndc.0 >= sx0 + px
+                    && cursor_ndc.0 <= sx1 - px
+                    && cursor_ndc.1 >= sy0 + py
+                    && cursor_ndc.1 <= sy1 - py
+                {
+                    if let Some(st) = &inv.craft_grid[grid_idx] {
+                        hovered_tooltip = Some((st.clone(), None));
+                    }
                 }
                 maybe_push_slot_hover(top_out, cursor_ndc, sx0 + px, sy0 + py, sx1 - px, sy1 - py);
+                hitboxes.push(UiHitbox {
+                    x0: sx0,
+                    y0: sy0,
+                    x1: sx1,
+                    y1: sy1,
+                    action: UiAction::ContainerSlotClick(proto_slot),
+                });
             }
         }
 
@@ -1324,6 +1362,45 @@ pub fn append_inventory_screen_with_tooltips(
                 );
             }
         }
+        if let Some(stack) = &inv.craft_output {
+            let has_ench = stack
+                .components
+                .as_ref()
+                .map(|comp| comp.has_glint())
+                .unwrap_or(false);
+            push_inventory_stack_icon(
+                tex_out,
+                out_x0 + px,
+                out_y0 + py,
+                out_x1 - px,
+                out_y1 - py,
+                inv,
+                stack,
+                has_ench,
+            );
+            push_slot_decorations(
+                top_out,
+                out_x0 + px,
+                out_y0 + py,
+                out_x1 - px,
+                out_y1 - py,
+                px,
+                py,
+                safe_aspect,
+                inv,
+                stack,
+                None,
+            );
+        }
+        if cursor_ndc.0 >= out_x0 + px
+            && cursor_ndc.0 <= out_x1 - px
+            && cursor_ndc.1 >= out_y0 + py
+            && cursor_ndc.1 <= out_y1 - py
+        {
+            if let Some(st) = &inv.craft_output {
+                hovered_tooltip = Some((st.clone(), None));
+            }
+        }
         maybe_push_slot_hover(
             top_out,
             cursor_ndc,
@@ -1332,6 +1409,13 @@ pub fn append_inventory_screen_with_tooltips(
             out_x1 - px,
             out_y1 - py,
         );
+        hitboxes.push(UiHitbox {
+            x0: out_x0,
+            y0: out_y0,
+            x1: out_x1,
+            y1: out_y1,
+            action: UiAction::ContainerSlotClick(0),
+        });
 
         let rb_x0 = gx(104.0);
         let rb_y1 = gy(61.0);
@@ -1491,6 +1575,20 @@ pub fn append_inventory_screen_with_tooltips(
                         hovered_tooltip = Some((st.clone(), None));
                     }
                 }
+                push_quick_craft_slot_preview(
+                    tex_out,
+                    top_out,
+                    sx0 + px,
+                    sy0 + py,
+                    sx1 - px,
+                    sy1 - py,
+                    px,
+                    py,
+                    safe_aspect,
+                    inv,
+                    (9 + idx) as i16,
+                    inv.storage[idx].as_ref(),
+                );
                 hitboxes.push(UiHitbox {
                     x0: sx0,
                     y0: sy0,
@@ -1530,32 +1628,14 @@ pub fn append_inventory_screen_with_tooltips(
         let sx1 = sx0 + slot_w;
         let sy1 = gy(141.0);
         let sy0 = sy1 - slot_h;
-        let selected = col == inv.selected_slot;
-
-        let hl = selected || inv.focused_slot == Some(col);
+        // Vanilla inventory never draws a yellow border on the held hotbar slot.
+        let hl = inv.focused_slot == Some(col);
         if !has_official_surv {
             if is_java {
                 push_mc_slot_18px(bg_out, sx0, sy0, sx1, sy1, gp, safe_aspect, hl);
             } else {
                 push_mc_slot(bg_out, sx0, sy0, sx1, sy1, safe_aspect, false, hl);
             }
-        } else if hl {
-            push_rect(
-                top_out,
-                sx0 + px,
-                sy1 - 2.0 * py,
-                sx1 - px,
-                sy1 - py,
-                [1.0, 1.0, 0.30, 0.85],
-            );
-            push_rect(
-                top_out,
-                sx0 + px,
-                sy0 + py,
-                sx1 - px,
-                sy0 + 2.0 * py,
-                [1.0, 1.0, 0.30, 0.85],
-            );
         }
 
         if let Some(stack) = &inv.hotbar[col] {
@@ -1604,31 +1684,20 @@ pub fn append_inventory_screen_with_tooltips(
             }
         }
         let hb_proto_slot = (36 + col) as i16;
-        if inv.quick_craft.is_slot_highlighted(hb_proto_slot) {
-            push_rect(
-                top_out,
-                sx0 + px,
-                sy0 + py,
-                sx1 - px,
-                sy1 - py,
-                [0.75, 0.92, 1.0, 0.42],
-            );
-            let add = inv.quick_craft.preview_add_for_slot(
-                hb_proto_slot,
-                inv.cursor_item.as_ref().map_or(0, |c| c.count),
-            );
-            if add > 0 {
-                draw_text_right(
-                    top_out,
-                    &format!("+{add}"),
-                    sx1 - 1.5 * px,
-                    sy1 - 4.5 * py,
-                    0.0036,
-                    safe_aspect,
-                    [1.0, 1.0, 0.55, 1.0],
-                );
-            }
-        }
+        push_quick_craft_slot_preview(
+            tex_out,
+            top_out,
+            sx0 + px,
+            sy0 + py,
+            sx1 - px,
+            sy1 - py,
+            px,
+            py,
+            safe_aspect,
+            inv,
+            hb_proto_slot,
+            inv.hotbar[col].as_ref(),
+        );
         maybe_push_slot_hover(top_out, cursor_ndc, sx0 + px, sy0 + py, sx1 - px, sy1 - py);
         hitboxes.push(UiHitbox {
             x0: sx0,
@@ -1652,35 +1721,73 @@ pub fn append_inventory_screen_with_tooltips(
         }
     }
 
-    // Floating cursor_item when dragging/splitting stacks
-    if let Some(cur) = &inv.cursor_item {
-        let (cx, cy) = cursor_ndc;
-        let half_h = 8.0 * py;
-        let half_w = 8.0 * px;
-        push_inventory_stack_icon(
-            tex_out,
-            cx - half_w,
-            cy - half_h,
-            cx + half_w,
-            cy + half_h,
-            inv,
-            cur,
-            false,
-        );
-        if cur.count > 1 {
+    // Floating cursor_item is rendered on top of all highlights & counts in `ui_pass.rs`.
+    hitboxes
+}
+
+/// Render Vanilla live Quick Craft (`mode=5`) drag-split preview inside a 16x16 slot:
+/// draws a soft highlight, renders the preview item icon in empty slots, and displays the
+/// resulting stack count (or `+add` delta if the slot already contains a matching stack).
+#[allow(clippy::too_many_arguments)]
+pub fn push_quick_craft_slot_preview(
+    tex_out: &mut Vec<HudTexVertex>,
+    top_out: &mut Vec<HudVertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    px: f32,
+    py: f32,
+    safe_aspect: f32,
+    inv: &PlayerInventory,
+    proto_slot: i16,
+    existing: Option<&rc_inventory::ItemStack>,
+) {
+    if !inv.quick_craft.is_slot_highlighted(proto_slot) {
+        return;
+    }
+    push_rect(top_out, x0, y0, x1, y1, [0.85, 0.92, 1.0, 0.32]);
+    let Some(cur) = &inv.cursor_item else {
+        return;
+    };
+    let add = inv.quick_craft.preview_add_for_slot(proto_slot, cur.count);
+    if add == 0 {
+        return;
+    }
+    if existing.is_none() {
+        push_inventory_stack_icon(tex_out, x0, y0, x1, y1, inv, cur, false);
+        if add > 1 {
+            let txt = format!("{add}");
             draw_text_right(
                 top_out,
-                &format!("{}", cur.count),
-                cx + half_w,
-                cy - half_h + 2.0 * py,
-                0.0038,
+                &txt,
+                x1 - 0.5 * px + 0.6 * px,
+                y0 + 1.4 * py,
+                0.0036,
+                safe_aspect,
+                [0.18, 0.18, 0.18, 0.95],
+            );
+            draw_text_right(
+                top_out,
+                &txt,
+                x1 - 0.5 * px,
+                y0 + 2.0 * py,
+                0.0036,
                 safe_aspect,
                 [1.0, 1.0, 1.0, 1.0],
             );
         }
+    } else {
+        draw_text_right(
+            top_out,
+            &format!("+{add}"),
+            x1 - 0.5 * px,
+            y1 - 4.5 * py,
+            0.0036,
+            safe_aspect,
+            [1.0, 1.0, 0.55, 1.0],
+        );
     }
-
-    hitboxes
 }
 
 /// Returns the exact inner NDC rectangle `(x0, y0, x1, y1)` of the Inventory 3D player paperdoll box,

@@ -119,6 +119,7 @@ pub enum UiAction {
     BackScreen,
     OpenRealms,
     StartMicrosoftLogin,
+    BypassMicrosoftLogin,
     RefreshRealms,
     ConnectRealm(usize),
     OpenOptions,

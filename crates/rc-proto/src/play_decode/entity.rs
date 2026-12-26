@@ -183,6 +183,13 @@ pub struct EntityAttributesPacket {
 
 impl VanillaClientConn {
     pub fn parse_set_entity_data(body: &[u8]) -> Result<EntityDataPacket, ProtoError> {
+        Self::parse_set_entity_data_with_registry(body, None)
+    }
+
+    pub fn parse_set_entity_data_with_registry(
+        body: &[u8],
+        registry: Option<&crate::java_registry::VanillaRegistryStore>,
+    ) -> Result<EntityDataPacket, ProtoError> {
         let mut c = 0;
         let entity_id = read_varint(body, &mut c)?;
         let mut entries = Vec::new();
@@ -311,7 +318,9 @@ impl VanillaClientConn {
                             break;
                         };
                         let (comps, parse_ok) =
-                            super::inventory::decode_slot_components_26_4_1(body, &mut c, 0);
+                            super::inventory::decode_slot_components_26_4_1_with_registry(
+                                body, &mut c, 0, registry,
+                            );
                         if !parse_ok {
                             stop_after_entry = true;
                         }
@@ -582,16 +591,17 @@ impl VanillaClientConn {
     }
 
     /// N21 (v190): Decode Java Brigadier `Commands (0x11)` DAG and extract root literal command names.
-    pub(super) fn parse_entity_event_779(
+    pub(super) fn parse_entity_event_779_with_registry(
         packet_id: i32,
         body: &[u8],
+        registry: Option<&crate::java_registry::VanillaRegistryStore>,
     ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0usize;
         match packet_id {
-            0x01 => Self::parse_play_event(0x01, body), // add_entity
-            0x02 => Self::parse_play_event(0x02, body), // animate (26.4.1 official)
-            0x23 => Self::parse_play_event(0x1E, body), // entity_event (26.4.1 official)
-            0x39 => Self::parse_play_event(0x30, body), // move_entity_rot
+            0x01 => Self::parse_entity_event_with_registry(0x01, body, registry), // add_entity
+            0x02 => Self::parse_entity_event_with_registry(0x02, body, registry), // animate (26.4.1 official)
+            0x23 => Self::parse_entity_event_with_registry(0x1E, body, registry), // entity_event (26.4.1 official)
+            0x39 => Ok(None),                                                     // move_entity_rot (no-op)
             0x37 | 0x38 => {
                 // move_entity_pos / pos_rot (26.4.1): entity_id (VarInt), properties (VarInt: bit0=onGround, >>1=stepCount), VecDelta
                 let id = read_varint(body, &mut c)?;
@@ -671,7 +681,7 @@ impl VanillaClientConn {
             }
             0x66 => {
                 // set_entity_data (26.4.1 official): entity_id + metadata entries
-                Self::parse_play_event(0x5C, body)
+                Self::parse_entity_event_with_registry(0x5C, body, registry)
             }
             0x68 => {
                 // set_entity_motion (26.4.1 official): entity_id (VarInt), velocity (LpVec3)
@@ -686,7 +696,7 @@ impl VanillaClientConn {
             }
             0x69 => {
                 // set_equipment (26.4.1 official): entity_id + slot/item pairs
-                Self::parse_play_event(0x5F, body)
+                Self::parse_entity_event_with_registry(0x5F, body, registry)
             }
             0x6E => {
                 // set_passengers (26.4.1 official): vehicle_id (VarInt) + passenger_ids[]
@@ -694,7 +704,7 @@ impl VanillaClientConn {
             }
             0x70 => {
                 // set_player_team (26.4.1 official)
-                Self::parse_play_event(0x67, body)
+                Self::parse_entity_event_with_registry(0x67, body, registry)
             }
             0x87 => {
                 // update_attributes (26.4.1 official)
@@ -727,9 +737,10 @@ impl VanillaClientConn {
         }
     }
 
-    pub(super) fn parse_entity_event(
+    pub(super) fn parse_entity_event_with_registry(
         packet_id: i32,
         body: &[u8],
+        registry: Option<&crate::java_registry::VanillaRegistryStore>,
     ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0usize;
         match packet_id {
@@ -760,7 +771,7 @@ impl VanillaClientConn {
                 Ok(Some(WorldEvent::EntityAnimation { id, animation }))
             }
             0x5C => {
-                let pkt = Self::parse_set_entity_data(body)?;
+                let pkt = Self::parse_set_entity_data_with_registry(body, registry)?;
                 let has_mob_ext = pkt.mob_bool_flag.is_some()
                     || pkt.variant_id.is_some()
                     || pkt.health.is_some();
@@ -848,7 +859,9 @@ impl VanillaClientConn {
                         };
                         slots.push((slot, id));
                         let (_, comp_ok) =
-                            super::inventory::decode_slot_components_26_4_1(body, &mut c, 0);
+                            super::inventory::decode_slot_components_26_4_1_with_registry(
+                                body, &mut c, 0, registry,
+                            );
                         if !comp_ok {
                             break;
                         }

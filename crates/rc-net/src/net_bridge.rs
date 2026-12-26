@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SendError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, SendError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -242,15 +242,15 @@ pub enum NetCmd {
 }
 
 const NET_CTRL_CHANNEL_CAP: usize = 4096;
-const NET_BULK_CHANNEL_CAP: usize = 512;
 const NET_CMD_CHANNEL_CAP: usize = 1024;
 
-/// N08 (v177): Dual-priority bounded event sender splitting control packets (`ctrl`, 100% drained per frame)
-/// from bulk world chunks & light updates (`bulk`, frame-budgeted on the main thread).
+/// N08 (v177): Dual-priority event sender splitting control packets (`ctrl`, 100% drained per frame)
+/// from non-blocking bulk world chunks & light updates (`bulk`, frame-budgeted on the main thread
+/// so chunk bursts never block the Tokio reader thread or starve KeepAlive responses).
 #[derive(Clone)]
 struct NetEventSender {
     ctrl: SyncSender<NetEvent>,
-    bulk: SyncSender<NetEvent>,
+    bulk: Sender<NetEvent>,
     rx_pkts: Arc<AtomicU64>,
 }
 
@@ -261,12 +261,9 @@ impl NetEventSender {
         self.rx_pkts.fetch_add(1, Ordering::Relaxed);
         match ev {
             NetEvent::ChunkLoaded(_) | NetEvent::World(WorldEvent::ChunkLightUpdate { .. }) => {
-                // Non-blocking try_send on bulk channel prevents stalling Tokio KeepAlive I/O when main thread pauses.
-                match self.bulk.try_send(ev) {
-                    Ok(()) => Ok(()),
-                    Err(TrySendError::Full(_)) => Ok(()),
-                    Err(TrySendError::Disconnected(e)) => Err(SendError(e)),
-                }
+                // Unbounded non-blocking send: never drops ChunkLoaded / ChunkLightUpdate packets
+                // AND never blocks the network reader thread from processing KeepAlive control packets.
+                self.bulk.send(ev)
             }
             other => match self.ctrl.try_send(other) {
                 Ok(()) => Ok(()),
@@ -466,7 +463,7 @@ impl NetBridge {
         intent: rc_proto::HandshakeIntent,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<NetEvent>(NET_CTRL_CHANNEL_CAP);
-        let (bulk_tx, bulk_rx) = mpsc::sync_channel::<NetEvent>(NET_BULK_CHANNEL_CAP);
+        let (bulk_tx, bulk_rx) = mpsc::channel::<NetEvent>();
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<NetCmd>(NET_CMD_CHANNEL_CAP);
         let rx_pkts = Arc::new(AtomicU64::new(0));
         let tx_pkts = Arc::new(AtomicU64::new(0));

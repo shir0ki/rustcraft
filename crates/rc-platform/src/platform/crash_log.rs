@@ -195,29 +195,138 @@ struct BlackboxWriteJob {
     logs_dir: PathBuf,
     max_log_bytes: u64,
     max_retained_logs: usize,
+    unix_ms: u128,
+    uptime_ms: u64,
     level: String,
+    thread_name: String,
     message: String,
 }
 
+static BOOT_INSTANT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static BLACKBOX_WRITER_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BlackboxWriteJob>> =
     std::sync::OnceLock::new();
 static BLACKBOX_DROPPED_LINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+fn uptime_millis() -> u64 {
+    BOOT_INSTANT
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn current_unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn current_thread_label() -> String {
+    std::thread::current()
+        .name()
+        .map(|s| s.to_owned())
+        .unwrap_or_else(|| format!("{:?}", std::thread::current().id()))
+}
+
+fn format_blackbox_line(
+    unix_ms: u128,
+    uptime_ms: u64,
+    level: &str,
+    thread_name: &str,
+    message: &str,
+) -> String {
+    let total_secs = (unix_ms / 1000) as u64;
+    let ms = (unix_ms % 1000) as u32;
+    let secs_of_day = total_secs % 86_400;
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    let up_s = uptime_ms / 1000;
+    let up_ms = uptime_ms % 1000;
+    let clean = sanitize_sensitive_text(message);
+    format!(
+        "[{hh:02}:{mm:02}:{ss:02}.{ms:03}Z +{up_s:04}.{up_ms:03}s] [{level:<5}] [{thread_name}] {clean}"
+    )
+}
+
 fn blackbox_writer_tx() -> &'static std::sync::mpsc::SyncSender<BlackboxWriteJob> {
     BLACKBOX_WRITER_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<BlackboxWriteJob>(1024);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BlackboxWriteJob>(2048);
         let _ = std::thread::Builder::new()
             .name("rc-blackbox-log".to_owned())
             .spawn(move || {
+                use std::io::Write;
+                let mut open_state: Option<(PathBuf, std::io::BufWriter<std::fs::File>, u64)> =
+                    None;
                 while let Ok(job) = rx.recv() {
-                    append_blackbox_line_to(
-                        &job.logs_dir,
-                        job.max_log_bytes,
-                        job.max_retained_logs,
-                        &job.level,
-                        &job.message,
-                    );
+                    let dropped =
+                        BLACKBOX_DROPPED_LINES.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let latest = job.logs_dir.join("latest.log");
+                    let need_reopen = match &open_state {
+                        Some((p, _, sz)) => p != &latest || *sz >= job.max_log_bytes || !latest.is_file(),
+                        None => true,
+                    };
+                    if need_reopen {
+                        open_state = None;
+                        if std::fs::create_dir_all(&job.logs_dir).is_ok() {
+                            if let Ok(meta) = std::fs::metadata(&latest) {
+                                if meta.len() >= job.max_log_bytes {
+                                    rotate_log_files(&job.logs_dir, job.max_retained_logs);
+                                }
+                            }
+                            if let Ok(f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&latest)
+                            {
+                                let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                                open_state = Some((
+                                    latest.clone(),
+                                    std::io::BufWriter::with_capacity(8192, f),
+                                    cur_len,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some((_, writer, sz)) = open_state.as_mut() {
+                        if dropped > 0 {
+                            let drop_line = format_blackbox_line(
+                                job.unix_ms,
+                                job.uptime_ms,
+                                "WARN",
+                                "rc-blackbox-log",
+                                &format!("dropped {dropped} log lines due to channel backpressure"),
+                            );
+                            if writeln!(writer, "{drop_line}").is_ok() {
+                                *sz = sz.saturating_add(drop_line.len() as u64 + 1);
+                            }
+                        }
+                        let line = format_blackbox_line(
+                            job.unix_ms,
+                            job.uptime_ms,
+                            &job.level,
+                            &job.thread_name,
+                            &job.message,
+                        );
+                        if writeln!(writer, "{line}").is_ok() {
+                            *sz = sz.saturating_add(line.len() as u64 + 1);
+                            let _ = writer.flush();
+                        } else {
+                            open_state = None;
+                        }
+                    } else {
+                        append_blackbox_line_detailed(
+                            &job.logs_dir,
+                            job.max_log_bytes,
+                            job.max_retained_logs,
+                            job.unix_ms,
+                            job.uptime_ms,
+                            &job.level,
+                            &job.thread_name,
+                            &job.message,
+                        );
+                    }
                 }
             });
         tx
@@ -225,6 +334,9 @@ fn blackbox_writer_tx() -> &'static std::sync::mpsc::SyncSender<BlackboxWriteJob
 }
 
 pub fn log_blackbox(level: &str, message: &str) {
+    let unix_ms = current_unix_millis();
+    let uptime_ms = uptime_millis();
+    let thread_name = current_thread_label();
     let snap = match blackbox_lock().try_lock() {
         Ok(g) => Some((g.logs_dir.clone(), g.max_log_bytes, g.max_retained_logs)),
         Err(std::sync::TryLockError::Poisoned(p)) => {
@@ -255,14 +367,26 @@ pub fn log_blackbox(level: &str, message: &str) {
         return;
     };
     if level == "FATAL" {
-        append_blackbox_line_to(&logs_dir, max_log_bytes, max_retained_logs, level, message);
+        append_blackbox_line_detailed(
+            &logs_dir,
+            max_log_bytes,
+            max_retained_logs,
+            unix_ms,
+            uptime_ms,
+            level,
+            &thread_name,
+            message,
+        );
         return;
     }
     let job = BlackboxWriteJob {
-        logs_dir: logs_dir.clone(),
+        logs_dir,
         max_log_bytes,
         max_retained_logs,
+        unix_ms,
+        uptime_ms,
         level: level.to_owned(),
+        thread_name,
         message: message.to_owned(),
     };
     match blackbox_writer_tx().try_send(job) {
@@ -271,22 +395,49 @@ pub fn log_blackbox(level: &str, message: &str) {
             BLACKBOX_DROPPED_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
-            append_blackbox_line_to(
+            append_blackbox_line_detailed(
                 &job.logs_dir,
                 job.max_log_bytes,
                 job.max_retained_logs,
+                job.unix_ms,
+                job.uptime_ms,
                 &job.level,
+                &job.thread_name,
                 &job.message,
             );
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn append_blackbox_line_to(
     logs_dir: &Path,
     max_bytes: u64,
     max_retained: usize,
     level: &str,
+    message: &str,
+) {
+    append_blackbox_line_detailed(
+        logs_dir,
+        max_bytes,
+        max_retained,
+        current_unix_millis(),
+        uptime_millis(),
+        level,
+        &current_thread_label(),
+        message,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_blackbox_line_detailed(
+    logs_dir: &Path,
+    max_bytes: u64,
+    max_retained: usize,
+    unix_ms: u128,
+    uptime_ms: u64,
+    level: &str,
+    thread_name: &str,
     message: &str,
 ) {
     use std::io::Write;
@@ -300,18 +451,14 @@ pub(super) fn append_blackbox_line_to(
             rotate_log_files(logs_dir, max_retained);
         }
     }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let clean = sanitize_sensitive_text(message);
+    let line = format_blackbox_line(unix_ms, uptime_ms, level, thread_name, message);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&latest)
     {
         Ok(mut f) => {
-            if let Err(err) = writeln!(f, "[{ts}] [{level}] {clean}") {
+            if let Err(err) = writeln!(f, "{line}") {
                 eprintln!(
                     "[platform] failed to write log line to {}: {err}",
                     latest.display()

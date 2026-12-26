@@ -133,6 +133,56 @@ pub fn is_valid_nether_portal_frame(
     true
 }
 
+/// Validate a Vanilla Nether portal obsidian frame (`4..=23` x `5..=23`, corners optional)
+/// using canonical names from the live `BlockRegistry` (version-independent across MC updates).
+pub fn is_valid_nether_portal_frame_with_registry(
+    world: &crate::World,
+    registry: &crate::BlockRegistry,
+    origin: [i32; 3],
+    axis_x: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    if !(4..=23).contains(&width) || !(5..=23).contains(&height) {
+        return false;
+    }
+    let [ox, oy, oz] = origin;
+    for v in 0..height {
+        for u in 0..width {
+            let is_u_edge = u == 0 || u == width - 1;
+            let is_v_edge = v == 0 || v == height - 1;
+            if is_u_edge && is_v_edge {
+                continue;
+            }
+            let Some(wy) = oy.checked_add(v) else {
+                return false;
+            };
+            let (wx, wz) = if axis_x {
+                let Some(wx) = ox.checked_add(u) else {
+                    return false;
+                };
+                (wx, oz)
+            } else {
+                let Some(wz) = oz.checked_add(u) else {
+                    return false;
+                };
+                (ox, wz)
+            };
+            let block = world.get_block(wx, wy, wz);
+            let name = registry.get(block).name.as_ref();
+            let short = name.strip_prefix("minecraft:").unwrap_or(name);
+            if is_u_edge || is_v_edge {
+                if short != "obsidian" {
+                    return false;
+                }
+            } else if block != crate::blocks::AIR && short != "nether_portal" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Convert portal coordinates using Vanilla 8:1 scaling and clamp X/Z to `±29_999_872.0`.
 pub fn nether_portal_target_clamped(pos: [f64; 3], from: Dimension, to: Dimension) -> [f64; 3] {
     let safe = pos.map(|c| if c.is_nan() { 0.0 } else { c });

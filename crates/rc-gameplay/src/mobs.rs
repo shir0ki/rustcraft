@@ -129,24 +129,24 @@ impl MobKind {
         }
     }
 
-    /// Official Minecraft Java 26.4.1 (protocol 779) `minecraft:entity_type` IDs.
-    pub fn render_type_id(self) -> i32 {
+    /// Canonical `minecraft:entity_type` resource name for local sandbox mobs.
+    pub fn entity_type_name(self) -> &'static str {
         match self {
-            Self::Pig => 103,
-            Self::Cow => 30,
-            Self::Sheep => 116,
-            Self::Zombie => 156,
-            Self::Skeleton => 120,
-            Self::Creeper => 32,
-            Self::Chicken => 26,
-            Self::Spider => 129,
-            Self::Villager => 145,
-            Self::Enderman => 42,
-            Self::Slime => 122,
-            Self::Ghast => 59,
-            Self::Blaze => 14,
-            Self::IronGolem => 73,
-            Self::Wolf => 154,
+            Self::Pig => "minecraft:pig",
+            Self::Cow => "minecraft:cow",
+            Self::Sheep => "minecraft:sheep",
+            Self::Zombie => "minecraft:zombie",
+            Self::Skeleton => "minecraft:skeleton",
+            Self::Creeper => "minecraft:creeper",
+            Self::Chicken => "minecraft:chicken",
+            Self::Spider => "minecraft:spider",
+            Self::Villager => "minecraft:villager",
+            Self::Enderman => "minecraft:enderman",
+            Self::Slime => "minecraft:slime",
+            Self::Ghast => "minecraft:ghast",
+            Self::Blaze => "minecraft:blaze",
+            Self::IronGolem => "minecraft:iron_golem",
+            Self::Wolf => "minecraft:wolf",
         }
     }
 }
@@ -325,7 +325,7 @@ impl MobStore {
 
             if mob.kind.is_undead()
                 && !is_night
-                && !is_in_water(world, mob.pos)
+                && !is_in_water(world, registry, mob.pos)
                 && is_exposed_to_sky(world, registry, mob.pos)
             {
                 mob.fire_ticks = (mob.fire_ticks + dt).min(8.0);
@@ -338,7 +338,7 @@ impl MobStore {
                 mob.fire_ticks = (mob.fire_ticks - dt * 2.0).max(0.0);
             }
 
-            if mob.kind == MobKind::Enderman && is_in_water(world, mob.pos) {
+            if mob.kind == MobKind::Enderman && is_in_water(world, registry, mob.pos) {
                 mob.health -= 1.0;
                 mob.hurt_flash = 0.85;
                 mob.pos = teleport_near(mob.pos, world, registry, r1, r2, r3);
@@ -701,11 +701,11 @@ fn is_exposed_to_sky(world: &World, registry: &BlockRegistry, pos: Vec3) -> bool
     true
 }
 
-fn is_in_water(world: &World, pos: Vec3) -> bool {
+fn is_in_water(world: &World, registry: &BlockRegistry, pos: Vec3) -> bool {
     let x = pos.x.floor() as i32;
     let y = pos.y.floor() as i32;
     let z = pos.z.floor() as i32;
-    world.get_block(x, y, z) == rc_world::blocks::WATER
+    registry.get(world.get_block(x, y, z)).is_water
 }
 
 fn teleport_near(
@@ -726,7 +726,7 @@ fn teleport_near(
         let ty = ground_height(world, registry, tx, tz) as f32;
         let jitter = (r3 - 0.5) * 0.4;
         let candidate = Vec3::new(tx as f32 + 0.5 + jitter, ty, tz as f32 + 0.5 - jitter);
-        if !is_in_water(world, candidate) {
+        if !is_in_water(world, registry, candidate) {
             return candidate;
         }
     }

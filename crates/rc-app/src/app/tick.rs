@@ -90,6 +90,7 @@ impl App {
         }
 
         if let Some(LoadMsg::Done(payload)) = finalize_msg {
+            let finalize_t0 = Instant::now();
             let LoadDonePayload {
                 registry,
                 world,
@@ -97,6 +98,12 @@ impl App {
                 spawn_pos,
                 atlas,
                 panorama,
+                prepared_world_gpu,
+                item_registry_names,
+                attribute_registry_names,
+                menu_registry_names,
+                mob_effect_registry_names,
+                entity_type_registry_names,
                 net,
                 summary,
                 integrity_report,
@@ -123,10 +130,42 @@ impl App {
             self.dry_foliage_colormap = atlas.env_textures.dry_foliage_biome_colormap();
             registry.bind_vanilla_tiles(|k| atlas.tile_index.get(k).copied());
             self.inventory.bind_atlas(&atlas, &registry);
+            if !item_registry_names.is_empty() {
+                self.inventory
+                    .sync_item_registry(item_registry_names, Some(&atlas), Some(&registry));
+            }
+            if !attribute_registry_names.is_empty() {
+                self.registry_store.register_registry_entries(
+                    "minecraft:attribute".to_owned(),
+                    attribute_registry_names,
+                );
+            }
+            if !menu_registry_names.is_empty() {
+                self.registry_store.register_registry_entries(
+                    "minecraft:menu".to_owned(),
+                    menu_registry_names,
+                );
+            }
+            if !mob_effect_registry_names.is_empty() {
+                self.registry_store.register_registry_entries(
+                    "minecraft:mob_effect".to_owned(),
+                    mob_effect_registry_names,
+                );
+            }
+            if !entity_type_registry_names.is_empty() {
+                self.registry_store.register_registry_entries(
+                    "minecraft:entity_type".to_owned(),
+                    entity_type_registry_names,
+                );
+            }
             self.ranged_tiles = atlas.ranged_weapon_tiles();
             self.dynamic_item_tiles = atlas.dynamic_item_tiles();
             self.world_spawn_pos = [spawn_pos.x as f32, spawn_pos.y as f32, spawn_pos.z as f32];
             self.registry = registry;
+            self.invalidate_registry_arc();
+            let active_lang = crate::i18n::active_lang_code();
+            let _ = crate::i18n::reload_global_vanilla_base(&self.assets_root, &active_lang);
+            let _ = self.i18n.reload_vanilla_base(&self.assets_root, &active_lang);
             self.rebuild_biome_tint_palette();
             self.world = world;
             self.mesh_cache = mesh_cache;
@@ -165,14 +204,22 @@ impl App {
                     renderer.set_vanilla_panorama(pano);
                 }
                 let init_meshes = snapshot.into_iter().map(|(p, m, _)| (p, m)).collect();
-                let init_shader_opts = self
-                    .settings
-                    .shader_option_values(self.shaders.active().id());
-                renderer.finish_world_init(
-                    &atlas,
-                    init_meshes,
-                    self.shaders.active(),
-                    &init_shader_opts,
+                if let Some(prepared) = prepared_world_gpu {
+                    renderer.install_prepared_world(prepared, init_meshes);
+                } else {
+                    let init_shader_opts = self
+                        .settings
+                        .shader_option_values(self.shaders.active().id());
+                    renderer.finish_world_init(
+                        &atlas,
+                        init_meshes,
+                        self.shaders.active(),
+                        &init_shader_opts,
+                    );
+                }
+                log::info!(
+                    "[loader] main-thread finalize completed in {:.1}ms",
+                    finalize_t0.elapsed().as_secs_f32() * 1000.0
                 );
                 log::info!(
                     "[upscale] mode={}, backend={}",
@@ -198,10 +245,7 @@ impl App {
             self.last_frame = Instant::now();
             self.fps_timer = Instant::now();
             if let Some(w) = self.window.as_ref() {
-                w.set_title(&format!(
-                    "RustCraft v0.7 [{}] — Main Menu | E Inv | B Shaders | V Weather | G Mode | F3 Debug",
-                    self.shaders.active().display_name()
-                ));
+                w.set_title(&format!("Minecraft {}", rc_data::VANILLA_VERSION));
             }
         }
     }
@@ -493,6 +537,39 @@ impl App {
 
     #[cfg(feature = "offline-sandbox")]
     pub(crate) fn poll_local_server(&mut self) {
+        if let Some(boot_rx) = self.local_server_boot_rx.as_ref() {
+            match boot_rx.try_recv() {
+                Ok((world_cfg, Ok((srv, report)))) => {
+                    self.local_server_boot_rx = None;
+                    let host = srv.host.clone();
+                    let port = srv.port;
+                    self.integrity_report = report;
+                    self.local_server = Some(srv);
+                    self.pending_local_connect = Some((host.clone(), port, Instant::now()));
+                    let msg = format!(
+                        "本地 Java 服务端已拉起 ({host}:{port}) -> 世界: {}",
+                        world_cfg.display_name
+                    );
+                    self.set_toast(msg.clone());
+                    self.push_chat(msg);
+                }
+                Ok((_world_cfg, Err(err))) => {
+                    self.local_server_boot_rx = None;
+                    self.pending_local_world_cfg = None;
+                    log::error!("[local-server] failed to start official Java server: {err}");
+                    let msg = format!("本地官方 Java 服务端启动失败：{err}");
+                    self.set_toast(msg.clone());
+                    self.push_chat(msg);
+                    self.local_worlds = local_server::list_local_worlds(&self.assets_root);
+                    self.screen = ScreenState::SingleplayerWorlds;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.local_server_boot_rx = None;
+                }
+            }
+        }
         if let Some(srv) = self.local_server.as_mut() {
             if let Some(err) = srv.check_failed() {
                 log::error!("[local-server] {err}");
@@ -524,17 +601,13 @@ impl App {
                             }
                         }
                     }
-                    if let Some(cfg) = self.pending_local_world_cfg.take() {
-                        log::warn!(
-                            "[local-server] Java server exited early; seamlessly falling back to built-in Rust voxel world"
-                        );
-                        self.launch_builtin_local_world(&cfg);
-                    } else {
-                        self.set_toast(err.clone());
-                        self.push_chat(err);
-                        self.local_worlds = local_server::list_local_worlds(&self.assets_root);
-                        self.screen = ScreenState::SingleplayerWorlds;
-                    }
+                    self.pending_local_world_cfg = None;
+                    log::error!("[local-server] official Java server exited early: {err}");
+                    let msg = format!("本地官方 Java 服务端异常退出：{err}");
+                    self.set_toast(msg.clone());
+                    self.push_chat(msg);
+                    self.local_worlds = local_server::list_local_worlds(&self.assets_root);
+                    self.screen = ScreenState::SingleplayerWorlds;
                 } else {
                     self.set_toast(err.clone());
                     self.push_chat(err);
@@ -726,6 +799,7 @@ impl App {
             swamp_cool_grass: srgb_u32_to_linear(0x4C763C),
         });
         self.registry.set_biome_palette(palette);
+        self.invalidate_registry_arc();
     }
 
     pub(crate) fn resolve_section_biome_tints(
@@ -860,59 +934,77 @@ impl App {
         let cx = self.camera.pos.x.floor() as i32;
         let cy = self.camera.pos.y.floor() as i32;
         let cz = self.camera.pos.z.floor() as i32;
-        // R65: Keep PriorityMeshPool synchronized with player section + live camera frustum.
+        // R65: Keep PriorityMeshPool synchronized with player section + live camera frustum,
+        // throttled to focus-section transitions or 5 Hz when work is pending so we never
+        // contend on the mesher mutex or rebuild the 4096-entry BinaryHeap every frame.
         let focus_sec = SectionPos::new(cx.div_euclid(16), cy.div_euclid(16), cz.div_euclid(16));
-        let aspect = self
-            .window
-            .as_ref()
-            .map(|w| {
-                let sz = w.inner_size();
-                (sz.width.max(1) as f32) / (sz.height.max(1) as f32)
-            })
-            .unwrap_or(16.0 / 9.0);
-        let frustum = rc_mesh::frustum::FrustumPlanes::from_view_proj(
-            self.camera.view_proj(aspect).to_cols_array_2d(),
-        );
-        self.async_mesher
-            .set_player_focus_with_frustum(focus_sec, Some(frustum));
+        if self.async_mesher.pending_count() > 0
+            && (self.last_mesher_focus_sec != Some(focus_sec)
+                || self.last_mesher_focus_at.elapsed() >= Duration::from_millis(200))
+        {
+            self.last_mesher_focus_sec = Some(focus_sec);
+            self.last_mesher_focus_at = Instant::now();
+            let aspect = self
+                .window
+                .as_ref()
+                .map(|w| {
+                    let sz = w.inner_size();
+                    (sz.width.max(1) as f32) / (sz.height.max(1) as f32)
+                })
+                .unwrap_or(16.0 / 9.0);
+            let frustum = rc_mesh::frustum::FrustumPlanes::from_view_proj(
+                self.camera.view_proj(aspect).to_cols_array_2d(),
+            );
+            self.async_mesher
+                .set_player_focus_with_frustum(focus_sec, Some(frustum));
+        }
 
-        let mut sky_acc = [0.0f32; 3];
-        let mut fog_acc = [0.0f32; 3];
-        let mut wf_acc = [0.0f32; 3];
-        let mut wdist_acc = 0.0f32;
-        let mut count = 0u32;
+        let atmo_key = [cx >> 1, cy >> 1, cz >> 1];
+        if self.last_atmo_block != Some(atmo_key) || self.cached_atmo_target.is_none() {
+            let mut sky_acc = [0.0f32; 3];
+            let mut fog_acc = [0.0f32; 3];
+            let mut wf_acc = [0.0f32; 3];
+            let mut wdist_acc = 0.0f32;
+            let mut count = 0u32;
 
-        // 7x3x7 spatial neighborhood (horizontal step 2 blocks = +-6 blocks, vertical step 2 blocks = +-2 blocks)
-        for dy in -1..=1 {
-            let wy = cy + dy * 2;
-            for dz in -3..=3 {
-                let wz = cz + dz * 2;
-                for dx in -3..=3 {
-                    let wx = cx + dx * 2;
-                    if let Some((sky, fog, wf, wdist)) = self.sample_biome_atmosphere_at(wx, wy, wz)
-                    {
-                        for c in 0..3 {
-                            sky_acc[c] += sky[c];
-                            fog_acc[c] += fog[c];
-                            wf_acc[c] += wf[c];
+            // 7x3x7 spatial neighborhood (horizontal step 2 blocks = +-6 blocks, vertical step 2 blocks = +-2 blocks)
+            for dy in -1..=1 {
+                let wy = cy + dy * 2;
+                for dz in -3..=3 {
+                    let wz = cz + dz * 2;
+                    for dx in -3..=3 {
+                        let wx = cx + dx * 2;
+                        if let Some((sky, fog, wf, wdist)) =
+                            self.sample_biome_atmosphere_at(wx, wy, wz)
+                        {
+                            for c in 0..3 {
+                                sky_acc[c] += sky[c];
+                                fog_acc[c] += fog[c];
+                                wf_acc[c] += wf[c];
+                            }
+                            wdist_acc += wdist;
+                            count += 1;
                         }
-                        wdist_acc += wdist;
-                        count += 1;
                     }
                 }
             }
+            if count > 0 {
+                let inv = 1.0 / count as f32;
+                self.cached_atmo_target = Some((
+                    [sky_acc[0] * inv, sky_acc[1] * inv, sky_acc[2] * inv],
+                    [fog_acc[0] * inv, fog_acc[1] * inv, fog_acc[2] * inv],
+                    [wf_acc[0] * inv, wf_acc[1] * inv, wf_acc[2] * inv],
+                    wdist_acc * inv,
+                ));
+                self.last_atmo_block = Some(atmo_key);
+            }
         }
 
-        if count == 0 {
+        let Some((target_sky, target_fog, target_wf, target_wdist)) = self.cached_atmo_target
+        else {
             let default_wf = [0.024, 0.175, 0.44, 24.0];
             return ([0.0; 4], [0.0; 4], default_wf);
-        }
-
-        let inv = 1.0 / count as f32;
-        let target_sky = [sky_acc[0] * inv, sky_acc[1] * inv, sky_acc[2] * inv];
-        let target_fog = [fog_acc[0] * inv, fog_acc[1] * inv, fog_acc[2] * inv];
-        let target_wf = [wf_acc[0] * inv, wf_acc[1] * inv, wf_acc[2] * inv];
-        let target_wdist = wdist_acc * inv;
+        };
 
         let alpha = if !self.atmosphere_initialized {
             self.atmosphere_initialized = true;

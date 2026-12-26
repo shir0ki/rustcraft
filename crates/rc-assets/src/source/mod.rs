@@ -12,7 +12,8 @@ pub use discovery::{
     AssetObjectIndex, configured_custom_asset_source, discover_client_jar_in_path,
     discover_launcher_minecraft_dirs, discover_official_client_jar,
     discover_official_minecraft_dir, ensure_unified_layout, ensure_vanilla_blocks_json,
-    normalize_user_path_input, resolve_server_jar, resolve_textures_jar,
+    load_vanilla_registry_table, normalize_user_path_input, parse_vanilla_registry_table,
+    resolve_server_jar, resolve_textures_jar,
     resolve_textures_jar_with_mc_dir, set_configured_custom_asset_source, unified_assets_root,
 };
 pub use downloader::{

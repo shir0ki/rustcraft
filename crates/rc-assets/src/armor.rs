@@ -21,11 +21,14 @@ pub const EQUIP_ELYTRA_CODE: i32 = 7;
 /// Equipment slot code for Shield in offhand slot (`equipment[1]`).
 pub const EQUIP_SHIELD_CODE: i32 = 10;
 
-/// Candidate `EntityTextureAtlas` keys for Elytra (26.4.1 `equipment/wings/elytra` + legacy `entity/elytra`).
-pub const ELYTRA_TEXTURE_KEYS: &[&str] = &["entity/equipment/wings/elytra", "entity/elytra"];
+/// 26.4.1 `EntityTextureAtlas` key for Elytra.
+pub const ELYTRA_TEXTURE_KEYS: &[&str] = &["entity/equipment/wings/elytra"];
 
-/// Candidate `EntityTextureAtlas` keys for Shield.
-pub const SHIELD_TEXTURE_KEYS: &[&str] = &["entity/shield_base_nopattern", "entity/shield_base"];
+/// 26.4.1 `EntityTextureAtlas` keys for Shield.
+pub const SHIELD_TEXTURE_KEYS: &[&str] = &[
+    "entity/shield/shield_base_nopattern",
+    "entity/shield/shield_base",
+];
 
 /// Complete Vanilla + 26.4.1 armor material set for 3D entity & armor-stand rendering.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -80,82 +83,26 @@ impl ArmorMaterial {
         }
     }
 
-    /// Ordered `EntityTextureAtlas` key candidates (26.4.1 `entity/equipment/humanoid*` first,
-    /// falling back cleanly to legacy `models/armor/*_layer_1`/`_layer_2`).
+    /// 26.4.1 `EntityTextureAtlas` key (`entity/equipment/humanoid*`).
     pub const fn texture_keys(self, is_leggings: bool, overlay: bool) -> &'static [&'static str] {
         match (self, is_leggings, overlay) {
-            (Self::Leather, false, false) => &[
-                "entity/equipment/humanoid/leather",
-                "models/armor/leather_layer_1",
-            ],
-            (Self::Leather, false, true) => &[
-                "entity/equipment/humanoid/leather_overlay",
-                "models/armor/leather_layer_1_overlay",
-            ],
-            (Self::Leather, true, false) => &[
-                "entity/equipment/humanoid_leggings/leather",
-                "models/armor/leather_layer_2",
-            ],
-            (Self::Leather, true, true) => &[
-                "entity/equipment/humanoid_leggings/leather_overlay",
-                "models/armor/leather_layer_2_overlay",
-            ],
-            (Self::Chainmail, false, _) => &[
-                "entity/equipment/humanoid/chainmail",
-                "models/armor/chainmail_layer_1",
-            ],
-            (Self::Chainmail, true, _) => &[
-                "entity/equipment/humanoid_leggings/chainmail",
-                "models/armor/chainmail_layer_2",
-            ],
-            (Self::Iron, false, _) => &[
-                "entity/equipment/humanoid/iron",
-                "models/armor/iron_layer_1",
-            ],
-            (Self::Iron, true, _) => &[
-                "entity/equipment/humanoid_leggings/iron",
-                "models/armor/iron_layer_2",
-            ],
-            (Self::Gold, false, _) => &[
-                "entity/equipment/humanoid/gold",
-                "models/armor/gold_layer_1",
-            ],
-            (Self::Gold, true, _) => &[
-                "entity/equipment/humanoid_leggings/gold",
-                "models/armor/gold_layer_2",
-            ],
-            (Self::Diamond, false, _) => &[
-                "entity/equipment/humanoid/diamond",
-                "models/armor/diamond_layer_1",
-            ],
-            (Self::Diamond, true, _) => &[
-                "entity/equipment/humanoid_leggings/diamond",
-                "models/armor/diamond_layer_2",
-            ],
-            (Self::Netherite, false, _) => &[
-                "entity/equipment/humanoid/netherite",
-                "models/armor/netherite_layer_1",
-            ],
-            (Self::Netherite, true, _) => &[
-                "entity/equipment/humanoid_leggings/netherite",
-                "models/armor/netherite_layer_2",
-            ],
-            (Self::Turtle, false, _) => &[
-                "entity/equipment/humanoid/turtle_scute",
-                "models/armor/turtle_layer_1",
-            ],
-            (Self::Turtle, true, _) => &[
-                "entity/equipment/humanoid_leggings/turtle_scute",
-                "models/armor/turtle_layer_2",
-            ],
-            (Self::Copper, false, _) => &[
-                "entity/equipment/humanoid/copper",
-                "models/armor/copper_layer_1",
-            ],
-            (Self::Copper, true, _) => &[
-                "entity/equipment/humanoid_leggings/copper",
-                "models/armor/copper_layer_2",
-            ],
+            (Self::Leather, false, false) => &["entity/equipment/humanoid/leather"],
+            (Self::Leather, false, true) => &["entity/equipment/humanoid/leather_overlay"],
+            (Self::Leather, true, false) => &["entity/equipment/humanoid_leggings/leather"],
+            (Self::Leather, true, true) => &["entity/equipment/humanoid_leggings/leather_overlay"],
+            (Self::Chainmail, false, _) => &["entity/equipment/humanoid/chainmail"],
+            (Self::Chainmail, true, _) => &["entity/equipment/humanoid_leggings/chainmail"],
+            (Self::Iron, false, _) => &["entity/equipment/humanoid/iron"],
+            (Self::Iron, true, _) => &["entity/equipment/humanoid_leggings/iron"],
+            (Self::Gold, false, _) => &["entity/equipment/humanoid/gold"],
+            (Self::Gold, true, _) => &["entity/equipment/humanoid_leggings/gold"],
+            (Self::Diamond, false, _) => &["entity/equipment/humanoid/diamond"],
+            (Self::Diamond, true, _) => &["entity/equipment/humanoid_leggings/diamond"],
+            (Self::Netherite, false, _) => &["entity/equipment/humanoid/netherite"],
+            (Self::Netherite, true, _) => &["entity/equipment/humanoid_leggings/netherite"],
+            (Self::Turtle, _, _) => &["entity/equipment/humanoid/turtle_scute"],
+            (Self::Copper, false, _) => &["entity/equipment/humanoid/copper"],
+            (Self::Copper, true, _) => &["entity/equipment/humanoid_leggings/copper"],
         }
     }
 
@@ -247,20 +194,13 @@ impl ArmorTrimPattern {
         }
     }
 
-    /// Ordered `EntityTextureAtlas` mask key candidates (26.4.1 `trims/entity/humanoid*` first,
-    /// falling back to 1.20–1.21.1 `trims/models/armor/*`).
-    pub fn texture_keys(self, is_leggings: bool) -> [String; 2] {
+    /// 26.4.1 `EntityTextureAtlas` mask key (`trims/entity/humanoid*`).
+    pub fn texture_keys(self, is_leggings: bool) -> [String; 1] {
         let id = self.id();
         if is_leggings {
-            [
-                format!("trims/entity/humanoid_leggings/{id}"),
-                format!("trims/models/armor/{id}_leggings"),
-            ]
+            [format!("trims/entity/humanoid_leggings/{id}")]
         } else {
-            [
-                format!("trims/entity/humanoid/{id}"),
-                format!("trims/models/armor/{id}"),
-            ]
+            [format!("trims/entity/humanoid/{id}")]
         }
     }
 }

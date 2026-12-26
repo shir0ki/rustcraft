@@ -222,7 +222,7 @@ pub struct EntityTextureAtlas {
     pub height: u32,
     pub rgba: Vec<u8>,
     /// Resource key (e.g. `"entity/creeper/creeper"`, `"entity/player/wide/steve"`,
-    /// `"entity/player/slim/alex"`, `"entity/chest/normal"`, `"models/armor/diamond_layer_1"`,
+    /// `"entity/player/slim/alex"`, `"entity/chest/normal"`,
     /// `"entity/equipment/humanoid/diamond"`) -> pixel rect in `rgba`.
     pub rects: HashMap<String, EntityAtlasRect>,
     /// Pre-reserved 64x64 slots for zero-stutter runtime Mojang player skin uploads.
@@ -259,7 +259,7 @@ impl EntityTextureAtlas {
         self.rects.get(key).copied()
     }
 
-    /// Resolve an armor layer texture (26.4.1 `entity/equipment/humanoid*` or legacy `models/armor/*`).
+    /// Resolve a 26.4.1 armor layer texture (`entity/equipment/humanoid*`).
     #[inline]
     pub fn resolve_armor_rect(
         &self,
@@ -461,15 +461,14 @@ impl EntityTextureAtlas {
     }
 }
 
-/// Normalize a JAR/ResourcePack ZIP entry path into an [`EntityTextureAtlas`] key if it belongs to
-/// `textures/entity/**` (including 26.4.1 `textures/entity/equipment/**`) or `textures/models/armor/**`.
+/// Normalize a 26.4.1 JAR/ResourcePack ZIP entry path into an [`EntityTextureAtlas`] key if it belongs to
+/// `textures/entity/**` (including `textures/entity/equipment/**`), `textures/trims/**`, etc.
 pub fn entity_texture_key_from_zip_path(name: &str) -> Option<String> {
     if !name.ends_with(".png") {
         return None;
     }
     let rel = name.strip_prefix("assets/minecraft/textures/")?;
     if rel.starts_with("entity/")
-        || rel.starts_with("models/armor/")
         || rel.starts_with("trims/")
         || rel.starts_with("painting/")
         || rel.starts_with("particle/")
@@ -1226,17 +1225,12 @@ pub struct BannerPatternMaskCache {
 }
 
 impl BannerPatternMaskCache {
-    /// Extract all `entity/banner*` and `entity/shield*` textures from a packed [`EntityTextureAtlas`].
+    /// Extract all 26.4.1 `entity/banner/*` and `entity/shield/*` textures from a packed [`EntityTextureAtlas`].
     pub fn from_entity_atlas(atlas: &EntityTextureAtlas) -> Self {
         let mut masks = HashMap::new();
         let atlas_w = atlas.width as usize;
         for (key, rect) in &atlas.rects {
-            if !(key == "entity/banner_base"
-                || key.starts_with("entity/banner/")
-                || key == "entity/shield_base"
-                || key == "entity/shield_base_nopattern"
-                || key.starts_with("entity/shield/"))
-            {
+            if !(key.starts_with("entity/banner/") || key.starts_with("entity/shield/")) {
                 continue;
             }
             let row_bytes = (rect.px_w as usize) * 4;
@@ -1380,7 +1374,7 @@ impl BannerPatternMaskCache {
 
         match target {
             BannerCompositeTarget::Banner => {
-                if let Some((w, h, src)) = self.masks.get("entity/banner_base") {
+                if let Some((w, h, src)) = self.masks.get("entity/banner/banner_base") {
                     Self::blend_tinted_mask_64(&mut canvas, *w, *h, src, [1.0, 1.0, 1.0]);
                 }
                 if let Some((w, h, src)) = self.masks.get("entity/banner/base") {
@@ -1397,8 +1391,8 @@ impl BannerPatternMaskCache {
             BannerCompositeTarget::Shield => {
                 if let Some((w, h, src)) = self
                     .masks
-                    .get("entity/shield_base")
-                    .or_else(|| self.masks.get("entity/shield_base_nopattern"))
+                    .get("entity/shield/shield_base")
+                    .or_else(|| self.masks.get("entity/shield/shield_base_nopattern"))
                 {
                     Self::blend_tinted_mask_64(&mut canvas, *w, *h, src, [1.0, 1.0, 1.0]);
                 } else {
@@ -1511,8 +1505,8 @@ mod banner_composite_tests {
         let base_white = vec![255u8; 64 * 64 * 4];
         let mut atlas = EntityTextureAtlas::pack_entries(
             vec![
-                ("entity/banner_base".to_owned(), 64, 64, base_white.clone()),
-                ("entity/shield_base".to_owned(), 64, 64, base_white),
+                ("entity/banner/banner_base".to_owned(), 64, 64, base_white.clone()),
+                ("entity/shield/shield_base".to_owned(), 64, 64, base_white),
             ],
             512,
         );

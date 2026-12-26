@@ -32,6 +32,8 @@ pub use hud_geom::{
     push_tiled_gui_sprite, push_tiled_gui_sprite_clipped_x, push_tiled_gui_sprite_clipped_y,
     push_tiled_gui_sprite_clipped_y_top_down,
 };
+pub use chunk_pass::{GpuWorldInitContext, PreparedWorldGpu};
+pub use post_pass::hash_shader_sources;
 pub use types::EntityVertex;
 pub use types::{
     ActiveMapRenderInfo, CrossbowProjectile, EntityRenderInfo, HandUsePose, HeldItemRenderInfo,

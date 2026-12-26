@@ -14,6 +14,8 @@ pub struct Entity {
     pub id: i32,
     pub uuid: [u8; 16],
     pub entity_type: i32,
+    /// Canonical `minecraft:entity_type` resource name resolved from `RegistryData` / `registries.json`.
+    pub entity_type_name: String,
     /// Current smoothly interpolated render position.
     pub pos: [f64; 3],
     /// Interpolation start position.
@@ -116,25 +118,29 @@ impl EntityStore {
     }
 
     #[cfg(test)]
-    pub fn spawn(&mut self, id: i32, entity_type: i32, x: f64, y: f64, z: f64) {
-        self.spawn_with_uuid(id, [0u8; 16], entity_type, x, y, z);
+    pub fn spawn(&mut self, id: i32, entity_type_name: &str, x: f64, y: f64, z: f64) {
+        self.spawn_with_uuid(id, [0u8; 16], 0, entity_type_name, x, y, z);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_uuid(
         &mut self,
         id: i32,
         uuid: [u8; 16],
         entity_type: i32,
+        entity_type_name: &str,
         x: f64,
         y: f64,
         z: f64,
     ) {
+        let fast_entity = is_fast_entity_name(entity_type_name);
         self.entities.insert(
             id,
             Entity {
                 id,
                 uuid,
                 entity_type,
+                entity_type_name: entity_type_name.to_owned(),
                 pos: [x, y, z],
                 prev_pos: [x, y, z],
                 target_pos: [x, y, z],
@@ -155,17 +161,10 @@ impl EntityStore {
                 slope_pitch: 0.0,
                 target_slope_pitch: 0.0,
                 xp_value: 5,
-                track: {
-                    // P1-F6-04: High-speed projectiles & vehicles use shorter interp (0.08s) and higher snap threshold (24.0).
-                    let is_fast_entity = matches!(
-                        entity_type,
-                        4 | 16 | 17 | 35 | 43 | 46 | 47 | 50 | 52 | 83..=89 | 121 | 124 | 132 | 140
-                    );
-                    if is_fast_entity {
-                        RemoteEntityTrack::with_tuning([x, y, z], 0.0, 0.0, 0.0, 0.08, 24.0)
-                    } else {
-                        RemoteEntityTrack::new([x, y, z], 0.0, 0.0, 0.0)
-                    }
+                track: if fast_entity {
+                    RemoteEntityTrack::with_tuning([x, y, z], 0.0, 0.0, 0.0, 0.08, 24.0)
+                } else {
+                    RemoteEntityTrack::new([x, y, z], 0.0, 0.0, 0.0)
                 },
                 anim_state: EntityAnimState::default(),
                 anim_pose: EntityAnimPose::default(),
@@ -449,7 +448,7 @@ impl EntityStore {
             if Some(ent.id) == ignore_id {
                 continue;
             }
-            let st = entity_visual_style(ent.entity_type);
+            let st = entity_visual_style(&ent.entity_type_name);
             let half_w = (st.width * 0.5).max(0.3);
             let ex = ent.pos[0] as f32;
             let ey = ent.pos[1] as f32;
@@ -527,117 +526,144 @@ pub struct EntityVisualStyle {
     pub body_rgb: [f32; 3],
 }
 
-pub fn entity_visual_style(kind: i32) -> EntityVisualStyle {
-    match kind {
-        // Armadillo (4)
-        4 => EntityVisualStyle {
+/// Returns `true` for high-speed projectiles & vehicles that use a tighter interpolation window.
+#[inline]
+fn is_fast_entity_name(name: &str) -> bool {
+    let s = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        s,
+        "arrow"
+            | "spectral_arrow"
+            | "trident"
+            | "egg"
+            | "snowball"
+            | "ender_pearl"
+            | "eye_of_ender"
+            | "experience_bottle"
+            | "potion"
+            | "splash_potion"
+            | "lingering_potion"
+            | "firework_rocket"
+            | "small_fireball"
+            | "fireball"
+            | "dragon_fireball"
+            | "wither_skull"
+            | "shulker_bullet"
+            | "llama_spit"
+            | "wind_charge"
+            | "breeze_wind_charge"
+            | "fishing_bobber"
+            | "minecart"
+    ) || s.ends_with("_minecart")
+        || s.ends_with("_boat")
+        || s.ends_with("_raft")
+}
+
+/// Resolve entity visual bounding dimensions directly from a canonical `minecraft:entity_type`
+/// resource name (with or without `minecraft:` prefix).
+pub fn entity_visual_style(name: &str) -> EntityVisualStyle {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    match short {
+        "armadillo" => EntityVisualStyle {
             width: 0.7,
             height: 0.65,
             body_rgb: [0.68, 0.52, 0.46],
         },
-        // Bogged (16)
-        16 => EntityVisualStyle {
+        "bogged" => EntityVisualStyle {
             width: 0.6,
             height: 1.99,
             body_rgb: [0.46, 0.56, 0.42],
         },
-        // Breeze (17)
-        17 => EntityVisualStyle {
+        "breeze" => EntityVisualStyle {
             width: 0.6,
             height: 1.77,
             body_rgb: [0.68, 0.72, 0.92],
         },
-        // Copper Golem (28)
-        28 => EntityVisualStyle {
+        "copper_golem" => EntityVisualStyle {
             width: 0.49,
             height: 0.98,
             body_rgb: [0.76, 0.44, 0.30],
         },
-        // Creaking (31)
-        31 => EntityVisualStyle {
+        "creaking" => EntityVisualStyle {
             width: 0.9,
             height: 2.7,
             body_rgb: [0.36, 0.34, 0.32],
         },
-        // Creeper (32)
-        32 => EntityVisualStyle {
+        "creeper" => EntityVisualStyle {
             width: 0.6,
             height: 1.7,
             body_rgb: [0.24, 0.72, 0.24],
         },
-        // Ghast (58) & Happy Ghast (60)
-        58 | 60 => EntityVisualStyle {
+        "ghast" | "happy_ghast" => EntityVisualStyle {
             width: 4.0,
             height: 4.0,
             body_rgb: [0.94, 0.94, 0.96],
         },
-        // Zombie (156)
-        156 => EntityVisualStyle {
+        "zombie" => EntityVisualStyle {
             width: 0.6,
             height: 1.95,
             body_rgb: [0.34, 0.56, 0.36],
         },
-        // Skeleton (120)
-        120 => EntityVisualStyle {
+        "skeleton" => EntityVisualStyle {
             width: 0.6,
             height: 1.99,
             body_rgb: [0.84, 0.84, 0.82],
         },
-        // Villager (145) / Warden (147) / Witch (150)
-        145 => EntityVisualStyle {
+        "villager" | "wandering_trader" => EntityVisualStyle {
             width: 0.6,
             height: 1.95,
             body_rgb: [0.44, 0.28, 0.18],
         },
-        147 => EntityVisualStyle {
+        "warden" => EntityVisualStyle {
             width: 0.9,
             height: 2.9,
             body_rgb: [0.06, 0.22, 0.28],
         },
-        150 => EntityVisualStyle {
+        "witch" => EntityVisualStyle {
             width: 0.6,
             height: 1.95,
             body_rgb: [0.24, 0.12, 0.36],
         },
-        // Iron Golem (73)
-        73 => EntityVisualStyle {
+        "iron_golem" => EntityVisualStyle {
             width: 1.4,
             height: 2.7,
             body_rgb: [0.82, 0.80, 0.78],
         },
-        // Slime (122)
-        122 => EntityVisualStyle {
+        "slime" => EntityVisualStyle {
             width: 0.8,
             height: 0.8,
             body_rgb: [0.46, 0.78, 0.36],
         },
-        // Chicken (26), Cow (30), Pig (103), Sheep (116), Spider (129)
-        26 => EntityVisualStyle {
+        "chicken" => EntityVisualStyle {
             width: 0.4,
             height: 0.7,
             body_rgb: [0.95, 0.95, 0.93],
         },
-        30 => EntityVisualStyle {
+        "cow" | "mooshroom" => EntityVisualStyle {
             width: 0.9,
             height: 1.4,
             body_rgb: [0.42, 0.32, 0.24],
         },
-        103 => EntityVisualStyle {
+        "pig" => EntityVisualStyle {
             width: 0.9,
             height: 0.9,
             body_rgb: [0.94, 0.66, 0.68],
         },
-        116 => EntityVisualStyle {
+        "rabbit" => EntityVisualStyle {
+            width: 0.4,
+            height: 0.5,
+            body_rgb: [0.68, 0.54, 0.40],
+        },
+        "sheep" => EntityVisualStyle {
             width: 0.9,
             height: 1.3,
             body_rgb: [0.93, 0.93, 0.90],
         },
-        129 => EntityVisualStyle {
+        "spider" => EntityVisualStyle {
             width: 1.4,
             height: 0.9,
             body_rgb: [0.22, 0.18, 0.20],
         },
-        // Player (161) / Humanoid default
         _ => EntityVisualStyle {
             width: 0.6,
             height: 1.8,
@@ -645,6 +671,8 @@ pub fn entity_visual_style(kind: i32) -> EntityVisualStyle {
         },
     }
 }
+
+
 
 /// Sample real `(sky_light 0..15, block_light 0..15)` from `World` at an entity's center & eye cell.
 /// Forces `block_light = 15` when on fire (`metadata_flags & 0x01`) and folds in player handheld dynamic torch light.
@@ -710,23 +738,32 @@ pub fn find_entity_ground_y(
     None
 }
 
-/// Vanilla contact shadow disc radius (in blocks) for a given 26.4.1 entity type ID.
+/// Vanilla contact shadow disc radius (in blocks) resolved directly from a canonical
+/// `minecraft:entity_type` resource name (with or without `minecraft:` prefix).
 #[inline]
-pub fn entity_shadow_radius(entity_type: i32) -> f32 {
-    match entity_type {
-        26 => 0.30,                                                             // Chicken
-        88 | 25 | 57 | 67 | 138 => 0.70,                                        // Minecart family
-        40 => 0.85,                                                             // End Crystal
-        48 => 0.18,                                                             // Experience Orb
-        6 | 38 | 45 | 49 | 53 | 54 | 108 | 123 | 125 | 127 | 140 | 149 => 0.15, // Projectiles
-        1 | 8 | 9 | 13 | 23 | 34 | 78 | 84 | 93 | 97 | 130 | 0 | 12 | 24 | 35 | 79 | 85 | 92
-        | 98 | 131 => 0.90, // Boats & rafts
-        4 | 28 => 0.35,                                                         // Armadillo / Copper Golem
-        16 | 17 | 32 | 120 | 145 | 150 | 156 => 0.50,                           // Bogged / Breeze / Creeper / Skeleton / Villager / Witch / Zombie
-        31 | 147 => 0.70,                                                       // Creaking / Warden
-        58 | 60 => 1.50,                                                        // Ghast / Happy Ghast
-        129 | 30 | 103 | 116 => 0.65,                                           // Spider / Cow / Pig / Sheep
-        161 => 0.50,                                                            // Player (Steve / Alex)
+pub fn entity_shadow_radius(name: &str) -> f32 {
+    let s = name.strip_prefix("minecraft:").unwrap_or(name);
+    match s {
+        "chicken" | "rabbit" | "cat" | "ocelot" | "fox" | "wolf" | "parrot" | "bat" | "bee" => 0.30,
+        "end_crystal" => 0.85,
+        "experience_orb" | "item" => 0.18,
+        "arrow" | "spectral_arrow" | "trident" | "egg" | "snowball" | "ender_pearl"
+        | "experience_bottle" | "potion" | "splash_potion" | "lingering_potion"
+        | "firework_rocket" | "small_fireball" | "fireball" | "dragon_fireball"
+        | "wither_skull" | "shulker_bullet" | "llama_spit" | "wind_charge"
+        | "breeze_wind_charge" | "fishing_bobber" => 0.15,
+        "armadillo" | "copper_golem" | "silverfish" | "endermite" => 0.35,
+        "bogged" | "breeze" | "creeper" | "skeleton" | "wither_skeleton" | "stray" | "villager"
+        | "wandering_trader" | "witch" | "zombie" | "husk" | "drowned" | "zombie_villager"
+        | "piglin" | "piglin_brute" | "zombified_piglin" | "pillager" | "vindicator" | "evoker"
+        | "player" => 0.50,
+        "creaking" | "warden" | "iron_golem" | "ravager" => 0.70,
+        "ghast" | "happy_ghast" => 1.50,
+        "ender_dragon" => 2.50,
+        "spider" | "cave_spider" | "cow" | "mooshroom" | "pig" | "sheep" | "horse" | "donkey"
+        | "mule" | "camel" | "llama" | "trader_llama" | "polar_bear" | "panda" => 0.65,
+        _ if s == "minecart" || s.ends_with("_minecart") => 0.70,
+        _ if s.ends_with("_boat") || s.ends_with("_raft") => 0.90,
         _ => 0.48,
     }
 }
@@ -736,9 +773,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entity_shadow_radius_resolves_by_canonical_name() {
+        assert!((entity_shadow_radius("minecraft:warden") - 0.70).abs() < 1e-6);
+        assert!((entity_shadow_radius("minecraft:wandering_trader") - 0.50).abs() < 1e-6);
+        assert!((entity_shadow_radius("minecraft:ghast") - 1.50).abs() < 1e-6);
+        assert!((entity_shadow_radius("minecraft:bamboo_raft") - 0.90).abs() < 1e-6);
+        assert!((entity_shadow_radius("minecraft:chest_minecart") - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
     fn entity_interpolation_smoothly_reaches_target() {
         let mut store = EntityStore::new();
-        store.spawn(7, 1, 0.0, 64.0, 0.0);
+        store.spawn(7, "minecraft:pig", 0.0, 64.0, 0.0);
         store.move_delta(7, 1.0, 0.0, 0.0);
         store.step_demo(rc_sim::entity_interp::DEFAULT_INTERP_SECS * 0.5); // half of 3-tick (150ms) window
         let e = store.iter().next().unwrap();
@@ -751,7 +797,7 @@ mod tests {
     #[test]
     fn entity_raycast_hits_remote_player() {
         let mut store = EntityStore::new();
-        store.spawn(99, 161, 0.0, 64.0, 3.0);
+        store.spawn(99, "minecraft:player", 0.0, 64.0, 3.0);
         let hit = store.raycast_entity([0.0, 65.0, 0.0], [0.0, 0.0, 1.0], 5.0, None);
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().0, 99);
@@ -793,8 +839,8 @@ mod v12_entity_state_tests {
     #[test]
     fn remote_entity_tracks_death_baby_creeper_swell_head_and_passengers() {
         let mut store = EntityStore::new();
-        store.spawn(1, 32, 0.0, 64.0, 0.0);
-        store.spawn(2, 161, 10.0, 64.0, 10.0);
+        store.spawn(1, "minecraft:creeper", 0.0, 64.0, 0.0);
+        store.spawn(2, "minecraft:player", 10.0, 64.0, 10.0);
         store.set_is_baby(1, true);
         store.set_creeper_state(1, 1);
         store.trigger_death(1);
@@ -825,8 +871,8 @@ mod p1_f6_entity_tests {
     #[test]
     fn move_delta_preserves_pitch_and_head_yaw_and_remove_many_cleans_passengers() {
         let mut store = EntityStore::new();
-        store.spawn(1, 1, 0.0, 64.0, 0.0);
-        store.spawn(2, 10, 0.0, 64.0, 0.0);
+        store.spawn(1, "minecraft:pig", 0.0, 64.0, 0.0);
+        store.spawn(2, "minecraft:oak_boat", 0.0, 64.0, 0.0);
         if let Some(e) = store.entities.get_mut(&1) {
             e.track.push_server_update([0.0, 64.0, 0.0], 0.0, 30.0, Some(90.0));
         }

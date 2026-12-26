@@ -37,7 +37,7 @@ pub(crate) fn load_registry_for_network(
                         } else {
                             100.0
                         };
-                        println!(
+                        log::info!(
                             "[reg]   loaded {} vanilla block states from {} ({}/{} visible states textured: {:.2}%, {} JSON-bounds shapes refined, {} JSON models prebaked)",
                             reg.len(),
                             path.display(),
@@ -49,12 +49,15 @@ pub(crate) fn load_registry_for_network(
                         );
                         return reg;
                     }
-                    Err(e) => eprintln!("[reg]   failed to parse {}: {e}", path.display()),
+                    Err(e) => log::warn!("[reg]   failed to parse {}: {e}", path.display()),
                 }
             }
-            Err(e) => eprintln!("[reg]   failed to read {}: {e}", path.display()),
+            Err(e) => log::warn!("[reg]   failed to read {}: {e}", path.display()),
         }
     }
+    log::error!(
+        "[reg]   CRITICAL: official Vanilla 26.4.1 blocks.json is missing or unreadable! Falling back to bootstrap subset (block textures & collisions on 26.4.1 servers will mismatch until assets/blocks.json is generated from server.jar)."
+    );
     let mut reg = BlockRegistry::bootstrap_vanilla_subset();
     reg.bind_vanilla_tiles(|key| atlas.tile_index.get(key).copied());
     let compiled_models = atlas.build_compiled_block_models(&reg);

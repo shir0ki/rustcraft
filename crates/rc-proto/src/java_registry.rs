@@ -419,6 +419,24 @@ impl VanillaRegistryStore {
         entries.get(idx).map(String::as_str).filter(|s| !s.is_empty())
     }
 
+    /// Reverse lookup: resolve a canonical resource location (with or without `minecraft:`)
+    /// to its numeric network ID in a synced registry table.
+    pub fn registry_id_by_name(&self, registry_id: &str, entry_name: &str) -> Option<i32> {
+        let entries = self.registry_entries.get(registry_id).or_else(|| {
+            let norm = normalize_resource_id(registry_id);
+            self.registry_entries.get(&norm)
+        })?;
+        let target_norm = normalize_resource_id(entry_name);
+        let target_short = target_norm.strip_prefix("minecraft:").unwrap_or(&target_norm);
+        entries
+            .iter()
+            .position(|e| {
+                let s = e.strip_prefix("minecraft:").unwrap_or(e.as_str());
+                s == target_short
+            })
+            .and_then(|idx| i32::try_from(idx).ok())
+    }
+
     /// Dynamic `minecraft:item` network ID -> canonical resource location.
     pub fn resolve_item_name(&self, id: i32) -> Option<&str> {
         self.registry_entry_by_id("minecraft:item", id)
@@ -457,6 +475,11 @@ impl VanillaRegistryStore {
     /// Dynamic `minecraft:jukebox_song` network ID -> canonical resource location.
     pub fn resolve_jukebox_song_name(&self, id: i32) -> Option<&str> {
         self.registry_entry_by_id("minecraft:jukebox_song", id)
+    }
+
+    /// Dynamic `minecraft:block_entity_type` network ID -> canonical resource location.
+    pub fn resolve_block_entity_type_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:block_entity_type", id)
     }
 
     /// Look up a dynamic biome by identifier (with or without `minecraft:` prefix).

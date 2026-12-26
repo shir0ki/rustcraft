@@ -1649,26 +1649,6 @@ fn load_from_jar<F: FnMut(usize, usize)>(
                             index.insert(k.to_owned(), next_tile);
                             next_tile += 1;
                         }
-                        // Also pack full 64x64 official steve.png as 16 contiguous 16x16 tiles (4x4 row-major)
-                        // so 3D third-person Steve & first-person forearm sample bit-exact Mojang pixel art.
-                        if (next_tile as usize) + 16 <= max_tiles {
-                            let skin_base = next_tile;
-                            for ty in 0..4usize {
-                                for tx in 0..4usize {
-                                    let mut tile_buf = [0u8; 1024];
-                                    for py in 0..16usize {
-                                        for px in 0..16usize {
-                                            let p = px_at(tx * 16 + px, ty * 16 + py);
-                                            let di = (py * 16 + px) * 4;
-                                            tile_buf[di..di + 4].copy_from_slice(&p);
-                                        }
-                                    }
-                                    blit_tile(&mut rgba, width, next_tile, &tile_buf);
-                                    next_tile += 1;
-                                }
-                            }
-                            index.insert("entity/steve_skin_base".to_owned(), skin_base);
-                        }
                     }
                 }
             }

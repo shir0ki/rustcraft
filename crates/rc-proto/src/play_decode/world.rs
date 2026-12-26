@@ -230,9 +230,10 @@ impl VanillaClientConn {
         })
     }
 
-    pub(super) fn parse_world_event_779(
+    pub(super) fn parse_world_event_779_with_registry(
         packet_id: i32,
         body: &[u8],
+        registry: Option<&crate::java_registry::VanillaRegistryStore>,
     ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0usize;
         match packet_id {
@@ -310,9 +311,9 @@ impl VanillaClientConn {
                     light: Some(pkt.light),
                 }))
             }
-            0x06 => Self::parse_play_event(0x06, body), // block_destruction
-            0x07 => Self::parse_play_event(0x07, body), // block_entity_data
-            0x08 => Self::parse_play_event(0x08, body), // block_event
+            0x06 => Self::parse_world_event_with_registry(0x06, body, registry), // block_destruction
+            0x07 => Self::parse_world_event_with_registry(0x07, body, registry), // block_entity_data
+            0x08 => Self::parse_world_event_with_registry(0x08, body, registry), // block_event
             0x27 => {
                 // forget_level_chunk (26.4.1): chunk_z (i32), chunk_x (i32)
                 let chunk_z = read_i32_be(body, &mut c)?;
@@ -348,63 +349,64 @@ impl VanillaClientConn {
             }
             0x2D => {
                 // initialize_border (26.4.1 official)
-                Self::parse_play_event(0x25, body)
+                Self::parse_world_event_with_registry(0x25, body, registry)
             }
             0x30 => {
                 // level_event (26.4.1 official)
-                Self::parse_play_event(0x29, body)
+                Self::parse_world_event_with_registry(0x29, body, registry)
             }
             0x31 => {
                 // level_particles (26.4.1 official)
-                Self::parse_play_event(0x2A, body)
+                Self::parse_world_event_with_registry(0x2A, body, registry)
             }
             0x35 => {
                 // map_item_data (26.4.1 official)
-                Self::parse_play_event(0x2D, body)
+                Self::parse_world_event_with_registry(0x2D, body, registry)
             }
             0x52 => {
                 // resource_pack_pop (26.4.1 official)
-                Self::parse_play_event(0x48, body)
+                Self::parse_system_event(0x48, body)
             }
             0x57 => {
                 // section_blocks_update (26.4.1 official): multi-block change
-                Self::parse_play_event(0x4D, body)
+                Self::parse_world_event_with_registry(0x4D, body, registry)
             }
             0x5B => {
                 // set_border_center (26.4.1 official)
-                Self::parse_play_event(0x52, body)
+                Self::parse_world_event_with_registry(0x52, body, registry)
             }
             0x5C => {
                 // set_border_lerp_size (26.4.1 official)
-                Self::parse_play_event(0x53, body)
+                Self::parse_world_event_with_registry(0x53, body, registry)
             }
             0x5D => {
                 // set_border_size (26.4.1 official)
-                Self::parse_play_event(0x51, body)
+                Self::parse_world_event_with_registry(0x51, body, registry)
             }
             0x77 => {
                 // sound_entity (26.4.1 official)
-                Self::parse_play_event(0x6F, body)
+                Self::parse_chat_ui_event(0x6F, body)
             }
             0x78 => {
                 // sound (26.4.1 official)
-                Self::parse_play_event(0x6E, body)
+                Self::parse_world_event_with_registry(0x6E, body, registry)
             }
             0x7A => {
                 // stop_sound (26.4.1 official)
-                Self::parse_play_event(0x71, body)
+                Self::parse_world_event_with_registry(0x71, body, registry)
             }
             0x8D => {
                 // server_links (26.4.1 official)
-                Self::parse_play_event(0x7D, body)
+                Self::parse_entity_event_with_registry(0x7D, body, registry)
             }
             _ => Ok(None),
         }
     }
 
-    pub(super) fn parse_world_event(
+    pub(super) fn parse_world_event_with_registry(
         packet_id: i32,
         body: &[u8],
+        registry: Option<&crate::java_registry::VanillaRegistryStore>,
     ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0usize;
         match packet_id {
@@ -683,16 +685,34 @@ impl VanillaClientConn {
                 let speed = read_f32_be(body, &mut c)?;
                 let count = read_i32_be(body, &mut c)?;
                 let particle_id = read_varint(body, &mut c).unwrap_or(0);
-                // W47: Decode optional extra payload for block/falling_dust, dust (RGB+scale), entity_effect (RGBA), item (Slot)
+                // W47: Decode optional extra payload, preferring dynamic `minecraft:particle_type`
+                // registry names (Mojang RegistryFriendlyByteBuf semantics) with 26.4.1 numeric fallback.
+                enum ParticlePayloadKind {
+                    BlockState,
+                    Dust,
+                    ColorRgba,
+                    Item,
+                    None,
+                }
+                let payload_kind = match registry
+                    .and_then(|r| r.resolve_particle_type_name(particle_id))
+                    .map(|n| n.strip_prefix("minecraft:").unwrap_or(n))
+                {
+                    Some(
+                        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble",
+                    ) => ParticlePayloadKind::BlockState,
+                    Some("dust") => ParticlePayloadKind::Dust,
+                    Some("entity_effect" | "tinted_leaves") => ParticlePayloadKind::ColorRgba,
+                    Some("item") => ParticlePayloadKind::Item,
+                    Some(_) | None => ParticlePayloadKind::None,
+                };
                 let rem = body.len().saturating_sub(c);
-                let extra = match particle_id {
-                    // `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`
-                    1 | 2 | 29 | 109 | 110 if rem >= 1 => {
+                let extra = match payload_kind {
+                    ParticlePayloadKind::BlockState if rem >= 1 => {
                         let state = read_varint(body, &mut c).unwrap_or(0);
                         ParticleExtra::BlockState(state)
                     }
-                    // `dust`: 1.21.4+ packed ARGB/RGB i32 + scale f32 (8 bytes) or legacy 3xf32 + scale f32 (16 bytes)
-                    15 if rem >= 8 => {
+                    ParticlePayloadKind::Dust if rem >= 8 => {
                         if rem >= 16 {
                             let r = read_f32_be(body, &mut c).unwrap_or(1.0).clamp(0.0, 1.0);
                             let g = read_f32_be(body, &mut c).unwrap_or(0.0).clamp(0.0, 1.0);
@@ -714,13 +734,11 @@ impl VanillaClientConn {
                             }
                         }
                     }
-                    // `entity_effect`: packed RGBA/ARGB i32
-                    21 if rem >= 4 => {
+                    ParticlePayloadKind::ColorRgba if rem >= 4 => {
                         let rgba = read_i32_be(body, &mut c).unwrap_or(-1) as u32;
                         ParticleExtra::ColorRgba(rgba)
                     }
-                    // `item`: Slot count (VarInt) + item_id (VarInt)
-                    48 if rem >= 2 => {
+                    ParticlePayloadKind::Item if rem >= 2 => {
                         let _cnt = read_varint(body, &mut c).unwrap_or(0);
                         let item_id = read_varint(body, &mut c).unwrap_or(0);
                         ParticleExtra::Item(item_id)
@@ -1314,21 +1332,6 @@ pub fn parse_block_entity_nbt_root_ex(
     Ok(out)
 }
 
-/// Legacy wrapper returning `(sign_text, banner_patterns)`.
-#[allow(dead_code)]
-pub fn parse_block_entity_nbt_root(
-    buf: &[u8],
-    c: &mut usize,
-) -> Result<
-    (
-        Option<crate::chunk::SignNbtData>,
-        Vec<crate::chunk::BannerPatternLayer>,
-    ),
-    ProtoError,
-> {
-    let parsed = parse_block_entity_nbt_root_ex(buf, c)?;
-    Ok((parsed.sign_text, parsed.banner_patterns))
-}
 
 /// Parse the trailing `block_entities` array in `ChunkData` (packed_xz: u8, y: i16, type: VarInt, NBT).
 fn parse_chunk_block_entities(

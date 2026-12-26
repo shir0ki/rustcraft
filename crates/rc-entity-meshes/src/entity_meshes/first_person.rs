@@ -31,7 +31,6 @@ pub(super) fn push_entity_box_uv64_atlas(
     color: [f32; 3],
     entity_atlas: Option<&EntityAtlasLookup<'_>>,
     texture_keys: &[&str],
-    fallback_arch: u32,
     box_uv: (u32, u32, u32, u32, u32),
 ) {
     let raw_uvs = moj_box_uvs_64(box_uv.0, box_uv.1, box_uv.2, box_uv.3, box_uv.4);
@@ -81,22 +80,13 @@ pub(super) fn push_entity_box_uv64_atlas(
         );
     } else {
         push_entity_box_ex(
-            out,
-            origin,
-            rot_y,
-            center,
-            local_rot,
-            half,
-            color,
-            raw_uvs,
-            2,
-            fallback_arch,
+            out, origin, rot_y, center, local_rot, half, color, raw_uvs, 0, 0,
         );
     }
 }
 
 /// W53: Render an authentic Vanilla 3D shield (`12×22×1` wood/iron-rimmed plate + back `2×6×6` handle)
-/// textured directly from `entity/shield_base_nopattern` / `entity/shield_base` (64×64 UV layout).
+/// textured directly from `entity/shield/shield_base_nopattern` / `entity/shield/shield_base` (64×64 UV layout).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_vanilla_shield_3d(
     out: &mut Vec<EntityVertex>,
@@ -134,10 +124,18 @@ pub(super) fn push_vanilla_shield_3d_with_pattern(
 ) {
     let shield_keys_owned: [&str; 3];
     let shield_keys: &[&str] = if let Some(k) = composite_shield_key {
-        shield_keys_owned = [k, "entity/shield_base", "entity/shield_base_nopattern"];
+        shield_keys_owned = [
+            k,
+            "entity/shield/shield_base",
+            "entity/shield/shield_base_nopattern",
+        ];
         &shield_keys_owned
     } else {
-        shield_keys_owned = ["entity/shield_base_nopattern", "entity/shield_base", ""];
+        shield_keys_owned = [
+            "entity/shield/shield_base_nopattern",
+            "entity/shield/shield_base",
+            "",
+        ];
         &shield_keys_owned[..2]
     };
     let px = scale / 16.0;
@@ -160,7 +158,6 @@ pub(super) fn push_vanilla_shield_3d_with_pattern(
             [1.0, 1.0, 1.0],
             entity_atlas,
             shield_keys,
-            0,
             (0, 0, 12, 22, 1),
         );
         push_entity_box_uv64_atlas(
@@ -173,7 +170,6 @@ pub(super) fn push_vanilla_shield_3d_with_pattern(
             [1.0, 1.0, 1.0],
             entity_atlas,
             shield_keys,
-            0,
             (26, 0, 2, 6, 6),
         );
     } else {
@@ -560,9 +556,8 @@ pub fn append_first_person_hand(
         * glam::Mat3::from_rotation_z(side * (-swing_arc * 0.18));
 
     if !held.occupied {
-        // Resolve current player's real 64x64 skin (custom UUID skin -> 9 default wide/slim skins)
-        let (skin_primary, skin_legacy, default_slim) =
-            resolve_default_player_skin(held.player_skin_seed);
+        // Resolve current player's real 64x64 skin (custom UUID skin -> 9 default 26.4.1 wide/slim skins)
+        let (skin_primary, default_slim) = resolve_default_player_skin(held.player_skin_seed);
         let is_slim = held.player_skin_slim.unwrap_or(default_slim);
         let dyn_skin_key = if held.player_skin_uuid != [0u8; 16] {
             Some(rc_assets::dynamic_skin_atlas_key(held.player_skin_uuid))
@@ -570,9 +565,9 @@ pub fn append_first_person_hand(
             None
         };
         let skin_keys: Vec<&str> = if let Some(ref k) = dyn_skin_key {
-            vec![k.as_str(), skin_primary, skin_legacy]
+            vec![k.as_str(), skin_primary]
         } else {
-            vec![skin_primary, skin_legacy]
+            vec![skin_primary]
         };
 
         let arm_w_px: u32 = if is_slim { 3 } else { 4 };
@@ -592,26 +587,31 @@ pub fn append_first_person_hand(
             ((40, 16, arm_w_px, 12, 4), (40, 32, arm_w_px, 12, 4))
         };
 
-        // 1:1 Mojang `ItemInHandRenderer.renderPlayerArm` first-person orientation:
+        // 1:1 Mojang `ItemInHandRenderer.renderPlayerArm` first-person orientation & swing:
         // Ry(side*45°) * Rz(side*120°) * Rx(200°) * Ry(side*-135°) * Rz(180°)
         // Places the shoulder/sleeve (+Y local) off the bottom-right corner and extends the
-        // fist (-Y local) forward-upward (side*0.334, +0.470, -0.817) toward the crosshair.
-        let arm_origin = camera.pos
-            + basis
-                * Vec3::new(
-                    side * (0.42 + bob_x - swing_arc * 0.22),
-                    -0.34 - bob_y - equip_drop + swing_arc * 0.14
-                        - (swing_p.sqrt() * std::f32::consts::TAU).sin() * 0.04,
-                    -0.46 + swing_arc * 0.10,
-                );
-        let swing_rot = glam::Mat3::from_rotation_y(side * (-swing_sq * 0.35))
-            * glam::Mat3::from_rotation_x(-swing_arc * 0.65)
-            * glam::Mat3::from_rotation_z(side * (-swing_arc * 0.35));
+        // fist (-Y local) forward-upward toward the crosshair. Swing pivots around the shoulder
+        // so the fist punches inward/forward (-Z) while the sleeve stays anchored offscreen.
+        let swing_f = swing_p.sqrt();
+        let swing_y = (swing_f * std::f32::consts::TAU).sin();
+        let swing_z = (swing_p * std::f32::consts::PI).sin();
         let arm_local_rot = glam::Mat3::from_rotation_y(side * 45.0_f32.to_radians())
             * glam::Mat3::from_rotation_z(side * 120.0_f32.to_radians())
             * glam::Mat3::from_rotation_x(200.0_f32.to_radians())
             * glam::Mat3::from_rotation_y(side * -135.0_f32.to_radians())
             * glam::Mat3::from_rotation_z(std::f32::consts::PI);
+        let swing_rot = glam::Mat3::from_rotation_y(side * (swing_arc * 48.0_f32.to_radians()))
+            * glam::Mat3::from_rotation_z(side * (-swing_sq * 18.0_f32.to_radians()))
+            * glam::Mat3::from_rotation_x(swing_arc * 16.0_f32.to_radians());
+        let shoulder_local = Vec3::new(0.0, half_h, 0.0);
+        let shoulder_rest_cam = arm_local_rot * shoulder_local;
+        let shoulder_swung_cam = (swing_rot * arm_local_rot) * shoulder_local;
+        let base_center_cam = Vec3::new(
+            side * (0.42 + bob_x - swing_arc * 0.19),
+            -0.35 - bob_y - equip_drop + swing_y * 0.11,
+            -0.48 - swing_z * 0.18,
+        );
+        let arm_origin = camera.pos + basis * (base_center_cam + shoulder_rest_cam - shoulder_swung_cam);
         let arm_rot_parent = basis * swing_rot;
 
         // Inner skin arm
@@ -625,7 +625,6 @@ pub fn append_first_person_hand(
             [1.0, 1.0, 1.0],
             entity_atlas,
             &skin_keys,
-            0,
             inner_uv,
         );
         // Inflated second-layer sleeve cuff (3D layered skin parity, gated by skin_layers_mask)
@@ -641,7 +640,6 @@ pub fn append_first_person_hand(
                 [1.0, 1.0, 1.0],
                 entity_atlas,
                 &skin_keys,
-                0,
                 outer_uv,
             );
         }
@@ -660,11 +658,10 @@ pub fn append_first_person_hand(
             let half_sz = 0.175 + pitch_lift * 0.045;
             push_vanilla_held_map(out, map_origin, map_rot, half_sz, map_info, entity_atlas);
             // Both arms gripping sides of the parchment
-            let (skin_primary, skin_legacy, default_slim) =
-                resolve_default_player_skin(held.player_skin_seed);
+            let (skin_primary, default_slim) = resolve_default_player_skin(held.player_skin_seed);
             let is_slim = held.player_skin_slim.unwrap_or(default_slim);
             let arm_w_px: u32 = if is_slim { 3 } else { 4 };
-            let skin_keys = [skin_primary, skin_legacy];
+            let skin_keys = [skin_primary];
             for arm_side in [-1.0_f32, 1.0_f32] {
                 let uv = if arm_side < 0.0 {
                     (32, 48, arm_w_px, 12, 4)
@@ -682,7 +679,6 @@ pub fn append_first_person_hand(
                     [1.0, 1.0, 1.0],
                     entity_atlas,
                     &skin_keys,
-                    0,
                     uv,
                 );
             }
@@ -736,9 +732,11 @@ pub fn append_first_person_hand(
             rc_mesh::item_model::ItemUseAction::None,
         );
         let mode = if held.enchanted { 1u32 | 0x10u32 } else { 1u32 };
-        let blk_rot = item_euler_xyz_mat3(tr.rotation_deg);
-        let blk_scale = Vec3::from_array(tr.scale) * 0.56;
-        let anchor = world_origin + hand_rot * Vec3::new(-side * 0.015, 0.068, 0.02);
+        // Compensate for `hand_rot`'s base -0.35 rad Y yaw so held blocks show Vanilla's crisp 45° isometric diamond.
+        let blk_rot = glam::Mat3::from_rotation_y(side * 0.35) * item_euler_xyz_mat3(tr.rotation_deg);
+        let blk_scale = Vec3::from_array(tr.scale) * 0.44;
+        let blk_local_off = Vec3::new(side * 0.03, 0.025, -0.055);
+        let anchor = world_origin + hand_rot * blk_local_off;
 
         if let Some(quads) = block_quads.filter(|q| !q.is_empty()) {
             let full_rot = hand_rot * blk_rot;
@@ -770,7 +768,7 @@ pub fn append_first_person_hand(
                 out,
                 world_origin,
                 hand_rot,
-                Vec3::new(-side * 0.015, 0.068, 0.02),
+                blk_local_off,
                 blk_rot,
                 blk_scale * 0.5,
                 held.tint,

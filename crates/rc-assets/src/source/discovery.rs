@@ -610,30 +610,38 @@ pub fn resolve_server_jar(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Ensure `assets/blocks.json` exists by running Mojang's official data generator
-/// (`net.minecraft.data.Main --reports`) against `assets/server/server.jar` once when absent.
-/// Prevents Singleplayer / Vanilla 26.4.1 servers from rendering unknown block states as void.
+/// Ensure `assets/blocks.json` AND `assets/registries.json` exist by running Mojang's official
+/// data generator (`net.minecraft.data.Main --reports`) against `assets/server/server.jar` once
+/// when either file is absent.
+/// Prevents Singleplayer / Vanilla 26.4.1 servers from rendering unknown block states as void
+/// or mis-mapping static `minecraft:item` / `minecraft:attribute` protocol IDs.
 pub fn ensure_vanilla_blocks_json(assets_root: &Path) -> Option<PathBuf> {
     let target = assets_root.join("blocks.json");
-    if target.is_file()
+    let reg_target = assets_root.join("registries.json");
+    let blocks_ok = target.is_file()
         && std::fs::metadata(&target)
             .map(|m| m.len() > 100_000)
-            .unwrap_or(false)
-    {
+            .unwrap_or(false);
+    let registries_ok = reg_target.is_file()
+        && std::fs::metadata(&reg_target)
+            .map(|m| m.len() > 50_000)
+            .unwrap_or(false);
+    if blocks_ok && registries_ok {
         return Some(target);
     }
     let server_jar = assets_root.join("server").join("server.jar");
     if !server_jar.is_file() {
-        return None;
+        return blocks_ok.then_some(target);
     }
-    let out_dir = assets_root.join("reports_gen");
+    let abs_root = std::fs::canonicalize(assets_root).unwrap_or_else(|_| assets_root.to_path_buf());
+    let out_dir = abs_root.join("reports_gen");
     let _ = std::fs::create_dir_all(&out_dir);
     let java_bin = discover_java_executable(assets_root)
         .map(|(p, _)| p)
         .unwrap_or_else(|| PathBuf::from("java"));
-    log::info!("[assets] generating official Vanilla blocks.json from server.jar...");
-    let status = std::process::Command::new(&java_bin)
-        .current_dir(assets_root.join("server"))
+    log::info!("[assets] generating official Vanilla blocks.json & registries.json from server.jar...");
+    let mut cmd = std::process::Command::new(&java_bin);
+    cmd.current_dir(abs_root.join("server"))
         .args([
             "-DbundlerMainClass=net.minecraft.data.Main",
             "-jar",
@@ -643,9 +651,21 @@ pub fn ensure_vanilla_blocks_json(assets_root: &Path) -> Option<PathBuf> {
             &out_dir.to_string_lossy(),
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd.status();
     if status.map(|s| s.success()).unwrap_or(false) {
+        let gen_reg = out_dir.join("reports").join("registries.json");
+        if gen_reg.is_file() {
+            if std::fs::copy(&gen_reg, &reg_target).is_ok() {
+                log::info!("[assets] generated {}", reg_target.display());
+            }
+        }
         let generated = out_dir.join("reports").join("blocks.json");
         if generated.is_file() && std::fs::copy(&generated, &target).is_ok() {
             log::info!("[assets] generated {}", target.display());
@@ -653,5 +673,254 @@ pub fn ensure_vanilla_blocks_json(assets_root: &Path) -> Option<PathBuf> {
             return Some(target);
         }
     }
-    None
+    let _ = std::fs::remove_dir_all(&out_dir);
+    blocks_ok.then_some(target)
+}
+
+/// Zero-dependency parser for Mojang's `reports/registries.json` that extracts a dense
+/// `protocol_id -> resource_name` table for a given top-level static registry (e.g.
+/// `"minecraft:item"` or `"minecraft:attribute"`).
+/// Strictly matches depth-1 top-level keys so nested entries like `"minecraft:item"` inside
+/// `"minecraft:entity_type"` never hijack the `"minecraft:item"` registry lookup.
+pub fn parse_vanilla_registry_table(json_text: &str, registry_key: &str) -> Vec<String> {
+    let jb = json_text.as_bytes();
+    let mut reg_val_start: Option<usize> = None;
+    let mut i = 0usize;
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < jb.len() {
+        let ch = jb[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 => {
+                let key_start = i + 1;
+                i += 1;
+                while i < jb.len() {
+                    if jb[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if jb[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let key = &json_text[key_start..i.min(jb.len())];
+                i = (i + 1).min(jb.len());
+                // Skip whitespace and ':'
+                while i < jb.len() && jb[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < jb.len() && jb[i] == b':' {
+                    i += 1;
+                    while i < jb.len() && jb[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if key == registry_key {
+                        reg_val_start = Some(i);
+                        break;
+                    }
+                }
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(val_start) = reg_val_start else {
+        return Vec::new();
+    };
+    let rest = &json_text[val_start..];
+    let Some(entries_rel) = rest.find("\"entries\"") else {
+        return Vec::new();
+    };
+    let after_entries = &rest[entries_rel + "\"entries\"".len()..];
+    let Some(open_rel) = after_entries.find('{') else {
+        return Vec::new();
+    };
+    let bytes = after_entries[open_rel..].as_bytes();
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end_idx = bytes.len();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_idx = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let block = &after_entries[open_rel..open_rel + end_idx];
+    let mut pairs: Vec<(usize, String)> = Vec::new();
+    let mut max_id = 0usize;
+    let mut scan = 0usize;
+    let b = block.as_bytes();
+    let mut cur_depth: i32 = 0;
+    let mut in_str_outer = false;
+    let mut esc_outer = false;
+    while scan < b.len() {
+        let ch = b[scan];
+        if in_str_outer {
+            if esc_outer {
+                esc_outer = false;
+            } else if ch == b'\\' {
+                esc_outer = true;
+            } else if ch == b'"' {
+                in_str_outer = false;
+            }
+            scan += 1;
+            continue;
+        }
+        match ch {
+            b'{' => {
+                cur_depth += 1;
+                scan += 1;
+            }
+            b'}' => {
+                cur_depth -= 1;
+                scan += 1;
+            }
+            b'"' if cur_depth == 1 => {
+                let start = scan + 1;
+                scan += 1;
+                while scan < b.len() {
+                    if b[scan] == b'\\' {
+                        scan = (scan + 2).min(b.len());
+                        continue;
+                    }
+                    if b[scan] == b'"' {
+                        break;
+                    }
+                    scan += 1;
+                }
+                let key_name = &block[start..scan.min(b.len())];
+                scan = (scan + 1).min(b.len());
+                // Skip whitespace and ':' to reach the entry's value object `{...}`
+                while scan < b.len() && b[scan].is_ascii_whitespace() {
+                    scan += 1;
+                }
+                if scan < b.len() && b[scan] == b':' {
+                    scan += 1;
+                    while scan < b.len() && b[scan].is_ascii_whitespace() {
+                        scan += 1;
+                    }
+                }
+                if scan < b.len() && b[scan] == b'{' {
+                    let obj_start = scan;
+                    let mut obj_depth: i32 = 0;
+                    let mut obj_in_str = false;
+                    let mut obj_esc = false;
+                    let mut obj_end = b.len();
+                    let mut k = obj_start;
+                    while k < b.len() {
+                        let c = b[k];
+                        if obj_in_str {
+                            if obj_esc {
+                                obj_esc = false;
+                            } else if c == b'\\' {
+                                obj_esc = true;
+                            } else if c == b'"' {
+                                obj_in_str = false;
+                            }
+                        } else {
+                            match c {
+                                b'"' => obj_in_str = true,
+                                b'{' => obj_depth += 1,
+                                b'}' => {
+                                    obj_depth -= 1;
+                                    if obj_depth == 0 {
+                                        obj_end = k + 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    let obj_slice = &block[obj_start..obj_end];
+                    if let Some(pid_rel) = obj_slice.find("\"protocol_id\"") {
+                        let after_pid = &obj_slice[pid_rel + "\"protocol_id\"".len()..];
+                        if let Some(colon) = after_pid.find(':') {
+                            let num_str = after_pid[colon + 1..].trim_start();
+                            let digits: String = num_str
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if let Ok(pid) = digits.parse::<usize>() {
+                                if pid < 65_536 {
+                                    max_id = max_id.max(pid);
+                                    pairs.push((pid, key_name.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    scan = obj_end;
+                }
+            }
+            b'"' => {
+                in_str_outer = true;
+                scan += 1;
+            }
+            _ => scan += 1,
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![String::new(); max_id + 1];
+    for (pid, name) in pairs {
+        out[pid] = name;
+    }
+    out
+}
+
+/// Load a static Vanilla protocol registry table from `assets/registries.json` if present.
+pub fn load_vanilla_registry_table(assets_root: &Path, registry_key: &str) -> Vec<String> {
+    let path = assets_root.join("registries.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_vanilla_registry_table(&text, registry_key)
 }
