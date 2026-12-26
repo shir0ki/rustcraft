@@ -59,7 +59,7 @@ fn coplanar_aabb_overlaps(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> b
 
 /// Zero-allocation stack tracker for coplanar overlapping quads within a single block model.
 struct CoplanarQuadTracker {
-    entries: [([i8; 3], i16, [f32; 3], [f32; 3]); 16],
+    entries: [([i8; 3], i16, [f32; 3], [f32; 3]); 32],
     len: usize,
 }
 
@@ -67,20 +67,19 @@ impl CoplanarQuadTracker {
     #[inline]
     fn new() -> Self {
         Self {
-            entries: [([0; 3], 0, [0.0; 3], [0.0; 3]); 16],
+            entries: [([0; 3], 0, [0.0; 3], [0.0; 3]); 32],
             len: 0,
         }
     }
 
-    /// Returns a multiple of `MICRO_NORMAL_OFFSET` when `corners` either overlaps an earlier
-    /// coplanar quad facing the same direction (e.g. grass_block_side_overlay) or is a
-    /// non-cullface surface decal flush with a unit-block boundary facing inward.
+    /// Returns a multiple of `MICRO_NORMAL_OFFSET` when `corners` overlaps an earlier
+    /// coplanar quad facing the same direction (e.g. grass_block_side_overlay).
     #[inline]
     fn normal_offset_for(
         &mut self,
         local_corners: &[[f32; 3]; 4],
         normal: [f32; 3],
-        has_cullface: bool,
+        _has_cullface: bool,
     ) -> f32 {
         let qn = [
             (normal[0] * 16.0).round().clamp(-16.0, 16.0) as i8,
@@ -104,29 +103,6 @@ impl CoplanarQuadTracker {
         }
         if layer > 0 {
             return MICRO_NORMAL_OFFSET * (layer as f32);
-        }
-
-        if !has_cullface {
-            const BOUNDARY_EPS: f32 = 1e-3;
-            let flush_min = (normal[0] > 0.9
-                && local_corners.iter().all(|c| c[0].abs() < BOUNDARY_EPS))
-                || (normal[1] > 0.9 && local_corners.iter().all(|c| c[1].abs() < BOUNDARY_EPS))
-                || (normal[2] > 0.9 && local_corners.iter().all(|c| c[2].abs() < BOUNDARY_EPS));
-            let flush_max = (normal[0] < -0.9
-                && local_corners
-                    .iter()
-                    .all(|c| (c[0] - 1.0).abs() < BOUNDARY_EPS))
-                || (normal[1] < -0.9
-                    && local_corners
-                        .iter()
-                        .all(|c| (c[1] - 1.0).abs() < BOUNDARY_EPS))
-                || (normal[2] < -0.9
-                    && local_corners
-                        .iter()
-                        .all(|c| (c[2] - 1.0).abs() < BOUNDARY_EPS));
-            if flush_min || flush_max {
-                return MICRO_NORMAL_OFFSET;
-            }
         }
         0.0
     }
@@ -308,7 +284,8 @@ pub fn emit_resolved_model_quads(
                 biome_rgb,
                 0,
             )
-            .with_props_flags(props);
+            .with_props_flags(props)
+            .with_cutout(normal_eps > 0.0);
             verts.push(v);
         }
 
@@ -505,6 +482,7 @@ pub(crate) fn emit_prebaked_model(
                 0,
             )
             .with_props_flags(props)
+            .with_cutout(normal_eps > 0.0)
             .with_wind_anchor(props.wind_sway, quad.corners[i][1]);
             verts.push(v);
         }

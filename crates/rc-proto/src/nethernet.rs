@@ -575,7 +575,9 @@ impl NetherNetClientConn {
             let Ok(pkt_len) = read_uvarint(&raw_batch, &mut c) else {
                 break;
             };
-            let end = c + pkt_len as usize;
+            let Some(end) = c.checked_add(pkt_len as usize) else {
+                break;
+            };
             if end > raw_batch.len() {
                 break;
             }
@@ -683,11 +685,9 @@ fn write_mcbe_string(buf: &mut Vec<u8>, s: &str) {
 
 fn read_mcbe_string(buf: &[u8], c: &mut usize) -> Option<String> {
     let len = read_uvarint(buf, c).ok()? as usize;
-    if *c + len > buf.len() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&buf[*c..*c + len]).into_owned();
-    *c += len;
+    let end = c.checked_add(len).filter(|&e| e <= buf.len())?;
+    let s = String::from_utf8_lossy(&buf[*c..end]).into_owned();
+    *c = end;
     Some(s)
 }
 
@@ -790,6 +790,7 @@ pub fn parse_update_attributes_vitals(body: &[u8]) -> Option<(u64, Option<f32>, 
 }
 
 /// Extract `(runtime_eid, health, hunger, server_tick)` from `UpdateAttributes (0x1D)`.
+#[allow(clippy::type_complexity)]
 pub fn parse_update_attributes_vitals_with_tick(
     body: &[u8],
 ) -> Option<(u64, Option<f32>, Option<f32>, Option<u64>)> {
@@ -955,8 +956,8 @@ impl NetherNetClientConn {
                     0x3A => {
                         info.chunks_received += 1;
                     }
-                    0x02 => {
-                        if body.len() >= 4 {
+                    0x02 if body.len() >= 4 => {
+                        {
                             let status = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                             if status == 3 {
                                 info.spawned = true;
@@ -1019,7 +1020,7 @@ impl NetherNetClientConn {
         let mut flag_ids = Vec::new();
         for bit in 0..64 {
             if (input_flags & (1u64 << bit)) != 0 {
-                flag_ids.push(bit as i32);
+                flag_ids.push(bit);
             }
         }
         write_uvarint(&mut p, flag_ids.len() as u32);
@@ -1627,6 +1628,7 @@ fn build_offline_login_packet(
 }
 
 /// Parse `SubChunk (0xAE)` response packet -> `(dimension, center_pos, Vec<(offset, result_code, raw_subchunk_payload)>)`.
+#[allow(clippy::type_complexity)]
 pub fn parse_sub_chunk_response(
     body: &[u8],
 ) -> Option<(i32, [i32; 3], Vec<([i8; 3], u8, Vec<u8>)>)> {
@@ -1655,11 +1657,11 @@ pub fn parse_sub_chunk_response(
         c += 1;
         let payload = if has_payload {
             let plen = read_uvarint(body, &mut c).ok()? as usize;
-            if c + plen > body.len() {
+            let Some(pend) = c.checked_add(plen).filter(|&e| e <= body.len()) else {
                 break;
-            }
-            let slice = body[c..c + plen].to_vec();
-            c += plen;
+            };
+            let slice = body[c..pend].to_vec();
+            c = pend;
             slice
         } else {
             Vec::new()

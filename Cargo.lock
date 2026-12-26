@@ -2733,26 +2733,62 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
- "fontdue",
  "glam",
  "log",
  "naga",
  "png",
  "pollster",
  "rayon",
+ "rc-assets",
+ "rc-audio",
  "rc-auth",
  "rc-config",
  "rc-data",
+ "rc-device",
+ "rc-entity-meshes",
+ "rc-gameplay",
+ "rc-hud",
+ "rc-inventory",
  "rc-mesh",
+ "rc-net",
+ "rc-platform",
  "rc-proto",
+ "rc-renderer",
  "rc-shader-compat",
+ "rc-shaders",
  "rc-sim",
+ "rc-ui",
  "rc-world",
- "rodio",
  "tokio",
  "wgpu",
  "winit",
  "zip",
+]
+
+[[package]]
+name = "rc-assets"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "log",
+ "png",
+ "rc-auth",
+ "rc-data",
+ "rc-mesh",
+ "rc-proto",
+ "rc-world",
+ "zip",
+]
+
+[[package]]
+name = "rc-audio"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "log",
+ "rc-assets",
+ "rc-config",
+ "rc-data",
+ "rc-world",
+ "rodio",
 ]
 
 [[package]]
@@ -2769,7 +2805,11 @@ dependencies = [
 name = "rc-config"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "log",
+ "rc-auth",
+ "rc-data",
  "rc-proto",
+ "rc-world",
  "zip",
 ]
 
@@ -2781,10 +2821,104 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-device"
+version = "0.2.0-alpha.1"
+
+[[package]]
+name = "rc-entity-meshes"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "log",
+ "rc-assets",
+ "rc-data",
+ "rc-gameplay",
+ "rc-hud",
+ "rc-inventory",
+ "rc-mesh",
+ "rc-proto",
+ "rc-world",
+]
+
+[[package]]
+name = "rc-gameplay"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "log",
+ "rc-assets",
+ "rc-audio",
+ "rc-data",
+ "rc-inventory",
+ "rc-proto",
+ "rc-sim",
+ "rc-world",
+]
+
+[[package]]
+name = "rc-hud"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "bytemuck",
+ "fontdue",
+ "glam",
+ "log",
+ "png",
+ "rc-assets",
+ "rc-config",
+ "rc-data",
+ "rc-device",
+ "rc-inventory",
+ "rc-proto",
+ "rc-world",
+]
+
+[[package]]
+name = "rc-inventory"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "rc-assets",
+ "rc-data",
+ "rc-proto",
+ "rc-world",
+]
+
+[[package]]
 name = "rc-mesh"
 version = "0.2.0-alpha.1"
 dependencies = [
  "rc-world",
+]
+
+[[package]]
+name = "rc-net"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "log",
+ "png",
+ "rc-auth",
+ "rc-proto",
+ "rc-world",
+ "tokio",
+]
+
+[[package]]
+name = "rc-platform"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "log",
+ "png",
+ "rc-assets",
+ "rc-auth",
+ "rc-config",
+ "rc-data",
+ "rc-mesh",
+ "rc-proto",
+ "rc-world",
+ "winit",
+ "zip",
 ]
 
 [[package]]
@@ -2802,6 +2936,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-renderer"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "glam",
+ "log",
+ "png",
+ "pollster",
+ "rc-assets",
+ "rc-audio",
+ "rc-config",
+ "rc-data",
+ "rc-device",
+ "rc-entity-meshes",
+ "rc-gameplay",
+ "rc-hud",
+ "rc-inventory",
+ "rc-mesh",
+ "rc-net",
+ "rc-platform",
+ "rc-proto",
+ "rc-shader-compat",
+ "rc-shaders",
+ "rc-sim",
+ "rc-ui",
+ "rc-world",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "rc-shader-compat"
 version = "0.2.0-alpha.1"
 dependencies = [
@@ -2812,10 +2980,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-shaders"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "log",
+ "naga",
+ "rc-config",
+ "rc-data",
+ "rc-shader-compat",
+]
+
+[[package]]
 name = "rc-sim"
 version = "0.2.0-alpha.1"
 dependencies = [
  "rc-world",
+]
+
+[[package]]
+name = "rc-ui"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "glam",
+ "log",
+ "rc-assets",
+ "rc-auth",
+ "rc-config",
+ "rc-data",
+ "rc-device",
+ "rc-entity-meshes",
+ "rc-gameplay",
+ "rc-hud",
+ "rc-inventory",
+ "rc-net",
+ "rc-platform",
+ "rc-proto",
+ "rc-shader-compat",
+ "rc-shaders",
+ "rc-world",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

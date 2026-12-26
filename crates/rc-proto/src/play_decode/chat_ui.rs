@@ -57,6 +57,13 @@ impl VanillaClientConn {
     }
 
     pub fn parse_commands_tree_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        Self::parse_commands_tree_packet_for_protocol(body, 779)
+    }
+
+    pub fn parse_commands_tree_packet_for_protocol(
+        body: &[u8],
+        protocol_version: i32,
+    ) -> Result<WorldEvent, ProtoError> {
         let mut c = 0;
         let count = read_varint(body, &mut c)?.clamp(0, 8192) as usize;
         let mut nodes_children: Vec<Vec<usize>> = Vec::with_capacity(count);
@@ -75,7 +82,7 @@ impl VanillaClientConn {
             let has_suggestions = (flags & 0x10) != 0;
 
             let child_count = match read_varint(body, &mut c) {
-                Ok(n) if n >= 0 => (n as usize).min(256),
+                Ok(n) if (0..=4096).contains(&n) => n as usize,
                 _ => {
                     parse_ok = false;
                     break;
@@ -162,7 +169,33 @@ impl VanillaClientConn {
                         c += 1;
                         true
                     } // minecraft:entity (flags u8)
-                    _ => false,
+                    7..=16 => true, // game_profile..color (no properties)
+                    id if protocol_version >= 770 => match id {
+                        17..=30 | 32..=42 | 48..=54 => true,
+                        31 if c < body.len() => {
+                            c += 1;
+                            true
+                        } // minecraft:score_holder (flags u8)
+                        43 if c + 4 <= body.len() => {
+                            c += 4;
+                            true
+                        } // minecraft:time (min i32)
+                        44..=47 => read_string(body, &mut c, 256).is_ok(), // resource_or_tag / resource_key
+                        _ => false,
+                    },
+                    id => match id {
+                        17..=29 | 31..=41 | 47..=52 => true,
+                        30 if c < body.len() => {
+                            c += 1;
+                            true
+                        } // minecraft:score_holder (flags u8)
+                        42 if c + 4 <= body.len() => {
+                            c += 4;
+                            true
+                        } // minecraft:time (min i32)
+                        43..=46 => read_string(body, &mut c, 256).is_ok(), // resource_or_tag / resource_key
+                        _ => false,
+                    },
                 };
                 if !skip_ok {
                     parse_ok = false;
@@ -217,8 +250,20 @@ impl VanillaClientConn {
         let mut c = 0usize;
         match packet_id {
             0x10 => Ok(Some(Self::parse_command_suggestions_packet(body)?)), // command_suggestions
-            0x11 => Ok(Some(Self::parse_commands_tree_packet(body)?)), // commands (Brigadier tree)
+            0x11 => Ok(Some(Self::parse_commands_tree_packet_for_protocol(body, 779)?)), // commands (Brigadier tree)
             0x0A => Self::parse_play_event(0x0A, body),                // boss_event
+            0x22 => Self::parse_play_event(0x1F, body),                // disguised_chat (26.4.1)
+            0x43 => Self::parse_player_chat_packet(body, 779),         // player_chat (26.4.1: prepends global_index VarInt)
+            0x47 => Self::parse_play_event(0x3F, body),                // player_info_remove (26.4.1)
+            0x48 => Self::parse_play_event(0x40, body),                // player_info_update (26.4.1)
+            0x51 => Self::parse_play_event(0x49, body),                // reset_score (26.4.1)
+            0x5A => Self::parse_play_event(0x50, body),                // set_action_bar_text (26.4.1)
+            0x65 => Self::parse_play_event(0x5D, body),                // set_display_objective (26.4.1)
+            0x6D => Self::parse_play_event(0x64, body),                // set_objective (26.4.1)
+            0x71 => Self::parse_play_event(0x68, body),                // set_score (26.4.1)
+            0x73 => Self::parse_play_event(0x69, body),                // set_subtitle_text (26.4.1)
+            0x75 => Self::parse_play_event(0x6B, body),                // set_title_text (26.4.1)
+            0x76 => Self::parse_play_event(0x6C, body),                // set_titles_animation (26.4.1)
             0x7D => {
                 // system_chat: NBT text component + overlay bool
                 let (comp, msg) = decode_network_text_component(body, &mut c);
@@ -234,19 +279,67 @@ impl VanillaClientConn {
                         component: Some(comp),
                         trust: ChatTrustKind::System,
                         sender_uuid: None,
+                        signature: None,
                     }))
                 }
             }
+            0x7E => Self::parse_play_event(0x73, body),                // tab_list (26.4.1)
+            0x86 => Self::parse_play_event(0x7B, body),                // update_advancements (26.4.1)
             0x53 => {
                 // resource_pack_push (26.4.1 official)
                 Self::parse_play_event(0x4A, body)
             }
-            0x7B => {
-                // store_cookie (26.4.1 official)
-                Ok(Some(Self::parse_store_cookie_packet(body)?))
-            }
             _ => Ok(None),
         }
+    }
+
+    /// Protocol-aware `ClientboundPlayerChatPacket` decoder (`0x3B` on 769, `0x43` on 779).
+    /// On Java 1.21.5+ / 26.4.1 (`>= 779`), a `global_index: VarInt` precedes `sender_uuid`.
+    fn parse_player_chat_packet(
+        body: &[u8],
+        protocol_version: i32,
+    ) -> Result<Option<WorldEvent>, ProtoError> {
+        if body.len() <= 20 {
+            return Ok(None);
+        }
+        let mut c = 0usize;
+        if protocol_version >= 779 {
+            let _global_index = read_varint(body, &mut c)?;
+        }
+        let sender_uuid = read_uuid(body, &mut c).ok();
+        let _sender_index = read_varint(body, &mut c);
+        let mut signature: Option<[u8; 256]> = None;
+        if c < body.len() {
+            let has_sig = body[c] != 0;
+            c += 1;
+            if has_sig {
+                if c + 256 > body.len() {
+                    return Ok(None);
+                }
+                let mut sig = [0u8; 256];
+                sig.copy_from_slice(&body[c..c + 256]);
+                signature = Some(sig);
+                c += 256;
+            }
+        }
+        if let Ok(msg) = read_string(body, &mut c, 512) {
+            if !msg.is_empty() {
+                let comp = crate::text_component::parse_legacy_or_json_component(&msg);
+                let trust = if signature.is_some() {
+                    ChatTrustKind::Signed
+                } else {
+                    ChatTrustKind::Unsigned
+                };
+                return Ok(Some(WorldEvent::Chat {
+                    message: crate::text_component::strip_legacy_codes(&msg),
+                    component: Some(comp),
+                    trust,
+                    sender_uuid,
+                    signature,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn parse_chat_ui_event(
@@ -255,7 +348,7 @@ impl VanillaClientConn {
     ) -> Result<Option<WorldEvent>, ProtoError> {
         let mut c = 0usize;
         match packet_id {
-            0x11 => Ok(Some(Self::parse_commands_tree_packet(body)?)),
+            0x11 => Ok(Some(Self::parse_commands_tree_packet_for_protocol(body, 769)?)),
             0x0A => {
                 // BossEvent (1.21.4): uuid (16B), action (VarInt)
                 let uuid = read_uuid(body, &mut c)?;
@@ -291,6 +384,10 @@ impl VanillaClientConn {
                         let division = read_varint(body, &mut c)? as u8;
                         BossBarAction::UpdateStyle { color, division }
                     }
+                    5 => {
+                        let flags = body.get(c).copied().ok_or(ProtoError::UnexpectedEof)?;
+                        BossBarAction::UpdateFlags { flags }
+                    }
                     _ => return Ok(None),
                 };
                 Ok(Some(WorldEvent::BossBar { uuid, action }))
@@ -306,42 +403,7 @@ impl VanillaClientConn {
                     footer_component: Some(f_comp),
                 }))
             }
-            0x3B => {
-                // Java PlayerChat (signed/unsigned player chat): extract authoritative sender_uuid, text & trust
-                if body.len() > 24 {
-                    let mut c = 0usize;
-                    let sender_uuid = read_uuid(body, &mut c).ok();
-                    let _ = read_varint(body, &mut c);
-                    let mut has_sig = false;
-                    if c < body.len() {
-                        has_sig = body[c] != 0;
-                        c += 1;
-                        if has_sig {
-                            if c + 256 > body.len() {
-                                return Ok(None);
-                            }
-                            c += 256;
-                        }
-                    }
-                    if let Ok(msg) = read_string(body, &mut c, 512) {
-                        if !msg.is_empty() {
-                            let comp = crate::text_component::parse_legacy_or_json_component(&msg);
-                            let trust = if has_sig {
-                                ChatTrustKind::Signed
-                            } else {
-                                ChatTrustKind::Unsigned
-                            };
-                            return Ok(Some(WorldEvent::Chat {
-                                message: crate::text_component::strip_legacy_codes(&msg),
-                                component: Some(comp),
-                                trust,
-                                sender_uuid,
-                            }));
-                        }
-                    }
-                }
-                Ok(None)
-            }
+            0x3B => Self::parse_player_chat_packet(body, 769),
             0x6F => {
                 // N32 (v201): SoundEntity: Holder<SoundEvent>, category(0..=9), entity_id, volume, pitch, seed
                 let mut c = 0usize;
@@ -420,6 +482,7 @@ impl VanillaClientConn {
                     component: Some(comp),
                     trust: ChatTrustKind::Unsigned,
                     sender_uuid: None,
+                    signature: None,
                 }))
             }
             0x3F => {
@@ -481,15 +544,29 @@ impl VanillaClientConn {
                         }
                     }
                     if (actions & 0x02) != 0 {
-                        // InitializeChat: has_sig (bool) -> skip if present
-                        if c < body.len() {
-                            let has_sig = body[c] != 0;
-                            c += 1;
-                            if has_sig {
-                                // Complex chat session payload: bail cleanly on remaining actions for this packet
-                                entries.push(delta);
-                                break;
+                        // InitializeChat: has_sig (bool), [session_id (16B), expires_at (i64),
+                        // public_key (VarInt len + bytes), signature (VarInt len + bytes)]
+                        if c >= body.len() {
+                            return Err(ProtoError::UnexpectedEof);
+                        }
+                        let has_sig = body[c] != 0;
+                        c += 1;
+                        if has_sig {
+                            if c + 24 > body.len() {
+                                return Err(ProtoError::UnexpectedEof);
                             }
+                            c += 16; // session_id UUID
+                            c += 8; // expires_at i64
+                            let pk_len = read_varint(body, &mut c)?.max(0) as usize;
+                            if c.checked_add(pk_len).is_none_or(|e| e > body.len()) {
+                                return Err(ProtoError::UnexpectedEof);
+                            }
+                            c += pk_len;
+                            let sig_len = read_varint(body, &mut c)?.max(0) as usize;
+                            if c.checked_add(sig_len).is_none_or(|e| e > body.len()) {
+                                return Err(ProtoError::UnexpectedEof);
+                            }
+                            c += sig_len;
                         }
                     }
                     if (actions & 0x04) != 0 {
@@ -520,9 +597,14 @@ impl VanillaClientConn {
             0x49 => {
                 // ResetScore (1.21.4+): owner (String), has_objective (bool), [objective (String)]
                 let owner = read_string(body, &mut c, 32767)?;
-                let objective = if c < body.len() && body[c] != 0 {
+                let objective = if c < body.len() {
+                    let has_obj = body[c] != 0;
                     c += 1;
-                    Some(read_string(body, &mut c, 256)?)
+                    if has_obj {
+                        Some(read_string(body, &mut c, 256)?)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -534,8 +616,8 @@ impl VanillaClientConn {
                 let name = read_string(body, &mut c, 256)?;
                 Ok(Some(WorldEvent::ScoreboardDisplay { position, name }))
             }
-            0x63 => {
-                // SetObjective: name (String), mode (u8: 0=Create, 1=Remove, 2=Update), [display_name]
+            0x64 => {
+                // SetObjective (1.21.4): name (String), mode (u8: 0=Create, 1=Remove, 2=Update), [display_name]
                 let name = read_string(body, &mut c, 256)?;
                 if c >= body.len() {
                     return Err(ProtoError::UnexpectedEof);
@@ -555,8 +637,8 @@ impl VanillaClientConn {
                     display_component,
                 }))
             }
-            0x66 => {
-                // SetScore: owner (String), objective (String), score (VarInt), has_display (bool), [display]
+            0x68 => {
+                // SetScore (1.21.4): owner (String), objective (String), score (VarInt), has_display (bool), [display]
                 let owner = read_string(body, &mut c, 32767)?;
                 let objective = read_string(body, &mut c, 256)?;
                 let score = read_varint(body, &mut c)?;
@@ -625,6 +707,7 @@ impl VanillaClientConn {
                         component: Some(comp),
                         trust: ChatTrustKind::System,
                         sender_uuid: None,
+                        signature: None,
                     }))
                 }
             }

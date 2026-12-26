@@ -1,0 +1,17 @@
+[package]
+name = "rc-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+log = "0.4"
+png = "0.17"
+rc-auth = { path = "../rc-auth" }
+rc-data = { path = "../rc-data" }
+rc-mesh = { path = "../rc-mesh" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }
+zip = { version = "2", default-features = false, features = ["deflate"] }

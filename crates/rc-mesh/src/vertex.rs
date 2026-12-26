@@ -391,6 +391,15 @@ impl PackedVertex {
         self
     }
 
+    /// Force cutout alpha-discard (`word2` bit 30) on coplanar overlay quads (e.g. `grass_block_side_overlay`).
+    #[inline]
+    pub fn with_cutout(mut self, cutout: bool) -> Self {
+        if cutout {
+            self.word2 |= 1 << 30;
+        }
+        self
+    }
+
     /// W19: Stamp anchor-aware shader-pack mode vertex wind animation flags (`word2` bit 31 + `word3` bits 29..=30)
     /// based on exact block-local height `rel_y` (`0.0..=1.0`):
     /// - `GroundRooted`: roots (`rel_y <= 0.15`) stay strictly static (`bit 31 = 0`); top sways (`mode 0`).

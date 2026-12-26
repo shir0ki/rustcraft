@@ -1,0 +1,42 @@
+[package]
+name = "rc-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+offline-sandbox = ["rc-platform/offline-sandbox", "rc-ui/offline-sandbox"]
+bedrock-experimental = ["rc-proto/bedrock-experimental", "rc-ui/bedrock-experimental"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.31", default-features = false }
+egui-winit = { version = "0.31", default-features = false }
+glam = "0.29"
+log = "0.4"
+png = "0.17"
+pollster = "0.4"
+rc-assets = { path = "../rc-assets" }
+rc-audio = { path = "../rc-audio" }
+rc-config = { path = "../rc-config" }
+rc-data = { path = "../rc-data" }
+rc-device = { path = "../rc-device" }
+rc-entity-meshes = { path = "../rc-entity-meshes" }
+rc-gameplay = { path = "../rc-gameplay" }
+rc-hud = { path = "../rc-hud" }
+rc-inventory = { path = "../rc-inventory" }
+rc-mesh = { path = "../rc-mesh" }
+rc-net = { path = "../rc-net", default-features = false }
+rc-platform = { path = "../rc-platform" }
+rc-proto = { path = "../rc-proto" }
+rc-shader-compat = { path = "../rc-shader-compat" }
+rc-shaders = { path = "../rc-shaders" }
+rc-sim = { path = "../rc-sim" }
+rc-ui = { path = "../rc-ui" }
+rc-world = { path = "../rc-world" }
+wgpu = "24"
+winit = "0.30"

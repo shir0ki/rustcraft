@@ -18,7 +18,8 @@ pub use play_decode::{
     PlayerPositionSync,
 };
 pub use play_send::{
-    MoveFlags, PlayerCommandAction, SequenceCounter, SlotItem, encode_confirm_teleport,
+    ClientInfoSettings, MoveFlags, PlayerCommandAction, SequenceCounter, SlotItem,
+    encode_client_information, encode_confirm_teleport,
     encode_container_button_click, encode_container_click, encode_move_player_pos,
     encode_move_player_pos_rot, encode_move_player_rot, encode_move_player_status_only,
     encode_player_command, encode_rename_item, encode_select_trade, encode_set_beacon,
@@ -459,6 +460,9 @@ pub enum BossBarAction {
         color: u8,
         division: u8,
     },
+    UpdateFlags {
+        flags: u8,
+    },
 }
 
 /// Player list entry delta from `PlayerInfoUpdate` (`0x40`).
@@ -514,6 +518,9 @@ pub enum WorldEvent {
     KeepAlive {
         id: i64,
     },
+    Ping {
+        id: i32,
+    },
     ChunkBatchFinished {
         batch_size: i32,
     },
@@ -539,8 +546,12 @@ pub enum WorldEvent {
         x: f64,
         y: f64,
         z: f64,
+        vx: f64,
+        vy: f64,
+        vz: f64,
         yaw: f32,
         pitch: f32,
+        relatives: i32,
         teleport_id: i32,
     },
     EntitySpawn {
@@ -662,6 +673,7 @@ pub enum WorldEvent {
         uuids: Vec<[u8; 16]>,
     },
     DimensionRespawn {
+        dimension_type_id: Option<i32>,
         dimension_name: String,
     },
     ScoreboardObjective {
@@ -877,6 +889,34 @@ pub enum WorldEvent {
         entity_id: i32,
         variant_id: i32,
     },
+    EntityBabyFlag {
+        entity_id: i32,
+        is_baby: bool,
+    },
+    EntityCreeperState {
+        entity_id: i32,
+        state: i32,
+    },
+    EntitySkinLayers {
+        entity_id: i32,
+        mask: u8,
+    },
+    /// Aggregated `SetEntityData` packet when 2+ tracked metadata fields arrive together
+    /// (or when mob sub-state / variant / health fields arrive).
+    EntityDataBatch {
+        entity_id: i32,
+        flags: Option<u8>,
+        item_slot: Option<(i32, i32, bool)>,
+        item_frame_rotation: Option<u8>,
+        painting_variant: Option<i32>,
+        is_baby: Option<bool>,
+        creeper_state: Option<i32>,
+        skin_layers_mask: Option<u8>,
+        mob_data_byte: Option<u8>,
+        mob_bool_flag: Option<bool>,
+        variant_id: Option<i32>,
+        health: Option<f32>,
+    },
     EntityEquipment {
         entity_id: i32,
         slots: Vec<(u8, i32)>,
@@ -980,6 +1020,7 @@ pub enum WorldEvent {
         component: Option<text_component::TextComponent>,
         trust: ChatTrustKind,
         sender_uuid: Option<[u8; 16]>,
+        signature: Option<[u8; 256]>,
     },
     Disconnect {
         reason: String,

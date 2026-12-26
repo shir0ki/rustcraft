@@ -31,8 +31,14 @@ impl App {
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.set_cursor_grab(false);
-                    self.keys.clear();
-                    self.reset_mining();
+                    self.reset_input_on_focus_lost();
+                    if self.debug_tools.pause_on_lost_focus
+                        && self.screen == crate::ui::ScreenState::InGame
+                    {
+                        self.screen = crate::ui::ScreenState::PauseMenu;
+                    }
+                } else {
+                    self.window_focused = true;
                 }
             }
             WindowEvent::Ime(ime) => {

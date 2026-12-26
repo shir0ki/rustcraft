@@ -17,32 +17,42 @@ path = "src/main.rs"
 
 [features]
 default = ["dev-offline", "offline-sandbox", "realms"]
-dev-offline = []
-release-strict = []
-offline-sandbox = ["rc-world/offline-sandbox"]
-bedrock-experimental = ["rc-proto/bedrock-experimental"]
-realms = ["rc-auth/realms"]
+dev-offline = ["rc-net/dev-offline", "rc-ui/dev-offline"]
+release-strict = ["rc-net/release-strict", "rc-ui/release-strict"]
+offline-sandbox = ["rc-world/offline-sandbox", "rc-platform/offline-sandbox", "rc-ui/offline-sandbox", "rc-renderer/offline-sandbox"]
+bedrock-experimental = ["rc-proto/bedrock-experimental", "rc-net/bedrock-experimental", "rc-ui/bedrock-experimental", "rc-renderer/bedrock-experimental"]
+realms = ["rc-auth/realms", "rc-net/realms"]
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
 egui-wgpu = { version = "0.31", default-features = false }
 egui-winit = { version = "0.31", default-features = false }
-fontdue = "0.9"
 glam = "0.29"
 log = "0.4"
 png = "0.17"
 pollster = "0.4"
 rayon = "1"
+rc-assets = { path = "../rc-assets" }
+rc-audio = { path = "../rc-audio" }
 rc-auth = { path = "../rc-auth" }
 rc-config = { path = "../rc-config" }
+rc-device = { path = "../rc-device" }
+rc-gameplay = { path = "../rc-gameplay" }
+rc-entity-meshes = { path = "../rc-entity-meshes" }
+rc-hud = { path = "../rc-hud" }
+rc-platform = { path = "../rc-platform" }
+rc-renderer = { path = "../rc-renderer" }
+rc-ui = { path = "../rc-ui" }
+rc-inventory = { path = "../rc-inventory" }
 rc-mesh = { path = "../rc-mesh" }
 rc-proto = { path = "../rc-proto" }
+rc-net = { path = "../rc-net", default-features = false }
 rc-shader-compat = { path = "../rc-shader-compat" }
+rc-shaders = { path = "../rc-shaders" }
 rc-sim = { path = "../rc-sim" }
 rc-world = { path = "../rc-world" }
 rc-data = { path = "../rc-data" }
-rodio = { version = "0.20", default-features = false, features = ["vorbis", "wav"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 wgpu = "24"
 winit = "0.30"

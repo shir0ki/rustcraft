@@ -1,6 +1,7 @@
 //! Zero-dependency Vanilla `26.4.1` `blockstates/*.json` parser, variant/multipart matcher,
 //! deterministic weighted selection, and X/Y rotation + `uvlock` quad resolver.
 
+use rc_world::json::{JsonVal, parse_json};
 use std::collections::BTreeMap;
 
 use crate::block_model::{BlockFace, RawBlockModel, ResolvedBlockModel, resolve_block_model_chain};
@@ -226,12 +227,7 @@ pub fn select_weighted_model(
 
 /// Parse a Vanilla `26.4.1` `blockstates/*.json` string into a [`BlockStateDefinition`].
 pub fn parse_blockstate_json(json: &str) -> Result<BlockStateDefinition, String> {
-    let mut parser = JsonParser::new(json);
-    let root = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err("trailing characters after JSON root".to_owned());
-    }
+    let root = parse_json(json)?;
     let obj = root
         .as_object()
         .ok_or_else(|| "blockstate root must be a JSON object".to_owned())?;
@@ -491,8 +487,8 @@ fn face_corners_pixel(face: BlockFace, from: [f32; 3], to: [f32; 3]) -> [[f32; 3
     let [x0, y0, z0] = from;
     let [x1, y1, z1] = to;
     match face {
-        BlockFace::Down => [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]],
-        BlockFace::Up => [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
+        BlockFace::Down => [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+        BlockFace::Up => [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
         BlockFace::North => [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
         BlockFace::South => [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
         BlockFace::West => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
@@ -503,8 +499,8 @@ fn face_corners_pixel(face: BlockFace, from: [f32; 3], to: [f32; 3]) -> [[f32; 3
 fn face_tangent_uv(face: BlockFace) -> ([f32; 3], [f32; 3]) {
     // Tangent (+U along corner 0->1, +V along corner 1->2) matching `face_corners_pixel`.
     match face {
-        BlockFace::Down => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
-        BlockFace::Up => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        BlockFace::Down => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        BlockFace::Up => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
         BlockFace::North => ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         BlockFace::South => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         BlockFace::West => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
@@ -664,254 +660,6 @@ where
         );
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Minimal Self-Contained Zero-Dependency JSON Parser
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Array(Vec<JsonVal>),
-    Object(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Array(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting depth exceeded".to_owned());
-        }
-        self.skip_ws();
-        let b = self
-            .peek()
-            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
-        match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonVal::Str),
-            b't' => self.expect_literal(b"true", JsonVal::Bool(true)),
-            b'f' => self.expect_literal(b"false", JsonVal::Bool(false)),
-            b'n' => self.expect_literal(b"null", JsonVal::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!("unexpected JSON token '{}'", other as char)),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err("invalid JSON literal".to_owned())
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err("expected '\"'".to_owned());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                if self.pos >= self.bytes.len() {
-                    return Err("unterminated JSON string escape".to_owned());
-                }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or_else(|| "truncated \\u escape".to_owned())?;
-                        let hex_str = std::str::from_utf8(hex)
-                            .map_err(|_| "invalid UTF-8 in \\u escape".to_owned())?;
-                        let code = u32::from_str_radix(hex_str, 16)
-                            .map_err(|_| "invalid hex in \\u escape".to_owned())?;
-                        self.pos += 4;
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(format!("unknown JSON escape '\\{}'", esc as char)),
-                }
-            } else if b < 0x20 {
-                return Err(format!(
-                    "unescaped control character 0x{b:02x} in JSON string"
-                ));
-            } else if b < 0x80 {
-                out.push(b as char);
-            } else {
-                // Multi-byte UTF-8 sequence
-                let start = self.pos - 1;
-                while self.pos < self.bytes.len()
-                    && self.bytes[self.pos] != b'"'
-                    && self.bytes[self.pos] != b'\\'
-                {
-                    self.pos += 1;
-                }
-                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                out.push_str(chunk);
-            }
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-' => self.pos += 1,
-                _ => break,
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in JSON number".to_owned())?;
-        let n = s
-            .parse::<f64>()
-            .map_err(|_| format!("invalid JSON number '{s}'"))?;
-        if !n.is_finite() {
-            return Err(format!("non-finite JSON number '{s}'"));
-        }
-        Ok(JsonVal::Num(n))
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1; // '['
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array(out));
-        }
-        loop {
-            out.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array(out));
-                }
-                _ => return Err("expected ',' or ']' in JSON array".to_owned()),
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':' after JSON object key".to_owned());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(map));
-                }
-                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1096,5 +844,35 @@ mod tests {
         assert!(
             parse_blockstate_json("{\"multipart\": [{\"when\": {\"east\": \"low\"}}]}").is_err()
         );
+    }
+
+    #[test]
+    fn face_corners_pixel_winding_matches_outward_normal_for_all_six_faces() {
+        for face in [
+            BlockFace::Down,
+            BlockFace::Up,
+            BlockFace::North,
+            BlockFace::South,
+            BlockFace::West,
+            BlockFace::East,
+        ] {
+            let c = face_corners_pixel(face, [0.0, 0.0, 0.0], [16.0, 16.0, 16.0]);
+            let e1 = [c[1][0] - c[0][0], c[1][1] - c[0][1], c[1][2] - c[0][2]];
+            let e2 = [c[2][0] - c[0][0], c[2][1] - c[0][1], c[2][2] - c[0][2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let n = face.normal();
+            let dot = cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2];
+            assert!(
+                dot > 0.0,
+                "face {face:?} winding must be CCW relative to outward normal {n:?}, got dot={dot}"
+            );
+        }
+        // Up face: corner 0..1 at z=16 (south, v=1), corner 2..3 at z=0 (north, v=0)
+        let up = face_corners_pixel(BlockFace::Up, [0.0, 0.0, 0.0], [16.0, 16.0, 16.0]);
+        assert!((up[0][2] - 16.0).abs() < 1e-5 && (up[2][2] - 0.0).abs() < 1e-5);
     }
 }

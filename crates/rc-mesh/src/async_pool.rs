@@ -123,6 +123,10 @@ impl QueueState {
         if !self.heap_dirty {
             let entry = self.entry_for(pos, priority, generation);
             self.heap.push(Reverse(entry));
+            // Compact stale canceled/superseded heap entries lazily when bloat exceeds 2x active jobs.
+            if self.heap.len() > self.pending.len().saturating_mul(2).max(256) {
+                self.heap_dirty = true;
+            }
         }
     }
 

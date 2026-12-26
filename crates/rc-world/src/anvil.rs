@@ -88,8 +88,10 @@ impl AnvilRegion {
                 data[ts_off + 2],
                 data[ts_off + 3],
             ]);
-            let byte_off = sector_offset * SECTOR_BYTES;
-            if byte_off + 5 > data.len() {
+            let Some(byte_off) = sector_offset.checked_mul(SECTOR_BYTES) else {
+                continue;
+            };
+            if byte_off.checked_add(5).is_none_or(|end| end > data.len()) {
                 continue;
             }
             let payload_len = u32::from_be_bytes([
@@ -98,11 +100,15 @@ impl AnvilRegion {
                 data[byte_off + 2],
                 data[byte_off + 3],
             ]) as usize;
-            if payload_len == 0 || byte_off + 4 + payload_len > data.len() {
+            let Some(payload_end) = byte_off.checked_add(4).and_then(|o| o.checked_add(payload_len))
+            else {
+                continue;
+            };
+            if payload_len == 0 || payload_end > data.len() {
                 continue;
             }
             let comp_type = data[byte_off + 4];
-            let compressed = &data[byte_off + 5..byte_off + 4 + payload_len];
+            let compressed = &data[byte_off + 5..payload_end];
             const MAX_CHUNK_NBT_BYTES: usize = 16 * 1024 * 1024;
             let mut raw = Vec::new();
             match comp_type {
@@ -230,7 +236,11 @@ impl AnvilRegion {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        crate::atomic_replace_file(&tmp, &path)
+        let res = crate::atomic_replace_file(&tmp, &path);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 }
 
@@ -269,13 +279,27 @@ impl VanillaLevelDat {
     }
 }
 
+fn clamp_nbt_str(s: &str) -> &str {
+    let max = u16::MAX as usize;
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn write_nbt_header(out: &mut Vec<u8>, tag: u8, name: &str) {
+    let name = clamp_nbt_str(name);
     out.push(tag);
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
     out.extend_from_slice(name.as_bytes());
 }
 
 fn write_nbt_string(out: &mut Vec<u8>, name: &str, val: &str) {
+    let val = clamp_nbt_str(val);
     write_nbt_header(out, 8, name);
     out.extend_from_slice(&(val.len() as u16).to_be_bytes());
     out.extend_from_slice(val.as_bytes());

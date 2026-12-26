@@ -157,6 +157,34 @@ impl PlayerAttributes {
         self.water_movement_efficiency.compute().clamp(0.0, 1.0)
     }
 
+    /// Apply a decoded `UpdateAttributes` entry by canonical `ResourceLocation` name
+    /// (preferred over static numeric IDs when `RegistryStore` has synced `minecraft:attribute`).
+    pub fn apply_network_attribute_by_name(
+        &mut self,
+        attribute_name: &str,
+        base: f64,
+        modifiers: &[(f64, u8)],
+    ) -> bool {
+        let short = attribute_name
+            .strip_prefix("minecraft:")
+            .unwrap_or(attribute_name);
+        let target = match short {
+            "gravity" | "generic.gravity" => &mut self.gravity,
+            "jump_strength" | "generic.jump_strength" => &mut self.jump_strength,
+            "movement_speed" | "generic.movement_speed" => &mut self.movement_speed,
+            "sneaking_speed" | "player.sneaking_speed" => &mut self.sneaking_speed,
+            "step_height" | "generic.step_height" => &mut self.step_height,
+            "water_movement_efficiency" | "generic.water_movement_efficiency" => {
+                &mut self.water_movement_efficiency
+            }
+            _ => return false,
+        };
+        target.base = base;
+        target.modifiers.clear();
+        target.modifiers.extend_from_slice(modifiers);
+        true
+    }
+
     /// Apply a decoded `UpdateAttributes` entry by Mojang `minecraft:attribute` registry ID.
     pub fn apply_network_attribute(
         &mut self,
@@ -188,6 +216,10 @@ pub struct PlayerPhysicsEffects {
     pub slow_falling: bool,
     /// Levitation amplifier (`(0.05 * (amp + 1) - vel.y) * 0.2` per tick).
     pub levitation_amp: Option<u8>,
+    /// P1-F5-05: Slowness amplifier (`0` = Slowness I -> `-15%` movement speed per level).
+    pub slowness_amp: Option<u8>,
+    /// P1-F5-05: Dolphin's Grace raises underwater horizontal drag to `0.96` (Vanilla).
+    pub dolphins_grace: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -316,8 +348,11 @@ impl PlayerState {
 
         let powder_snow_solid = input.wearing_leather_boots && !self.sneaking;
 
-        // N14 (v183): 1-block prone swimming & crawling posture state machine (`0.6 × 0.6` hitbox, eye `0.4`).
-        if self.in_water && input.sprint && input.forward > 0.0 {
+        // N14 (v183) + P1-F5-05: 1-block prone swimming requires upper-body water immersion
+        // (or already swimming in water) so shallow ankle-deep water does not shrink hitbox prematurely.
+        let submerged_for_swim = self.swimming
+            || overlaps_water(world, registry, self.pos.x, self.pos.y + 0.5, self.pos.z, 0.6);
+        if self.in_water && submerged_for_swim && input.sprint && input.forward > 0.0 {
             self.swimming = true;
             self.crawling = false;
         } else {
@@ -427,12 +462,16 @@ impl PlayerState {
 
         // N15 (v184) + N16 (v185): Authoritative `movement_speed` scaled by `0.21600002 / slipperiness^3`,
         // `sneaking_speed`, `water_movement_efficiency`, and sprint (+30%).
-        let move_speed = self.attributes.movement_speed();
+        let slowness_mult = self
+            .effects
+            .slowness_amp
+            .map_or(1.0, |amp| (1.0 - 0.15 * (amp as f64 + 1.0)).max(0.05));
+        let move_speed = self.attributes.movement_speed() * slowness_mult;
         let sneak_mult = self.attributes.sneaking_speed();
         let water_eff = self.attributes.water_movement_efficiency();
         let step_h = self.attributes.step_height();
         let base_accel = if self.in_water {
-            let base_w = if self.swimming { 0.04 } else { 0.035 };
+            let base_w = 0.02;
             base_w + (move_speed - base_w).max(0.0) * water_eff
         } else if self.in_lava {
             0.02
@@ -553,26 +592,37 @@ impl PlayerState {
             self.vel.y = -0.05;
         }
 
-        // N13 (v182): Stuck-in-block damping multipliers before collision sweep
+        // N13 (v182): Stuck-in-block damping multipliers before collision sweep.
+        // Vanilla `Entity::move` applies `stuckSpeedMultiplier` to this tick's displacement
+        // and zeroes residual velocity afterwards (preventing powder snow's `1.5` Y factor
+        // from compounding exponentially across ticks).
+        let mut req_dx = self.vel.x;
+        let mut req_dy = self.vel.y;
+        let mut req_dz = self.vel.z;
+        let stuck_zero_after_move =
+            special.in_cobweb || (special.in_powder_snow && !input.wearing_leather_boots);
         if special.in_cobweb {
             self.vel.x *= 0.25;
             self.vel.y *= 0.05;
             self.vel.z *= 0.25;
+            req_dx = self.vel.x;
+            req_dy = self.vel.y;
+            req_dz = self.vel.z;
         } else if special.in_sweet_berry_bush {
             self.vel.x *= 0.8;
             self.vel.y *= 0.75;
             self.vel.z *= 0.8;
+            req_dx = self.vel.x;
+            req_dy = self.vel.y;
+            req_dz = self.vel.z;
         } else if special.in_powder_snow && !input.wearing_leather_boots {
-            self.vel.x *= 0.9;
-            self.vel.y *= 1.5;
-            self.vel.z *= 0.9;
+            req_dx = self.vel.x * 0.9;
+            req_dy = self.vel.y * 1.5;
+            req_dz = self.vel.z * 0.9;
         }
 
         // N12 (v181): Mojang `Player::maybeBackOffFromEdge` + `Entity::collide` axis-ordered VoxelShape sweep
         // with 0.6-block auto step-up and exact `on_ground` / `horizontal_collision` flags.
-        let mut req_dx = self.vel.x;
-        let req_dy = self.vel.y;
-        let mut req_dz = self.vel.z;
 
         if self.sneaking && self.on_ground && req_dy <= 0.0 {
             let (safe_dx, safe_dz) = maybe_back_off_from_edge(
@@ -676,15 +726,17 @@ impl PlayerState {
             self.on_ground = false;
         }
 
-        // N13 (v182): Cobweb zeroes residual momentum after moving
-        if special.in_cobweb {
+        // N13 (v182): Cobweb & powder snow (without leather boots) zero residual momentum after moving
+        if stuck_zero_after_move {
             self.vel = Vec3::default();
             return;
         }
 
         // Apply vanilla gravity & drag order (N16: Levitation, Slow Falling, authoritative gravity & water_movement_efficiency).
         if self.in_water {
-            let base_water_drag = if self.swimming {
+            let base_water_drag = if self.effects.dolphins_grace {
+                0.96
+            } else if self.swimming {
                 DRAG_WATER_SWIM
             } else {
                 DRAG_WATER

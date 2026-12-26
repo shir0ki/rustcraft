@@ -556,7 +556,7 @@ fn infer_tint_source(short: &str) -> BiomeTintSource {
         "leaf_litter" => BiomeTintSource::DryFoliage,
         "water" | "bubble_column" => BiomeTintSource::Water,
         "grass_block" | "short_grass" | "tall_grass" | "bush" | "fern" | "large_fern"
-        | "sugar_cane" => BiomeTintSource::Grass,
+        | "sugar_cane" | "pink_petals" | "wildflowers" => BiomeTintSource::Grass,
         "cherry_leaves"
         | "azalea_leaves"
         | "flowering_azalea_leaves"
@@ -684,16 +684,42 @@ fn infer_block_physics(short: &str, shape: BlockShape, is_water: bool) -> (bool,
         BlockShape::FullCube => {
             let transparent = short.contains("glass")
                 || short.ends_with("_leaves")
+                || short.contains("copper_grate")
+                || short.ends_with("_chest")
+                || short.ends_with("_shulker_box")
+                || short.ends_with("_shelf")
+                || short.contains("copper_golem_statue")
                 || short == "ice"
                 || short == "brittle_ice"
                 || short == "frosted_ice"
                 || short == "slime_block"
                 || short == "honey_block"
                 || short == "spawner"
+                || short == "trial_spawner"
+                || short == "vault"
+                || short == "mangrove_roots"
                 || short == "barrier"
                 || matches!(
                     short,
-                    "enchanting_table"
+                    "chest"
+                        | "trapped_chest"
+                        | "ender_chest"
+                        | "shulker_box"
+                        | "stonecutter"
+                        | "lectern"
+                        | "grindstone"
+                        | "composter"
+                        | "decorated_pot"
+                        | "beacon"
+                        | "cake"
+                        | "daylight_detector"
+                        | "sculk_sensor"
+                        | "calibrated_sculk_sensor"
+                        | "sculk_shrieker"
+                        | "end_portal_frame"
+                        | "cactus"
+                        | "powder_snow"
+                        | "enchanting_table"
                         | "anvil"
                         | "chipped_anvil"
                         | "damaged_anvil"
@@ -1217,10 +1243,11 @@ impl Aabb {
     }
 }
 
-/// N11 (v180): Zero-heap-allocation stack container holding up to 4 collision sub-AABBs for a single block.
+/// N11 (v180) + P1-F5-04: Zero-heap-allocation stack container holding up to 6 collision sub-AABBs for a single block
+/// (supports 5-box cauldrons, hoppers, and 4-way connected fences/walls without truncating the 5th sub-box).
 #[derive(Copy, Clone, Debug)]
 pub struct SmallBoxes {
-    boxes: [Aabb; 4],
+    boxes: [Aabb; 6],
     len: usize,
 }
 
@@ -1234,7 +1261,7 @@ impl SmallBoxes {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            boxes: [Aabb::new([0.0; 3], [0.0; 3]); 4],
+            boxes: [Aabb::new([0.0; 3], [0.0; 3]); 6],
             len: 0,
         }
     }
@@ -1246,7 +1273,7 @@ impl SmallBoxes {
 
     #[inline]
     pub fn push(&mut self, aabb: Aabb) {
-        if self.len < 4 {
+        if self.len < 6 {
             self.boxes[self.len] = aabb;
             self.len += 1;
         }
@@ -1442,12 +1469,9 @@ pub fn query_block_collision_boxes(
     let props = registry.get(state);
     let short = props.name.strip_prefix("minecraft:").unwrap_or(&props.name);
 
-    // 1. Pass-through blocks (0 collision boxes)
-    if is_collision_passthrough(short, props.shape, props.is_water) {
-        return;
-    }
-
-    // 2. Snow layers (`layers == 1` -> 0 boxes, `layers >= 2` -> `(layers - 1) * 0.125`)
+    // 1. Exact-name thin/special collision shapes that must run BEFORE generic
+    //    `is_collision_passthrough` / `BlockShape::Fence` / `Slab` fallbacks.
+    // 1a. Snow layers (`layers == 1` -> 0 boxes, `layers >= 2` -> `(layers - 1) * 0.125`)
     if short == "snow" {
         let layers: u8 = props
             .state_prop("layers")
@@ -1464,6 +1488,137 @@ pub fn query_block_collision_boxes(
                 [1.0, h, 1.0],
             ));
         }
+        return;
+    }
+
+    // 1b. Carpets (`1/16 = 0.0625` tall)
+    if short.ends_with("_carpet") || short == "moss_carpet" || short == "pale_moss_carpet" {
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0625, 1.0],
+        ));
+        return;
+    }
+
+    // 1c. Lily Pad (`1.5/16` tall, `1..15/16` XZ)
+    if short == "lily_pad" {
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [0.0625, 0.0, 0.0625],
+            [0.9375, 0.09375, 0.9375],
+        ));
+        return;
+    }
+
+    // 1d. Redstone Diode (`repeater` / `comparator`: `2/16 = 0.125` tall)
+    if matches!(short, "repeater" | "comparator") {
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.125, 1.0],
+        ));
+        return;
+    }
+
+    // 1e. Trapdoors (`3/16 = 0.1875` thin plate — must precede `SlabBottom`/`SlabTop`)
+    if short.ends_with("_trapdoor") {
+        let open = props.state_prop("open") == Some("true");
+        let (min, max) = if open {
+            match props.state_prop("facing").unwrap_or("north") {
+                "south" => ([0.0, 0.0, 0.0], [1.0, 1.0, 0.1875]),
+                "east" => ([0.0, 0.0, 0.0], [0.1875, 1.0, 1.0]),
+                "west" => ([0.8125, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                _ => ([0.0, 0.0, 0.8125], [1.0, 1.0, 1.0]),
+            }
+        } else if props.state_prop("half") == Some("top") {
+            ([0.0, 0.8125, 0.0], [1.0, 1.0, 1.0])
+        } else {
+            ([0.0, 0.0, 0.0], [1.0, 0.1875, 1.0])
+        };
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, min, max));
+        return;
+    }
+
+    // 1f. Bamboo (`6.5..9.5/16` stalk) & Chorus Plant (`2..14/16` core) — must precede Fence
+    if short == "bamboo" {
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [0.40625, 0.0, 0.40625],
+            [0.59375, 1.0, 0.59375],
+        ));
+        return;
+    }
+    if short == "chorus_plant" {
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [0.125, 0.125, 0.125],
+            [0.875, 0.875, 0.875],
+        ));
+        return;
+    }
+
+    // 1g. Stone Walls (1.5-block tall, `4/16..12/16` post + 4-way arms — must precede Fence)
+    if is_stone_wall_block(short) {
+        let conn_n = props
+            .state_prop("north")
+            .map(|v| v != "none")
+            .unwrap_or_else(|| {
+                neighbor_connects_fence_or_wall(world, registry, bx, by, bz - 1, true)
+            });
+        let conn_s = props
+            .state_prop("south")
+            .map(|v| v != "none")
+            .unwrap_or_else(|| {
+                neighbor_connects_fence_or_wall(world, registry, bx, by, bz + 1, true)
+            });
+        let conn_w = props
+            .state_prop("west")
+            .map(|v| v != "none")
+            .unwrap_or_else(|| {
+                neighbor_connects_fence_or_wall(world, registry, bx - 1, by, bz, true)
+            });
+        let conn_e = props
+            .state_prop("east")
+            .map(|v| v != "none")
+            .unwrap_or_else(|| {
+                neighbor_connects_fence_or_wall(world, registry, bx + 1, by, bz, true)
+            });
+        let x0 = if conn_w { 0.0 } else { 0.25 };
+        let x1 = if conn_e { 1.0 } else { 0.75 };
+        out_boxes.push(Aabb::from_block_local(
+            bx,
+            by,
+            bz,
+            [x0, 0.0, 0.25],
+            [x1, 1.5, 0.75],
+        ));
+        if conn_n || conn_s {
+            let z0 = if conn_n { 0.0 } else { 0.25 };
+            let z1 = if conn_s { 1.0 } else { 0.75 };
+            out_boxes.push(Aabb::from_block_local(
+                bx,
+                by,
+                bz,
+                [0.25, 0.0, z0],
+                [0.75, 1.5, z1],
+            ));
+        }
+        return;
+    }
+
+    // 2. Pass-through blocks (0 collision boxes)
+    if is_collision_passthrough(short, props.shape, props.is_water) {
         return;
     }
 
@@ -1837,15 +1992,33 @@ pub fn query_block_collision_boxes(
         return;
     }
 
-    // 14. Anvils (`12/16` width) & Enchanting Table (`12/16` height)
+    // 14. Anvils (10/16 x 16/16 oriented by facing), Hoppers, Cauldrons & Enchanting Table
     if short.contains("anvil") {
-        out_boxes.push(Aabb::from_block_local(
-            bx,
-            by,
-            bz,
-            [0.125, 0.0, 0.125],
-            [0.875, 1.0, 0.875],
-        ));
+        let ew = props.state_prop("facing").is_some_and(|f| f == "east" || f == "west");
+        let (min, max) = if ew {
+            ([0.0, 0.0, 0.1875], [1.0, 1.0, 0.8125])
+        } else {
+            ([0.1875, 0.0, 0.0], [0.8125, 1.0, 1.0])
+        };
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, min, max));
+        return;
+    }
+    if short == "hopper" {
+        // Bottom bowl (y: 0..10/16) + 4 side walls (2/16 thick, y: 10/16..1)
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.0, 0.0], [1.0, 0.625, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.625, 0.0], [1.0, 1.0, 0.125]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.625, 0.875], [1.0, 1.0, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.625, 0.0], [0.125, 1.0, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.875, 0.625, 0.0], [1.0, 1.0, 1.0]));
+        return;
+    }
+    if short == "cauldron" || short.ends_with("_cauldron") {
+        // Floor (y: 0..4/16) + 4 side walls (2/16 thick, y: 4/16..1)
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.0, 0.0], [1.0, 0.25, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.25, 0.0], [1.0, 1.0, 0.125]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.25, 0.875], [1.0, 1.0, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.0, 0.25, 0.0], [0.125, 1.0, 1.0]));
+        out_boxes.push(Aabb::from_block_local(bx, by, bz, [0.875, 0.25, 0.0], [1.0, 1.0, 1.0]));
         return;
     }
     if short == "enchanting_table" {
@@ -2195,5 +2368,78 @@ pub fn block_dig_spec(name: &str) -> BlockDigSpec {
         preferred_tool: DigToolKind::Hand,
         min_tier: 0,
         requires_correct_tool_for_drops: false,
+    }
+}
+
+#[cfg(test)]
+mod batch1_collision_and_opacity_tests {
+    use super::*;
+
+    #[test]
+    fn non_opaque_blocks_do_not_trigger_neighbor_culling() {
+        for name in [
+            "copper_grate",
+            "oxidized_copper_grate",
+            "waxed_exposed_copper_grate",
+            "chest",
+            "copper_chest",
+            "stonecutter",
+            "composter",
+            "lectern",
+            "mangrove_roots",
+            "oak_shelf",
+            "copper_golem_statue",
+            "trial_spawner",
+            "vault",
+        ] {
+            let (opaque, _solid) = infer_block_physics(name, BlockShape::FullCube, false);
+            assert!(!opaque, "{name} must not be marked opaque=true");
+        }
+    }
+
+    #[test]
+    fn exact_name_collision_boxes_not_shadowed_by_shape_fallbacks() {
+        let json = r#"{
+            "minecraft:air": {"states":[{"id":0,"default":true}]},
+            "minecraft:snow": {"states":[{"id":1,"properties":{"layers":"4"}}]},
+            "minecraft:red_carpet": {"states":[{"id":2,"default":true}]},
+            "minecraft:lily_pad": {"states":[{"id":3,"default":true}]},
+            "minecraft:oak_trapdoor": {"states":[{"id":4,"properties":{"facing":"north","half":"bottom","open":"true"}}]},
+            "minecraft:cobblestone_wall": {"states":[{"id":5,"properties":{"north":"low","south":"none","east":"none","west":"none","up":"true"}}]}
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json(json, |_| None).expect("parse blocks");
+        let mut world = crate::World::new();
+        let mut boxes = SmallBoxes::new();
+
+        // Snow layers=4 -> height = (4-1)*0.125 = 0.375
+        world.set_block(0, 64, 0, BlockStateId(1));
+        query_block_collision_boxes(&world, &reg, 0, 64, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes.as_slice()[0].max[1] - 64.375).abs() < 1e-6);
+
+        // Red carpet -> height = 1/16 = 0.0625
+        world.set_block(1, 64, 0, BlockStateId(2));
+        query_block_collision_boxes(&world, &reg, 1, 64, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes.as_slice()[0].max[1] - 64.0625).abs() < 1e-6);
+
+        // Lily pad -> height = 1.5/16 = 0.09375
+        world.set_block(2, 64, 0, BlockStateId(3));
+        query_block_collision_boxes(&world, &reg, 2, 64, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes.as_slice()[0].max[1] - 64.09375).abs() < 1e-6);
+
+        // Open north trapdoor -> thin vertical plate z in [0.8125, 1.0], y in [0, 1]
+        world.set_block(3, 64, 0, BlockStateId(4));
+        query_block_collision_boxes(&world, &reg, 3, 64, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes.as_slice()[0].min[2] - 0.8125).abs() < 1e-6);
+        assert!((boxes.as_slice()[0].max[1] - 65.0).abs() < 1e-6);
+
+        // Cobblestone wall with north=low -> center post + north arm extending to z=0.0
+        world.set_block(4, 64, 0, BlockStateId(5));
+        query_block_collision_boxes(&world, &reg, 4, 64, 0, &mut boxes);
+        assert_eq!(boxes.len(), 2);
+        assert!((boxes.as_slice()[1].min[2] - 0.0).abs() < 1e-6);
     }
 }

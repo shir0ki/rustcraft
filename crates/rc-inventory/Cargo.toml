@@ -1,0 +1,13 @@
+[package]
+name = "rc-inventory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+rc-assets = { path = "../rc-assets" }
+rc-data = { path = "../rc-data" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }

@@ -120,7 +120,11 @@ pub fn scan_lan_once(edition: ServerEdition, listen_window: Duration) -> Vec<Lan
 
 /// N58 (v227): Format a Vanilla Java Edition LAN multicast announcement packet.
 pub fn format_java_lan_announcement(motd: &str, port: u16) -> String {
-    let clean_motd = motd.replace(['\r', '\n'], " ");
+    let clean_motd = motd
+        .replace(['\r', '\n'], " ")
+        .replace("[/MOTD]", "")
+        .replace("[AD]", "")
+        .replace("[/AD]", "");
     format!("[MOTD]{clean_motd}[/MOTD][AD]{port}[/AD]")
 }
 

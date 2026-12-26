@@ -40,6 +40,7 @@ fn read_dns_name(buf: &[u8], offset: &mut usize) -> Option<String> {
     let mut pos = *offset;
     let mut jumped = false;
     let mut hops = 0usize;
+    let mut total_wire_len = 0usize;
 
     loop {
         if pos >= buf.len() || hops > 32 {
@@ -65,7 +66,14 @@ fn read_dns_name(buf: &[u8], offset: &mut usize) -> Option<String> {
             hops += 1;
             continue;
         }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
         let l = len as usize;
+        total_wire_len = total_wire_len.saturating_add(l + 1);
+        if total_wire_len > 255 {
+            return None;
+        }
         pos += 1;
         if pos + l > buf.len() {
             return None;
@@ -86,6 +94,9 @@ pub fn parse_srv_response(buf: &[u8], expected_tx_id: u16) -> Option<(String, u1
     }
     let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
     if tx_id != expected_tx_id {
+        return None;
+    }
+    if (buf[2] & 0x80) == 0 {
         return None;
     }
     let rcode = buf[3] & 0x0F;
@@ -126,7 +137,7 @@ pub fn parse_srv_response(buf: &[u8], expected_tx_id: u16) -> Option<(String, u1
             let port = u16::from_be_bytes([buf[c + 4], buf[c + 5]]);
             let mut name_c = c + 6;
             if let Some(target) = read_dns_name(buf, &mut name_c) {
-                if !target.is_empty() && port > 0 {
+                if name_c <= rdata_start + rdlen && !target.is_empty() && port > 0 {
                     let take = match &best {
                         None => true,
                         Some((bp, bw, _, _)) => priority < *bp || (priority == *bp && weight > *bw),

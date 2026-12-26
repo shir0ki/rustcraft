@@ -295,11 +295,12 @@ pub fn read_zigzag64(buf: &[u8], c: &mut usize) -> Result<i64, ProtoError> {
 
 pub fn read_mcbe_string(buf: &[u8], c: &mut usize) -> Result<String, ProtoError> {
     let len = read_uvarint(buf, c)? as usize;
-    if *c + len > buf.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let s = String::from_utf8_lossy(&buf[*c..*c + len]).into_owned();
-    *c += len;
+    let end = c
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or(ProtoError::UnexpectedEof)?;
+    let s = String::from_utf8_lossy(&buf[*c..end]).into_owned();
+    *c = end;
     Ok(s)
 }
 
@@ -617,11 +618,11 @@ impl BedrockClientConn {
             } else {
                 None
             };
-            if c + byte_len > n {
+            let Some(frag_end) = c.checked_add(byte_len).filter(|&e| e <= n) else {
                 break;
-            }
-            let raw_frag = buf[c..c + byte_len].to_vec();
-            c += byte_len;
+            };
+            let raw_frag = buf[c..frag_end].to_vec();
+            c = frag_end;
             let payload = if let Some((sid, scount, sidx)) = split_meta {
                 self.split_assembler.prune_stale(Duration::from_secs(15));
                 match self.split_assembler.insert(sid, scount, sidx, raw_frag) {
@@ -705,7 +706,9 @@ impl BedrockClientConn {
                 let Ok(pkt_len) = read_uvarint(&raw_batch, &mut c) else {
                     break;
                 };
-                let end = c + pkt_len as usize;
+                let Some(end) = c.checked_add(pkt_len as usize) else {
+                    break;
+                };
                 if end > raw_batch.len() {
                     break;
                 }
@@ -805,6 +808,7 @@ impl BedrockClientConn {
                         component: None,
                         trust: crate::ChatTrustKind::System,
                         sender_uuid: None,
+                        signature: None,
                     }))
                 }
             }
@@ -829,8 +833,12 @@ impl BedrockClientConn {
                     x,
                     y,
                     z,
+                    vx: 0.0,
+                    vy: 0.0,
+                    vz: 0.0,
                     yaw: 0.0,
                     pitch: 0.0,
+                    relatives: 0,
                     teleport_id: 0,
                 }))
             }
@@ -852,8 +860,12 @@ impl BedrockClientConn {
                         x,
                         y,
                         z,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
                         yaw,
                         pitch,
+                        relatives: 0,
                         teleport_id: 0,
                     }))
                 } else {

@@ -86,6 +86,7 @@ impl App {
         if !self.block_entities.completed_campfire_drops.is_empty() {
             let cooked: Vec<([i32; 3], &'static str)> =
                 std::mem::take(&mut self.block_entities.completed_campfire_drops);
+            if self.net.is_none() {
             for (pos, item_id) in cooked {
                 let col = self
                     .inventory
@@ -102,6 +103,7 @@ impl App {
                     1,
                     col,
                 );
+            }
             }
         }
         let hopper_ready: Vec<[i32; 3]> =
@@ -418,6 +420,8 @@ impl App {
                     }
                 }
             }
+        } else {
+            self.weather.decay_lightning_bolts(dt);
         }
         #[cfg(feature = "offline-sandbox")]
         if !self.mobs.recent_death_puffs.is_empty() {
@@ -474,7 +478,7 @@ impl App {
         }
 
         #[cfg(feature = "offline-sandbox")]
-        let mob_dmg = {
+        let mob_dmg = if self.net.is_none() {
             let is_night = self.sun_angle.sin() < 0.0;
             self.mobs.step(
                 dt,
@@ -488,6 +492,8 @@ impl App {
                 &self.world,
                 &self.registry,
             )
+        } else {
+            0.0
         };
         #[cfg(not(feature = "offline-sandbox"))]
         let mob_dmg = 0.0f32;
@@ -553,30 +559,32 @@ impl App {
             }
         }
 
-        // Step 3D dropped items & magnetic player pickup
-        let player_v3 = Vec3::new(
-            self.player.pos.x as f32,
-            self.player.pos.y as f32,
-            self.player.pos.z as f32,
-        );
-        let picked = self.drops.step(dt, player_v3, &self.world, &self.registry);
-        for (item_id, qty) in picked {
-            self.inventory.give_item(&item_id, qty);
-            self.audio.play(SoundEvent::UiClick);
-        }
-
-        // Nether Portal collision -> switch Overworld <-> The Nether after 0.6s inside portal
-        let pbx = self.player.pos.x.floor() as i32;
-        let pby = (self.player.pos.y + 0.5).floor() as i32;
-        let pbz = self.player.pos.z.floor() as i32;
-        if self.world.get_block(pbx, pby, pbz) == NETHER_PORTAL {
-            self.portal_timer += dt;
-            if self.portal_timer >= 0.6 {
-                self.portal_timer = 0.0;
-                self.switch_dimension(self.dimension.opposite());
+        // Step 3D dropped items & magnetic player pickup (offline sandbox only; servers own item entities)
+        if self.net.is_none() {
+            let player_v3 = Vec3::new(
+                self.player.pos.x as f32,
+                self.player.pos.y as f32,
+                self.player.pos.z as f32,
+            );
+            let picked = self.drops.step(dt, player_v3, &self.world, &self.registry);
+            for (item_id, qty) in picked {
+                self.inventory.give_item(&item_id, qty);
+                self.audio.play(SoundEvent::UiClick);
             }
-        } else {
-            self.portal_timer = 0.0;
+
+            // Nether Portal collision -> switch Overworld <-> The Nether after 0.6s inside portal
+            let pbx = self.player.pos.x.floor() as i32;
+            let pby = (self.player.pos.y + 0.5).floor() as i32;
+            let pbz = self.player.pos.z.floor() as i32;
+            if self.world.get_block(pbx, pby, pbz) == NETHER_PORTAL {
+                self.portal_timer += dt;
+                if self.portal_timer >= 0.6 {
+                    self.portal_timer = 0.0;
+                    self.switch_dimension(self.dimension.opposite());
+                }
+            } else {
+                self.portal_timer = 0.0;
+            }
         }
 
         // W52: Bow / Crossbow / Trident hold-to-draw charging, 15% bow FOV zoom & Riptide spin
@@ -699,14 +707,21 @@ impl App {
             self.elytra_firework_boost_ticks = 0;
         }
 
-        // Step Bow & Arrow projectiles + mob hit detection
+        // Step Bow & Arrow projectiles + mob hit detection (offline sandbox only; servers own projectiles)
         #[cfg(feature = "offline-sandbox")]
-        let mob_targets = self.mobs.hit_targets();
+        let mob_targets = if self.net.is_none() {
+            self.mobs.hit_targets()
+        } else {
+            Vec::new()
+        };
         #[cfg(not(feature = "offline-sandbox"))]
         let mob_targets: Vec<(usize, Vec3, f32)> = Vec::new();
-        let (arrow_hits, pearl_landings) =
+        let (arrow_hits, pearl_landings) = if self.net.is_none() {
             self.projectiles
-                .step_with_pearls(dt, &self.world, &self.registry, &mob_targets);
+                .step_with_pearls(dt, &self.world, &self.registry, &mob_targets)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for landing in pearl_landings {
             self.player.pos =
                 SimVec3::new(landing.x as f64, (landing.y + 0.6) as f64, landing.z as f64);
@@ -814,7 +829,14 @@ impl App {
                 } else {
                     tool_tier as u8
                 };
-                let eff_lvl = self.inventory.armor_loadout.efficiency;
+                let eff_lvl = self
+                    .inventory
+                    .hotbar
+                    .get(self.inventory.selected_slot)
+                    .and_then(|s| s.as_ref())
+                    .map(|s| s.enchantment_level("efficiency"))
+                    .filter(|&lvl| lvl > 0)
+                    .unwrap_or(self.inventory.armor_loadout.efficiency);
                 let haste_lvl = if self.haste_level > 0 {
                     self.haste_level
                 } else if self.inventory.has_effect(StatusEffectKind::Haste) {
@@ -833,7 +855,10 @@ impl App {
                         haste_level: haste_lvl,
                         mining_fatigue_level: self.mining_fatigue_level,
                         in_water: underwater,
-                        has_aqua_affinity: false,
+                        has_aqua_affinity: self
+                            .inventory
+                            .protocol_slot_get(5)
+                            .is_some_and(|h| h.enchantment_level("aqua_affinity") > 0),
                         on_ground: self.player.on_ground,
                     },
                 );
@@ -875,7 +900,7 @@ impl App {
                     }
                     if self.mining_elapsed >= dur {
                         self.complete_break_block(hit);
-                        if self.inventory.damage_selected_tool(0.015) {
+                        if self.net.is_none() && self.inventory.damage_selected_tool(0.015) {
                             self.audio.play(SoundEvent::BreakWood);
                             self.particles.spawn_death_puff(Vec3::new(
                                 hit.block[0] as f32 + 0.5,
@@ -1097,21 +1122,6 @@ impl App {
                     self.camera.perspective = self.camera.perspective.cycle();
                     self.set_toast(format!("Camera -> {}", self.camera.perspective.label()));
                 }
-                GamepadAction::ToggleTabList if !in_modal => {
-                    self.touch_tab_toggle = !self.touch_tab_toggle;
-                }
-                GamepadAction::DropItem if !in_modal => {
-                    if let Some(net) = self.net.as_ref() {
-                        net.send_drop_item(false);
-                    }
-                }
-                GamepadAction::SwapOffhand if !in_modal => {
-                    if self.edition_state.edition == rc_proto::ServerEdition::Java {
-                        if let Some(net) = self.net.as_ref() {
-                            net.send_swap_offhand();
-                        }
-                    }
-                }
                 GamepadAction::ToggleSneak if !in_modal => {
                     self.touch.sneak_toggled = !self.touch.sneak_toggled;
                 }
@@ -1178,36 +1188,38 @@ impl App {
             self.player.effects.jump_boost_amp = None;
         }
         while self.tick_accum >= TICK_DT_SECS {
+            let mut p_flags = 0u8;
+            if input.forward > 0.1 {
+                p_flags |= 0x01;
+            }
+            if input.forward < -0.1 {
+                p_flags |= 0x02;
+            }
+            if input.strafe < -0.1 {
+                p_flags |= 0x04;
+            }
+            if input.strafe > 0.1 {
+                p_flags |= 0x08;
+            }
+            if input.jump {
+                p_flags |= 0x10;
+            }
+            if input.sneak {
+                p_flags |= 0x20;
+            }
+            if input.sprint {
+                p_flags |= 0x40;
+            }
+            if p_flags != self.last_vehicle_input_flags
+                || (self.riding_vehicle_id.is_some() && input.sneak)
+            {
+                if let Some(net) = self.net.as_ref() {
+                    net.send_player_input(p_flags);
+                }
+                self.last_vehicle_input_flags = p_flags;
+            }
             if let Some(vid) = self.riding_vehicle_id {
                 // N18 (v187): Vehicle riding & piloting closed loop (Boats/Rafts + Horse jump charge + Shift dismount)
-                let mut v_flags = 0u8;
-                if input.forward > 0.1 {
-                    v_flags |= 0x01;
-                }
-                if input.forward < -0.1 {
-                    v_flags |= 0x02;
-                }
-                if input.strafe < -0.1 {
-                    v_flags |= 0x04;
-                }
-                if input.strafe > 0.1 {
-                    v_flags |= 0x08;
-                }
-                if input.jump {
-                    v_flags |= 0x10;
-                }
-                if input.sneak {
-                    v_flags |= 0x20;
-                }
-                if input.sprint {
-                    v_flags |= 0x40;
-                }
-                if v_flags != self.last_vehicle_input_flags || input.sneak {
-                    if let Some(net) = self.net.as_ref() {
-                        net.send_player_input(v_flags);
-                    }
-                    self.last_vehicle_input_flags = v_flags;
-                }
                 if let Some(ent) = self.entities.get(vid).cloned() {
                     let is_boat_or_raft = matches!(ent.entity_type, 10..=23)
                         || self
@@ -1248,9 +1260,36 @@ impl App {
                         self.riding_vehicle_vel.x *= drag;
                         self.riding_vehicle_vel.z *= drag;
 
-                        let nx = ent.pos[0] + self.riding_vehicle_vel.x;
+                        // P1-F5-04: Separate-axis shore collision sweep (boat half-width ~0.68) prevents clipping into banks.
+                        let boat_hw = 0.68_f64;
+                        let boat_y = (ent.pos[1] + 0.15).floor() as i32;
+                        let is_solid_at = |tx: f64, tz: f64| -> bool {
+                            for sx in [-boat_hw, boat_hw] {
+                                for sz in [-boat_hw, boat_hw] {
+                                    let st = self.world.get_block(
+                                        (tx + sx).floor() as i32,
+                                        boat_y,
+                                        (tz + sz).floor() as i32,
+                                    );
+                                    let pr = self.registry.get(st);
+                                    if pr.solid && !pr.is_water {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        };
+                        let mut nx = ent.pos[0] + self.riding_vehicle_vel.x;
+                        if is_solid_at(nx, ent.pos[2]) {
+                            nx = ent.pos[0];
+                            self.riding_vehicle_vel.x = 0.0;
+                        }
                         let ny = ent.pos[1];
-                        let nz = ent.pos[2] + self.riding_vehicle_vel.z;
+                        let mut nz = ent.pos[2] + self.riding_vehicle_vel.z;
+                        if is_solid_at(nx, nz) {
+                            nz = ent.pos[2];
+                            self.riding_vehicle_vel.z = 0.0;
+                        }
                         self.entities.set_local_vehicle_pos(
                             vid,
                             [nx, ny, nz],
@@ -1295,6 +1334,15 @@ impl App {
                 }
                 self.fall_peak_y = self.player.pos.y;
                 self.was_on_ground = true;
+                self.tick_accum -= TICK_DT_SECS;
+                continue;
+            }
+            let cur_cx = (self.player.pos.x.floor() as i32).div_euclid(16);
+            let cur_cz = (self.player.pos.z.floor() as i32).div_euclid(16);
+            if !self.world.has_chunk_column(cur_cx, cur_cz) {
+                self.player.prev_pos = self.player.pos;
+                self.player.vel.y = 0.0;
+                self.fall_peak_y = self.player.pos.y;
                 self.tick_accum -= TICK_DT_SECS;
                 continue;
             }
@@ -1463,7 +1511,7 @@ impl App {
             }
         }
 
-        if self.player.pos.y < -16.0 {
+        if self.net.is_none() && self.player.pos.y < -16.0 {
             self.respawn();
         }
 
@@ -1484,10 +1532,15 @@ impl App {
             } else {
                 rc_sim::reconciliation::MovementPosture::Walk
             };
-            let clamped = rc_sim::reconciliation::clamp_step_for_server(
+            let allow_vertical_impulse = self.player.effects.jump_boost_amp.is_some()
+                || self.player.effects.levitation_amp.is_some()
+                || self.player.vel.y > 0.45
+                || self.elytra_gliding;
+            let clamped = rc_sim::reconciliation::clamp_step_for_server_with_impulse(
                 delta,
                 posture,
                 self.player.on_ground,
+                allow_vertical_impulse,
             );
             self.player.pos = SimVec3::new(
                 self.player.prev_pos.x + clamped.x,
@@ -1499,12 +1552,14 @@ impl App {
         self.reconciliation.decay_visual_offset(dt as f64);
         let alpha = self.tick_accum / TICK_DT_SECS;
         let eye = self.player.render_eye_pos(alpha);
-        let is_swimming = self.is_eye_underwater() && sprinting && forward > 0.0;
+        let interp_y = self.player.prev_pos.y + (self.player.pos.y - self.player.prev_pos.y) * alpha;
+        let is_swimming =
+            self.player.swimming || (self.is_eye_underwater() && sprinting && forward > 0.0);
         let eye_y = if is_swimming {
-            // 1.13 Update Aquatic: 1-block horizontal swimming eye height
-            self.player.pos.y + 0.62
+            // 1.13 Update Aquatic: 1-block horizontal swimming eye height (0.40) with partial_tick lerp
+            interp_y + rc_sim::PLAYER_SWIM_EYE_HEIGHT
         } else if self.settings.video.instant_sneak {
-            self.player.pos.y
+            interp_y
                 + if self.player.sneaking {
                     rc_sim::PLAYER_SNEAK_EYE_HEIGHT
                 } else {

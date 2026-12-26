@@ -154,11 +154,23 @@ impl VanillaClientConn {
             crate::chunk::decode_chunk_sections_779(&body[c..c + data_len], section_count)?;
         c += data_len;
         let block_entities = parse_chunk_block_entities(body, &mut c, chunk_x, chunk_z);
+        let light = if c < body.len() {
+            let mut c779 = c;
+            crate::light_packet::LightData::decode_779(body, &mut c779)
+                .inspect(|_| {
+                    c = c779;
+                })
+                .or_else(|_| Self::parse_light_data_tail(body, &mut c))
+                .ok()
+        } else {
+            None
+        };
         Ok(DecodedChunk {
             chunk_x,
             chunk_z,
             sections,
             block_entities,
+            light,
         })
     }
 
@@ -204,11 +216,17 @@ impl VanillaClientConn {
         let sections = decode_chunk_sections(&body[c..c + data_len], section_count)?;
         c += data_len;
         let block_entities = parse_chunk_block_entities(body, &mut c, chunk_x, chunk_z);
+        let light = if c < body.len() {
+            Self::parse_light_data_tail(body, &mut c).ok()
+        } else {
+            None
+        };
         Ok(DecodedChunk {
             chunk_x,
             chunk_z,
             sections,
             block_entities,
+            light,
         })
     }
 
@@ -279,8 +297,9 @@ impl VanillaClientConn {
                 Ok(None)
             }
             0x32 => {
-                // light_update (26.4.1 / Protocol 779): chunk_x, chunk_z, LightData
-                let pkt = crate::light_packet::UpdateLightPacket::decode(body)?;
+                // light_update (26.4.1 / Protocol 779): chunk_x, chunk_z, LightData (byte-array BitSet)
+                let pkt = crate::light_packet::UpdateLightPacket::decode_779(body)
+                    .or_else(|_| crate::light_packet::UpdateLightPacket::decode(body))?;
                 let sky_mask = pkt.light.sky_y_mask.low_u64();
                 let block_mask = pkt.light.block_y_mask.low_u64();
                 Ok(Some(WorldEvent::ChunkLightUpdate {
@@ -292,6 +311,8 @@ impl VanillaClientConn {
                 }))
             }
             0x06 => Self::parse_play_event(0x06, body), // block_destruction
+            0x07 => Self::parse_play_event(0x07, body), // block_entity_data
+            0x08 => Self::parse_play_event(0x08, body), // block_event
             0x27 => {
                 // forget_level_chunk (26.4.1): chunk_z (i32), chunk_x (i32)
                 let chunk_z = read_i32_be(body, &mut c)?;
@@ -325,25 +346,57 @@ impl VanillaClientConn {
                 // Empty clockUpdates is a gameTime-only heartbeat; never overwrite the active WorldClock time_of_day.
                 Ok(None)
             }
-            0x52 => {
-                // resource_pack_pop (1B `0x00` or 17B `0x01 + UUID`) or SetPassengers (0x52)
-                if (body.len() == 1 && body[0] == 0) || (body.len() == 17 && body[0] == 1) {
-                    Self::parse_play_event(0x49, body)
-                } else {
-                    Ok(Some(Self::parse_set_passengers_packet(body)?))
-                }
+            0x2D => {
+                // initialize_border (26.4.1 official)
+                Self::parse_play_event(0x25, body)
             }
-            0x6D => {
-                // N32 (v201): SoundEntity (26.4.1 official)
+            0x30 => {
+                // level_event (26.4.1 official)
+                Self::parse_play_event(0x29, body)
+            }
+            0x31 => {
+                // level_particles (26.4.1 official)
+                Self::parse_play_event(0x2A, body)
+            }
+            0x35 => {
+                // map_item_data (26.4.1 official)
+                Self::parse_play_event(0x2D, body)
+            }
+            0x52 => {
+                // resource_pack_pop (26.4.1 official)
+                Self::parse_play_event(0x48, body)
+            }
+            0x57 => {
+                // section_blocks_update (26.4.1 official): multi-block change
+                Self::parse_play_event(0x4D, body)
+            }
+            0x5B => {
+                // set_border_center (26.4.1 official)
+                Self::parse_play_event(0x52, body)
+            }
+            0x5C => {
+                // set_border_lerp_size (26.4.1 official)
+                Self::parse_play_event(0x53, body)
+            }
+            0x5D => {
+                // set_border_size (26.4.1 official)
+                Self::parse_play_event(0x51, body)
+            }
+            0x77 => {
+                // sound_entity (26.4.1 official)
                 Self::parse_play_event(0x6F, body)
             }
-            0x83 => {
+            0x78 => {
+                // sound (26.4.1 official)
+                Self::parse_play_event(0x6E, body)
+            }
+            0x7A => {
+                // stop_sound (26.4.1 official)
+                Self::parse_play_event(0x71, body)
+            }
+            0x8D => {
                 // server_links (26.4.1 official)
                 Self::parse_play_event(0x7D, body)
-            }
-            0x85 => {
-                // transfer (26.4.1 official)
-                Self::parse_play_event(0x7A, body)
             }
             _ => Ok(None),
         }
@@ -509,7 +562,7 @@ impl VanillaClientConn {
                         let x = read_b(body, &mut c)?;
                         let z = read_b(body, &mut c)?;
                         let len = read_varint(body, &mut c)?.max(0) as usize;
-                        let end = (c + len).min(body.len());
+                        let end = c.saturating_add(len).min(body.len());
                         let bytes = body[c..end].to_vec();
                         (w, h, x, z, bytes)
                     } else {
@@ -803,18 +856,23 @@ fn parse_sign_text_face_compound(
                 *c += 1;
                 let count = i32::from_be_bytes([buf[*c], buf[*c + 1], buf[*c + 2], buf[*c + 3]]);
                 *c += 4;
-                let n = count.max(0) as usize;
+                // Cap sign message list entries to prevent DoS amplification on malformed NBT.
+                let n = (count.max(0) as usize).min(64);
                 #[allow(clippy::needless_range_loop)]
                 for i in 0..n {
+                    if i >= 4 {
+                        crate::nbt::skip_nbt_payload(buf, c, elem_tag, 2)?;
+                        continue;
+                    }
                     let line = match elem_tag {
                         8 => extract_sign_line_from_str(&read_nbt_utf8(buf, c)?),
                         10 => {
-                            // 1.21.5+ NBT compound TextComponent inside messages list
+                            // 1.21.5+ NBT compound TextComponent inside messages list (bounded to 4 lines)
                             let start = *c;
-                            // Reconstruct a single TAG_Compound prefix via slice helper
-                            let mut tmp = Vec::with_capacity(buf.len().saturating_sub(start) + 1);
+                            let remain = buf.len().saturating_sub(start).min(16_384);
+                            let mut tmp = Vec::with_capacity(remain + 1);
                             tmp.push(10u8);
-                            tmp.extend_from_slice(&buf[start..]);
+                            tmp.extend_from_slice(&buf[start..start + remain]);
                             let mut tc = 0usize;
                             if let Ok(s) =
                                 crate::text_component::read_nbt_text_component(&tmp, &mut tc)
@@ -831,9 +889,7 @@ fn parse_sign_text_face_compound(
                             String::new()
                         }
                     };
-                    if i < 4 {
-                        face.lines[i] = line;
-                    }
+                    face.lines[i] = line;
                 }
             }
             (_, other) => {
@@ -1002,6 +1058,19 @@ fn parse_campfire_items_list(buf: &[u8], c: &mut usize) -> Result<[Option<String
 }
 
 fn parse_spawner_entity_compound(buf: &[u8], c: &mut usize) -> Result<Option<String>, ProtoError> {
+    parse_spawner_entity_compound_depth(buf, c, 0)
+}
+
+fn parse_spawner_entity_compound_depth(
+    buf: &[u8],
+    c: &mut usize,
+    depth: u8,
+) -> Result<Option<String>, ProtoError> {
+    if depth > 24 {
+        return Err(ProtoError::Io(
+            "spawner entity NBT recursion depth exceeded".to_owned(),
+        ));
+    }
     let mut found = None;
     loop {
         if *c >= buf.len() {
@@ -1015,13 +1084,13 @@ fn parse_spawner_entity_compound(buf: &[u8], c: &mut usize) -> Result<Option<Str
         let key = read_nbt_utf8(buf, c)?;
         match (key.as_str(), tag) {
             ("entity", 10) => {
-                found = parse_spawner_entity_compound(buf, c)?;
+                found = parse_spawner_entity_compound_depth(buf, c, depth + 1)?;
             }
             ("id", 8) => {
                 found = Some(read_nbt_utf8(buf, c)?);
             }
             (_, other) => {
-                crate::nbt::skip_nbt_payload(buf, c, other, 2)?;
+                crate::nbt::skip_nbt_payload(buf, c, other, depth.saturating_add(2))?;
             }
         }
     }

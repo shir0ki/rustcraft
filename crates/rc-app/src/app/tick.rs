@@ -118,6 +118,9 @@ impl App {
             }
             let mut registry = registry;
             self.item_model_atlas = atlas.metadata_snapshot();
+            self.grass_colormap = atlas.env_textures.grass_biome_colormap();
+            self.foliage_colormap = atlas.env_textures.foliage_biome_colormap();
+            self.dry_foliage_colormap = atlas.env_textures.dry_foliage_biome_colormap();
             registry.bind_vanilla_tiles(|k| atlas.tile_index.get(k).copied());
             self.inventory.bind_atlas(&atlas, &registry);
             self.ranged_tiles = atlas.ranged_weapon_tiles();
@@ -496,6 +499,31 @@ impl App {
                 self.local_server = None;
                 self.pending_local_connect = None;
                 if self.screen == ScreenState::ConnectingLocalServer {
+                    if err.contains("FAILED TO BIND TO PORT")
+                        && self.local_server_bind_retries < 3
+                    {
+                        if let Some(cfg) = self.pending_local_world_cfg.clone() {
+                            self.local_server_bind_retries += 1;
+                            let attempt = self.local_server_bind_retries;
+                            log::warn!(
+                                "[local-server] port conflict detected; retrying on a fresh ephemeral port (attempt {attempt}/3)"
+                            );
+                            if let Ok((new_srv, report)) =
+                                local_server::LocalJavaServer::start_world_with_view_distance(
+                                    &self.assets_root,
+                                    &cfg,
+                                    self.settings.video.render_distance as u32,
+                                )
+                            {
+                                let host = new_srv.host.clone();
+                                let port = new_srv.port;
+                                self.integrity_report = report;
+                                self.local_server = Some(new_srv);
+                                self.pending_local_connect = Some((host, port, Instant::now()));
+                                return;
+                            }
+                        }
+                    }
                     if let Some(cfg) = self.pending_local_world_cfg.take() {
                         log::warn!(
                             "[local-server] Java server exited early; seamlessly falling back to built-in Rust voxel world"
@@ -581,14 +609,12 @@ impl App {
     /// `RegistryData` biome table + `BiomeColormap` (`Grass`, `Foliage`, `DryFoliage`) and current
     /// `biome_blend` setting for seamless per-vertex cross-chunk biome blending in `rc-mesh`.
     pub(crate) fn rebuild_biome_tint_palette(&mut self) {
-        use rc_data::colormap::{
-            BiomeColormap, ColormapKind, is_swamp_biome_id, srgb_u32_to_linear,
-        };
+        use rc_data::colormap::{is_swamp_biome_id, srgb_u32_to_linear};
         use rc_world::{BiomeTintEntry, BiomeTintPalette};
 
-        let grass_cm = BiomeColormap::analytic_fallback(ColormapKind::Grass);
-        let foliage_cm = BiomeColormap::analytic_fallback(ColormapKind::Foliage);
-        let dry_cm = BiomeColormap::analytic_fallback(ColormapKind::DryFoliage);
+        let grass_cm = &self.grass_colormap;
+        let foliage_cm = &self.foliage_colormap;
+        let dry_cm = &self.dry_foliage_colormap;
         let default_water = [0.050, 0.181, 0.776];
 
         let max_from_list = self
@@ -603,15 +629,20 @@ impl App {
         let mut entries = Vec::with_capacity(count);
         for bid in 0..count {
             let entry = if let Some(be) = self.registry_store.biome_by_network_id(bid as i32) {
-                let downfall = if be.has_precipitation { 0.4 } else { 0.0 };
+                let downfall = if be.has_precipitation {
+                    be.downfall
+                } else {
+                    0.0
+                };
                 let grass = be.grass_color.unwrap_or_else(|| {
                     grass_cm.sample_biome_linear(&be.id, be.temperature, downfall, 0, 0)
                 });
                 let foliage = be.foliage_color.unwrap_or_else(|| {
                     foliage_cm.sample_biome_linear(&be.id, be.temperature, downfall, 0, 0)
                 });
-                let dry_foliage =
-                    dry_cm.sample_biome_linear(&be.id, be.temperature, downfall, 0, 0);
+                let dry_foliage = be.dry_foliage_color.unwrap_or_else(|| {
+                    dry_cm.sample_biome_linear(&be.id, be.temperature, downfall, 0, 0)
+                });
                 BiomeTintEntry {
                     grass_rgb: grass,
                     foliage_rgb: foliage,
@@ -701,22 +732,19 @@ impl App {
         &self,
         pos: SectionPos,
     ) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
-        use rc_data::colormap::{BiomeColormap, ColormapKind};
-        use std::sync::OnceLock;
-
-        static GRASS_CM: OnceLock<BiomeColormap> = OnceLock::new();
-        static FOLIAGE_CM: OnceLock<BiomeColormap> = OnceLock::new();
-        let grass_cm =
-            GRASS_CM.get_or_init(|| BiomeColormap::analytic_fallback(ColormapKind::Grass));
-        let foliage_cm =
-            FOLIAGE_CM.get_or_init(|| BiomeColormap::analytic_fallback(ColormapKind::Foliage));
+        let grass_cm = &self.grass_colormap;
+        let foliage_cm = &self.foliage_colormap;
 
         let &bid = self.section_biomes.get(&pos)?;
         let wx = pos.x * 16 + 8;
         let wz = pos.z * 16 + 8;
         let default_water = [0.050, 0.181, 0.776];
         if let Some(entry) = self.registry_store.biome_by_network_id(bid as i32) {
-            let downfall = if entry.has_precipitation { 0.4 } else { 0.0 };
+            let downfall = if entry.has_precipitation {
+                entry.downfall
+            } else {
+                0.0
+            };
             let grass = entry.grass_color.unwrap_or_else(|| {
                 grass_cm.sample_biome_linear(&entry.id, entry.temperature, downfall, wx, wz)
             });
@@ -1000,26 +1028,6 @@ impl App {
         self.eye_underwater_submersion() >= 0.5
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn jump_time_of_day(&mut self) {
-        let stops = [0.72_f32, 1.48, 0.08, 4.71];
-        let next = stops
-            .iter()
-            .find(|&&a| a > self.sun_angle + 0.25)
-            .copied()
-            .unwrap_or(stops[0]);
-        self.sun_angle = next;
-        let label = if next < 0.25 {
-            "Sunset"
-        } else if next < 1.0 {
-            "Morning"
-        } else if next < 2.0 {
-            "Noon"
-        } else {
-            "Night"
-        };
-        self.set_toast(format!("Time -> {label}"));
-    }
 
     /// N34/N35 (v203-v204): Resolve the player's current biome resource ID (`minecraft:...`).
     pub(crate) fn current_biome_id(&self) -> String {

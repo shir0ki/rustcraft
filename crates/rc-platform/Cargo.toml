@@ -1,0 +1,24 @@
+[package]
+name = "rc-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+offline-sandbox = []
+
+[dependencies]
+log = "0.4"
+png = "0.17"
+rc-assets = { path = "../rc-assets" }
+rc-auth = { path = "../rc-auth" }
+rc-config = { path = "../rc-config" }
+rc-data = { path = "../rc-data" }
+rc-mesh = { path = "../rc-mesh" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }
+winit = "0.30"
+zip = { version = "2", default-features = false, features = ["deflate"] }

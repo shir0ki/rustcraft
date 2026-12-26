@@ -440,3 +440,67 @@ fn step_height_0_6_climbs_half_slab_and_blocks_taller_ledges() {
         p_full.pos
     );
 }
+
+#[test]
+fn p0_f5_01_powder_snow_without_leather_boots_does_not_explode_velocity() {
+    const POWDER_JSON: &str = r#"{
+        "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+        "minecraft:powder_snow": { "states": [{ "id": 1, "default": true }] }
+    }"#;
+    let reg = BlockRegistry::from_vanilla_blocks_json(POWDER_JSON, |_| Some(1))
+        .expect("parse powder_snow blocks.json");
+    let snow_id = BlockStateId(1);
+    let mut world = World::new();
+    for y in 0..8 {
+        world.set_block(0, y, 0, snow_id);
+    }
+    let mut player = PlayerState::spawn_at(Vec3::new(0.5, 5.0, 0.5));
+    player.vel.y = -0.2;
+    let input = MoveInput {
+        wearing_leather_boots: false,
+        ..Default::default()
+    };
+    for _ in 0..20 {
+        player.tick(&world, &reg, input);
+        assert!(
+            player.vel.y.abs() < 2.0,
+            "powder snow velocity must remain bounded, got {}",
+            player.vel.y
+        );
+    }
+}
+
+#[test]
+fn p0_f5_02_clamp_step_with_impulse_preserves_bounce_and_knockback() {
+    let bounce = Vec3::new(0.0, 1.8, 0.0);
+    let clamped_normal =
+        rc_sim::reconciliation::clamp_step_for_server(bounce, rc_sim::reconciliation::MovementPosture::Walk, false);
+    assert!((clamped_normal.y - 0.62).abs() < 1e-6);
+
+    let clamped_impulse = rc_sim::reconciliation::clamp_step_for_server_with_impulse(
+        bounce,
+        rc_sim::reconciliation::MovementPosture::Walk,
+        false,
+        true,
+    );
+    assert!((clamped_impulse.y - 1.8).abs() < 1e-6);
+}
+
+#[test]
+fn p1_f5_02_remote_entity_track_snap_to_prevents_pullback() {
+    let mut track = rc_sim::RemoteEntityTrack::new([0.0, 64.0, 0.0], 0.0, 0.0, 0.0);
+    track.push_server_update([2.0, 64.0, 0.0], 0.0, 0.0, None);
+    track.snap_to([5.0, 64.0, 1.0], 90.0);
+    let tf = track.advance(0.016);
+    assert!((tf.pos[0] - 5.0).abs() < 1e-6);
+    assert!((tf.pos[2] - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn p1_f6_04_high_speed_entity_tuning_does_not_snap_at_10_blocks() {
+    let mut track = rc_sim::RemoteEntityTrack::with_tuning([0.0, 64.0, 0.0], 0.0, 0.0, 0.0, 0.08, 24.0);
+    track.push_server_update([10.0, 64.0, 0.0], 0.0, 0.0, None);
+    let tf = track.advance(0.04);
+    assert!(!tf.snapped, "fast projectile moving 10 blocks should interpolate, not snap");
+    assert!(tf.pos[0] > 1.0 && tf.pos[0] < 9.5, "expected smooth mid-flight pos, got {}", tf.pos[0]);
+}

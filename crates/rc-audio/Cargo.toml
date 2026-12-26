@@ -1,0 +1,15 @@
+[package]
+name = "rc-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+log = "0.4"
+rc-assets = { path = "../rc-assets" }
+rc-config = { path = "../rc-config" }
+rc-data = { path = "../rc-data" }
+rc-world = { path = "../rc-world" }
+rodio = { version = "0.20", default-features = false, features = ["vorbis", "wav"] }

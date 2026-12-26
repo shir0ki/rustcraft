@@ -1364,11 +1364,12 @@ fn read_nbt_hover_event(
         match (key.as_str(), child_tag) {
             ("action", 8) => action = Some(nbt_read_string(buf, cursor)?),
             ("value" | "contents", 8..=10) => {
-                if action.as_deref() == Some("show_text") || child_tag == 8 {
+                if action.as_deref() == Some("show_text") || child_tag == 8 || child_tag == 9 {
                     let comp = read_nbt_component_payload(buf, cursor, child_tag, depth + 1)?;
                     text_val = Some(component_to_plain(&comp));
                 } else if child_tag == 10 {
-                    // Nested contents compound for show_item / show_entity or show_text
+                    // Order-independent nested contents compound (handles show_text/show_item/show_entity
+                    // even when "value" precedes "action" in the parent NBT compound)
                     let start = *cursor;
                     let mut sub_id: Option<String> = None;
                     let mut sub_type: Option<String> = None;
@@ -1376,6 +1377,7 @@ fn read_nbt_hover_event(
                     let mut sub_name: Option<String> = None;
                     let mut sub_uuid: Option<String> = None;
                     let mut sub_text: Option<String> = None;
+                    let mut saw_text_comp_key = false;
                     loop {
                         if *cursor >= buf.len() {
                             return Err("unterminated NBT hover contents".to_owned());
@@ -1387,7 +1389,14 @@ fn read_nbt_hover_event(
                         }
                         let sk = nbt_read_string(buf, cursor)?;
                         match (sk.as_str(), st) {
-                            ("text", 8) => sub_text = Some(nbt_read_string(buf, cursor)?),
+                            ("text", 8) => {
+                                saw_text_comp_key = true;
+                                sub_text = Some(nbt_read_string(buf, cursor)?);
+                            }
+                            ("translate" | "extra" | "with", _) => {
+                                saw_text_comp_key = true;
+                                skip_nbt_tag(buf, cursor, st, depth + 2)?;
+                            }
                             ("id", 8) => sub_id = Some(nbt_read_string(buf, cursor)?),
                             ("type", 8) => sub_type = Some(nbt_read_string(buf, cursor)?),
                             ("count", 3) => sub_count = Some(nbt_read_i32(buf, cursor)?),
@@ -1396,11 +1405,38 @@ fn read_nbt_hover_event(
                                 sub_name = Some(component_to_plain(&c));
                             }
                             ("uuid", 8) => sub_uuid = Some(nbt_read_string(buf, cursor)?),
+                            ("uuid", 11) => {
+                                // Protocol 779 TAG_Int_Array[4] UUID
+                                let len = nbt_read_i32(buf, cursor)?;
+                                if len == 4 {
+                                    let a = nbt_read_i32(buf, cursor)? as u32;
+                                    let b = nbt_read_i32(buf, cursor)? as u32;
+                                    let c_w = nbt_read_i32(buf, cursor)? as u32;
+                                    let d = nbt_read_i32(buf, cursor)? as u32;
+                                    sub_uuid = Some(format!(
+                                        "{a:08x}-{:04x}-{:04x}-{:04x}-{:04x}{d:08x}",
+                                        (b >> 16) & 0xFFFF,
+                                        b & 0xFFFF,
+                                        (c_w >> 16) & 0xFFFF,
+                                        c_w & 0xFFFF,
+                                    ));
+                                } else {
+                                    for _ in 0..len.clamp(0, 64) {
+                                        let _ = nbt_read_i32(buf, cursor)?;
+                                    }
+                                }
+                            }
                             _ => skip_nbt_tag(buf, cursor, st, depth + 2)?,
                         }
                     }
-                    let _ = start;
-                    if sub_text.is_some() {
+                    if saw_text_comp_key {
+                        let mut re_cur = start;
+                        if let Ok(comp) =
+                            read_nbt_component_payload(buf, &mut re_cur, 10, depth + 1)
+                        {
+                            text_val = Some(component_to_plain(&comp));
+                        }
+                    } else if sub_text.is_some() {
                         text_val = sub_text;
                     }
                     if sub_id.is_some() {

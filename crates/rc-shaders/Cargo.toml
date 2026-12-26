@@ -1,0 +1,16 @@
+[package]
+name = "rc-shaders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+log = "0.4"
+rc-config = { path = "../rc-config" }
+rc-data = { path = "../rc-data" }
+rc-shader-compat = { path = "../rc-shader-compat" }
+
+[dev-dependencies]
+naga = { version = "24", default-features = false, features = ["wgsl-in"] }

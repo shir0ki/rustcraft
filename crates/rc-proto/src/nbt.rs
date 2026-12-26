@@ -101,12 +101,15 @@ pub(crate) fn parse_biome_nbt_compound(
             if *cursor + 4 > buf.len() {
                 return Err(ProtoError::UnexpectedEof);
             }
-            atmo.temperature = f32::from_be_bytes([
+            let temp = f32::from_be_bytes([
                 buf[*cursor],
                 buf[*cursor + 1],
                 buf[*cursor + 2],
                 buf[*cursor + 3],
             ]);
+            if temp.is_finite() {
+                atmo.temperature = temp.clamp(-2.0, 4.0);
+            }
             *cursor += 4;
         } else if (key == "effects" || key == "attributes") && child_tag == 10 {
             loop {

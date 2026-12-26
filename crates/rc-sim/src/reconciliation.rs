@@ -436,6 +436,17 @@ impl ReconciliationState {
 /// Clamp a proposed per-tick position delta so outgoing movement stays within Vanilla Java
 /// `ServerGamePacketListenerImpl` anti-cheat limits and avoids `moved wrongly!` kicks.
 pub fn clamp_step_for_server(delta: Vec3, posture: MovementPosture, on_ground: bool) -> Vec3 {
+    clamp_step_for_server_with_impulse(delta, posture, on_ground, false)
+}
+
+/// Variant of [`clamp_step_for_server`] that preserves legitimate upward impulses
+/// (slime/bed bounces, bubble columns, Jump Boost / Levitation, server `EntityVelocity` knockback).
+pub fn clamp_step_for_server_with_impulse(
+    delta: Vec3,
+    posture: MovementPosture,
+    on_ground: bool,
+    allow_vertical_impulse: bool,
+) -> Vec3 {
     let max_horiz = match posture {
         MovementPosture::Sneak => VANILLA_WALK_SPEED_PER_TICK * VANILLA_SNEAK_MULT * 1.35,
         MovementPosture::Walk => VANILLA_WALK_SPEED_PER_TICK * 1.35,
@@ -452,10 +463,14 @@ pub fn clamp_step_for_server(delta: Vec3, posture: MovementPosture, on_ground: b
         dx *= scale;
         dz *= scale;
     }
-    let max_up = match posture {
-        MovementPosture::Elytra => VANILLA_ELYTRA_MAX_PER_TICK,
-        MovementPosture::Swim => 0.30,
-        _ => 0.62, // covers jump impulse (0.42) + 0.6 slab step-up edge
+    let max_up = if allow_vertical_impulse {
+        3.92
+    } else {
+        match posture {
+            MovementPosture::Elytra => VANILLA_ELYTRA_MAX_PER_TICK,
+            MovementPosture::Swim => 0.30,
+            _ => 0.62, // covers jump impulse (0.42) + 0.6 slab step-up edge
+        }
     };
     let max_down = match posture {
         MovementPosture::Elytra => VANILLA_ELYTRA_MAX_PER_TICK,

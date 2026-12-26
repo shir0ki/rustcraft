@@ -140,6 +140,8 @@ pub struct DecodedChunk {
     pub chunk_z: i32,
     pub sections: Vec<DecodedSection>,
     pub block_entities: Vec<DecodedBlockEntity>,
+    /// Inline sky/block light data trailing `LevelChunkWithLight` when present.
+    pub light: Option<crate::light_packet::LightData>,
 }
 
 #[inline]
@@ -419,7 +421,7 @@ pub fn decode_block_paletted_container_779(
         let single_id = read_varint(buf, cursor)? as u32;
         return Ok(vec![single_id; SECTION_VOLUME]);
     }
-    if bpe > 64 {
+    if bpe > 24 {
         return Err(ProtoError::Io(format!("invalid block bpe: {bpe}")));
     }
     let palette = if bpe <= 8 {
@@ -490,7 +492,7 @@ fn decode_biome_paletted_container_779_grid(
             Some([biome_id.min(u16::MAX as u32) as u16; 64]),
         ));
     }
-    if bpe > 64 {
+    if bpe > 16 {
         return Err(ProtoError::Io(format!("invalid biome bpe: {bpe}")));
     }
     let mut palette = Vec::new();

@@ -1,0 +1,22 @@
+[package]
+name = "rc-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = ["dev-offline", "realms"]
+dev-offline = []
+release-strict = []
+bedrock-experimental = ["rc-proto/bedrock-experimental"]
+realms = ["rc-auth/realms"]
+
+[dependencies]
+log = "0.4"
+png = "0.17"
+rc-auth = { path = "../rc-auth" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

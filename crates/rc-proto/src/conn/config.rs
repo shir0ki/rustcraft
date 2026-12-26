@@ -8,7 +8,7 @@ use crate::crypto::{
 };
 use crate::nbt::read_uuid;
 use crate::text_component::decode_text_component_lossy;
-use crate::{ProtoError, WorldEvent, read_string, read_varint, write_string, write_varint};
+use crate::{ProtoError, WorldEvent, read_string, read_varint, write_varint};
 
 use super::handshake::extract_login_disconnect_text;
 use super::{ConnState, VanillaClientConn};
@@ -131,26 +131,26 @@ impl VanillaClientConn {
             )));
         }
         for _ in 0..(registry_count as usize) {
-            let _registry_id = read_string(body, &mut c, 256)?;
+            let registry_id = read_string(body, &mut c, 256)?;
             let tag_count = read_varint(body, &mut c)?;
             if !(0..=65_536).contains(&tag_count) {
-                break;
+                return Err(ProtoError::Io(format!(
+                    "invalid UpdateTags tag_count for {registry_id}: {tag_count}"
+                )));
             }
             for _ in 0..(tag_count as usize) {
                 let tag_name = read_string(body, &mut c, 256)?;
                 let id_count = read_varint(body, &mut c)?;
                 if !(0..=65_536).contains(&id_count) {
-                    break;
+                    return Err(ProtoError::Io(format!(
+                        "invalid UpdateTags id_count for {registry_id}/{tag_name}: {id_count}"
+                    )));
                 }
                 let mut ids = Vec::with_capacity((id_count as usize).min(4096));
                 for _ in 0..(id_count as usize) {
-                    if let Ok(id) = read_varint(body, &mut c) {
-                        ids.push(id);
-                    } else {
-                        break;
-                    }
+                    ids.push(read_varint(body, &mut c)?);
                 }
-                store.register_tag(tag_name, ids);
+                store.register_tag_in_registry(registry_id.clone(), tag_name, ids);
             }
         }
         Ok(())
@@ -158,17 +158,7 @@ impl VanillaClientConn {
     /// Send `ClientInformation` (`0x00` in Configuration state) so real vanilla servers
     /// know our view distance, locale, and skin layers.
     pub(super) async fn send_config_client_info(&mut self) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(32);
-        write_varint(&mut pkt, 0x00);
-        write_string(&mut pkt, "en_us");
-        pkt.push(10); // view_distance = 10 chunks
-        write_varint(&mut pkt, 0); // chat_mode = enabled
-        pkt.push(1); // chat_colors = true
-        pkt.push(0x7F); // displayed_skin_parts = all
-        write_varint(&mut pkt, 1); // main_hand = right
-        pkt.push(0); // enable_text_filtering = false
-        pkt.push(1); // allow_server_listings = true
-        write_varint(&mut pkt, 0); // particle_status = all (1.21.2+)
+        let pkt = crate::encode_client_information(&crate::ClientInfoSettings::default());
         self.send_raw(&pkt).await
     }
 
@@ -202,7 +192,10 @@ impl VanillaClientConn {
                             }
                             let verify_token = &body[c..vt_end];
                             c = vt_end;
-                            let should_auth = c >= body.len() || body[c] != 0;
+                            if c >= body.len() {
+                                return Err(ProtoError::UnexpectedEof);
+                            }
+                            let should_auth = body[c] != 0;
 
                             let shared_secret = generate_shared_secret()?;
                             let server_hash = mojang_server_hash(&server_id, &shared_secret, public_key);
@@ -217,7 +210,15 @@ impl VanillaClientConn {
                                                 .to_owned(),
                                         )
                                     })?;
-                                session.join_sessionserver(&server_hash).map_err(|e| {
+                                let hash_owned = server_hash.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    session.join_sessionserver(&hash_owned)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    ProtoError::Io(format!("Mojang sessionserver join task failed: {e}"))
+                                })?
+                                .map_err(|e| {
                                     ProtoError::Io(format!("Mojang sessionserver join failed: {e}"))
                                 })?;
                             }
@@ -238,29 +239,19 @@ impl VanillaClientConn {
                             self.cipher_rx = Some(Aes128Cfb8::new(shared_secret));
                         }
                         0x02 => {
-                            // Login Finished -> acknowledge (uncompressed on 26.4.1 if compression was deferred),
-                            // then activate deferred compression and enter Configuration state.
+                            // Login Finished -> acknowledge and enter Configuration state.
                             self.send_raw(&[0x03]).await?;
-                            if let Some(th) = self.pending_compression_threshold.take() {
-                                self.compression_threshold = Some(th);
-                            }
                             self.state = ConnState::Configuration;
                             // Immediately send ClientInformation as expected by modern vanilla servers.
                             self.send_config_client_info().await?;
                         }
                         0x03 => {
                             let threshold = read_varint(&body, &mut c)?;
-                            let parsed = if threshold >= 0 {
+                            self.compression_threshold = if threshold >= 0 {
                                 Some(threshold as usize)
                             } else {
                                 None
                             };
-                            if self.protocol_version >= 779 {
-                                // Java 26.4.1 (protocol 779) defers activating compression until Configuration state.
-                                self.pending_compression_threshold = parsed;
-                            } else {
-                                self.compression_threshold = parsed;
-                            }
                         }
                         0x04 => {
                             // Login Plugin Request: message_id (VarInt), channel (Identifier), data (remaining)
@@ -271,6 +262,25 @@ impl VanillaClientConn {
                             write_varint(&mut resp, message_id);
                             resp.push(0); // understood = false
                             self.send_raw(&resp).await?;
+                        }
+                        0x05 => {
+                            // Login CookieRequest (1.20.5+ / 26.4.1): key (Identifier) -> Login CookieResponse (0x04 C2S)
+                            if let Ok(key) = read_string(&body, &mut c, 256) {
+                                let stored = self.registry.get_cookie(&key).map(|v| v.to_vec());
+                                let extra = stored.as_ref().map(|p| p.len() + 5).unwrap_or(1);
+                                let mut resp = Vec::with_capacity(key.len() + extra + 6);
+                                write_varint(&mut resp, 0x04);
+                                crate::write_string(&mut resp, &key);
+                                match stored.as_deref() {
+                                    Some(bytes) if bytes.len() <= crate::play_send::MAX_COOKIE_PAYLOAD_BYTES => {
+                                        resp.push(1);
+                                        write_varint(&mut resp, bytes.len() as i32);
+                                        resp.extend_from_slice(bytes);
+                                    }
+                                    _ => resp.push(0),
+                                }
+                                self.send_raw(&resp).await?;
+                            }
                         }
                         0x06 => {
                             // Java 26.4+ `minecraft:apply_options` -> acknowledge with `options_applied` (0x05)
@@ -368,14 +378,18 @@ impl VanillaClientConn {
                                 };
                                 let url_valid = (url.starts_with("https://") || url.starts_with("http://"))
                                     && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace());
-                                // Always acknowledge ACCEPTED (3) first. For invalid/empty URLs reply with
-                                // INVALID_URL (5) / FAILED_DOWNLOAD (2) instead of falsely claiming success.
+                                let hash_valid = hash.is_empty()
+                                    || (hash.len() == 40
+                                        && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+                                // Always acknowledge ACCEPTED (3) first. For invalid/empty URLs or malformed SHA-1
+                                // reply with INVALID_URL (5) / FAILED_DOWNLOAD (2) instead of falsely claiming success.
                                 // For valid URLs, queue the pack for real download & SHA-1 check in Play phase
-                                // while sending terminal status (0) so servers blocking FinishConfiguration don't stall.
-                                let terminal_status = if url.is_empty() {
-                                    2i32 // FAILED_DOWNLOAD
-                                } else if !url_valid {
-                                    5i32 // INVALID_URL
+                                // while reporting Accepted(3) -> Downloaded(4) -> SuccessfullyLoaded(0) so servers
+                                // blocking FinishConfiguration do not stall.
+                                let statuses: &[i32] = if url.is_empty() {
+                                    &[3, 2] // ACCEPTED, FAILED_DOWNLOAD
+                                } else if !url_valid || !hash_valid {
+                                    &[3, 5] // ACCEPTED, INVALID_URL
                                 } else {
                                     self.config_resource_packs.push(WorldEvent::ResourcePackPush {
                                         uuid,
@@ -384,9 +398,9 @@ impl VanillaClientConn {
                                         forced,
                                         prompt,
                                     });
-                                    0i32 // Deferred real load result reported by NetAssetCache in Play
+                                    &[3, 4, 0] // ACCEPTED, DOWNLOADED, SUCCESSFULLY_LOADED
                                 };
-                                for status in [3i32, terminal_status] {
+                                for &status in statuses {
                                     let mut ack = Vec::with_capacity(20);
                                     write_varint(&mut ack, 0x06);
                                     ack.extend_from_slice(&uuid);

@@ -1,0 +1,20 @@
+[package]
+name = "rc-entity-meshes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"
+log = "0.4"
+rc-assets = { path = "../rc-assets" }
+rc-data = { path = "../rc-data" }
+rc-gameplay = { path = "../rc-gameplay" }
+rc-hud = { path = "../rc-hud" }
+rc-inventory = { path = "../rc-inventory" }
+rc-mesh = { path = "../rc-mesh" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }

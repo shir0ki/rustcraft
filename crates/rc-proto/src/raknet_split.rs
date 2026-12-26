@@ -9,9 +9,12 @@ pub struct RakNetSplitAssembler {
     buckets: HashMap<u16, SplitBucket>,
 }
 
+const MAX_SPLIT_REASSEMBLED_BYTES: usize = 8 * 1024 * 1024;
+
 struct SplitBucket {
     total: u32,
     received: u32,
+    total_bytes: usize,
     parts: Vec<Option<Vec<u8>>>,
     created: Instant,
 }
@@ -38,9 +41,13 @@ impl RakNetSplitAssembler {
                 self.buckets.remove(&oldest_id);
             }
         }
+        if data.len() > MAX_SPLIT_REASSEMBLED_BYTES {
+            return None;
+        }
         let bucket = self.buckets.entry(split_id).or_insert_with(|| SplitBucket {
             total: split_count,
             received: 0,
+            total_bytes: 0,
             parts: vec![None; split_count as usize],
             created: Instant::now(),
         });
@@ -49,6 +56,15 @@ impl RakNetSplitAssembler {
         }
         let idx = split_index as usize;
         if bucket.parts[idx].is_none() {
+            let Some(new_total) = bucket.total_bytes.checked_add(data.len()) else {
+                self.buckets.remove(&split_id);
+                return None;
+            };
+            if new_total > MAX_SPLIT_REASSEMBLED_BYTES {
+                self.buckets.remove(&split_id);
+                return None;
+            }
+            bucket.total_bytes = new_total;
             bucket.parts[idx] = Some(data);
             bucket.received += 1;
         }

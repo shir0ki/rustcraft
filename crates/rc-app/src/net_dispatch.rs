@@ -56,7 +56,7 @@ const BULK_NET_BUDGET_US: u128 = 2200;
 
 /// Isolated state_id tracker for player inventory (`window_id == 0`) so inventory updates
 /// never clobber the active remote container's `state_id` while a remote container is open.
-static PLAYER_INVENTORY_STATE_ID: std::sync::atomic::AtomicI32 =
+pub(crate) static PLAYER_INVENTORY_STATE_ID: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(0);
 
 #[inline]
@@ -97,7 +97,7 @@ fn bulk_event_dist_sq(ev: &NetEvent, pcx: i32, pcz: i32) -> i64 {
 
 impl App {
     /// F34: Cancel all queued, in-flight, and completed async meshing jobs across the entire world.
-    fn cancel_all_queued_mesh_tasks(&self) {
+    pub(crate) fn cancel_all_queued_mesh_tasks(&self) {
         const SENTINEL_COORD: i32 = i32::MAX / 2;
         self.async_mesher
             .cancel_outside(SENTINEL_COORD, SENTINEL_COORD, 0);
@@ -144,44 +144,9 @@ impl App {
         server_lit_cols: &mut std::collections::HashSet<(i32, i32)>,
         clear_hud_state: bool,
     ) {
-        self.cancel_all_queued_mesh_tasks();
-        self.pending_bulk_net.clear();
         dirty_sections.clear();
         server_lit_cols.clear();
-
-        self.world.clear();
-        self.mesh_cache.clear();
-        self.section_biomes.clear();
-        self.block_entities.clear();
-        self.entities.clear();
-        self.remote_block_cracks.clear();
-        self.block_predictions.clear();
-
-        let max_particles = self.particles.max_particles;
-        self.particles = ParticleStore::new();
-        self.particles.max_particles = max_particles;
-
-        self.atmosphere_initialized = false;
-        self.last_water_sort_block = None;
-        self.mining_held = false;
-        self.mining_target = None;
-        self.mining_elapsed = 0.0;
-        self.riding_vehicle_id = None;
-        self.riding_vehicle_vel = SimVec3::default();
-        self.horse_jump_charge = 0.0;
-        self.horse_jump_charging = false;
-
-        if clear_hud_state {
-            self.mp_hud.clear_server_state();
-            self.chat_suggestions.clear();
-            self.chat_suggestion_idx = 0;
-            PLAYER_INVENTORY_STATE_ID.store(0, std::sync::atomic::Ordering::Release);
-            self.remote_window_state_id = 0;
-            self.net_cache.clear();
-        }
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.clear_world_cache();
-        }
+        self.reset_transient_world_state(clear_hud_state);
     }
 
     pub(crate) fn pump_network(&mut self) {
@@ -199,8 +164,11 @@ impl App {
                     }
                 }
             }
-            while let Ok(ev) = net.try_recv_bulk() {
-                self.pending_bulk_net.push(ev);
+            while self.pending_bulk_net.len() < 512 {
+                match net.try_recv_bulk() {
+                    Ok(ev) => self.pending_bulk_net.push(ev),
+                    Err(_) => break,
+                }
             }
         }
         if net_channel_closed && !ctrl_events.iter().any(|e| matches!(e, NetEvent::Error(_))) {
@@ -257,11 +225,15 @@ impl App {
                 if self.screen == ScreenState::ConnectingLocalServer {
                     self.set_screen(ScreenState::InGame);
                 }
+                self.sync_client_information_to_server();
                 self.set_toast(format!("Connected (proto {protocol_version}) -> PLAY"));
                 self.push_chat(format!("CONNECTED TO SERVER (PROTOCOL {protocol_version})"));
             }
             NetEvent::RegistrySynced(synced) => {
                 for (k, v) in synced.registry_entries {
+                    if k == "minecraft:item" || k == "item" {
+                        self.inventory.item_registry_names = v.clone();
+                    }
                     self.registry_store.register_registry_entries(k, v);
                 }
                 for (k, v) in synced.biomes {
@@ -326,6 +298,35 @@ impl App {
                 }
                 let touched =
                     apply_chunk_to_world(&mut self.world, &self.registry, &chunk, min_sec_y);
+                if let Some(ref light_data) = chunk.light {
+                    let sky_secs = light_data.sky_sections(min_sec_y);
+                    let block_secs = light_data.block_sections(min_sec_y);
+                    for &(sy, data) in &sky_secs {
+                        let sp = SectionPos::new(chunk.chunk_x, sy, chunk.chunk_z);
+                        match data {
+                            Some(rc_proto::light_packet::CompactNibbleArray::Uniform(lvl)) => {
+                                self.world.apply_sky_light_uniform(sp, *lvl);
+                            }
+                            Some(rc_proto::light_packet::CompactNibbleArray::Dense(buf)) => {
+                                self.world.apply_sky_light_section(sp, buf);
+                            }
+                            None => self.world.clear_sky_light_section(sp),
+                        }
+                    }
+                    for &(sy, data) in &block_secs {
+                        let sp = SectionPos::new(chunk.chunk_x, sy, chunk.chunk_z);
+                        match data {
+                            Some(rc_proto::light_packet::CompactNibbleArray::Uniform(lvl)) => {
+                                self.world.apply_block_light_uniform(sp, *lvl);
+                            }
+                            Some(rc_proto::light_packet::CompactNibbleArray::Dense(buf)) => {
+                                self.world.apply_block_light_section(sp, buf);
+                            }
+                            None => self.world.clear_block_light_section(sp),
+                        }
+                    }
+                    server_lit_cols.insert((chunk.chunk_x, chunk.chunk_z));
+                }
                 // W31: Auto-register 3D animated chests (single/double/trapped/ender/copper) in loaded sections
                 for &sp in &touched {
                     if let Some(sec) = self.world.section(sp) {
@@ -459,7 +460,7 @@ impl App {
             self.player.pos,
             self.player.vel,
             self.camera.yaw.to_degrees(),
-            self.camera.pitch.to_degrees(),
+            -self.camera.pitch.to_degrees(),
         );
         self.player.pos = outcome.resolved_pos;
         self.player.prev_pos = outcome.resolved_pos;
@@ -477,6 +478,7 @@ impl App {
                     ack.yaw,
                     ack.pitch,
                     self.player.on_ground,
+                    self.player.horizontal_collision,
                 );
             }
             if outcome.triggered_rubberband || outcome.hard_snapped {
@@ -500,7 +502,7 @@ impl App {
             smooth.z as f32,
         );
         self.camera.yaw = outcome.resolved_yaw.to_radians();
-        self.camera.pitch = outcome.resolved_pitch.to_radians().clamp(-1.54, 1.54);
+        self.camera.pitch = (-outcome.resolved_pitch).to_radians().clamp(-1.54, 1.54);
         if outcome.hard_snapped {
             self.set_toast(format!(
                 "Teleported ({:.1}, {:.1}, {:.1})",
@@ -519,6 +521,11 @@ impl App {
             WorldEvent::BlockChanged { x, y, z, state_id } => {
                 let mapped = self.registry.map_protocol_state(state_id);
                 self.block_predictions.confirm_server_block([x, y, z]);
+                if self.mining_target == Some([x, y, z]) {
+                    self.mining_target = None;
+                    self.mining_elapsed = 0.0;
+                    self.mining_duration = 0.0;
+                }
                 self.world.set_block(x, y, z, mapped);
                 self.block_entities
                     .sync_block_entity_from_props([x, y, z], self.registry.get(mapped));
@@ -528,6 +535,11 @@ impl App {
                 for (x, y, z, state_id) in changes {
                     let mapped = self.registry.map_protocol_state(state_id);
                     self.block_predictions.confirm_server_block([x, y, z]);
+                    if self.mining_target == Some([x, y, z]) {
+                        self.mining_target = None;
+                        self.mining_elapsed = 0.0;
+                        self.mining_duration = 0.0;
+                    }
                     self.world.set_block(x, y, z, mapped);
                     self.block_entities
                         .sync_block_entity_from_props([x, y, z], self.registry.get(mapped));
@@ -535,14 +547,23 @@ impl App {
                 }
             }
             WorldEvent::BlockChangedAck { sequence } => {
-                self.block_predictions.ack_up_to(sequence);
+                for ([x, y, z], prev_state) in self.block_predictions.ack_up_to(sequence) {
+                    self.world.set_block(x, y, z, prev_state);
+                    self.block_entities
+                        .sync_block_entity_from_props([x, y, z], self.registry.get(prev_state));
+                    push_dirty_sections_for_block(dirty_sections, &self.world, x, y, z);
+                }
             }
             WorldEvent::Teleport {
                 x,
                 y,
                 z,
+                vx,
+                vy,
+                vz,
                 yaw,
                 pitch,
+                relatives,
                 teleport_id,
             } => {
                 let corr = rc_sim::reconciliation::ServerCorrection {
@@ -550,12 +571,12 @@ impl App {
                     x,
                     y,
                     z,
-                    vx: 0.0,
-                    vy: 0.0,
-                    vz: 0.0,
+                    vx,
+                    vy,
+                    vz,
                     yaw,
                     pitch,
-                    relatives: 0,
+                    relatives,
                 };
                 self.apply_synchronized_player_position(&corr);
             }
@@ -592,10 +613,18 @@ impl App {
             WorldEvent::GameEvent { event, value } => match event {
                 1 => self.weather.set(WeatherKind::Clear),
                 2 => self.weather.set(WeatherKind::Rain),
-                7 => self.weather.rain_strength = value.clamp(0.0, 1.0),
+                7 => {
+                    if value.is_finite() {
+                        self.weather.rain_strength = value.clamp(0.0, 1.0);
+                    }
+                }
                 8 => {
                     if value > 0.2 {
                         self.weather.set(WeatherKind::Thunder);
+                    } else if self.weather.rain_strength > 0.2 {
+                        self.weather.set(WeatherKind::Rain);
+                    } else {
+                        self.weather.set(WeatherKind::Clear);
                     }
                 }
                 0 => {
@@ -716,14 +745,20 @@ impl App {
             } => {
                 let pos = [x as f32, y as f32, z as f32];
                 let cat = crate::audio::sound_category_from_proto(category);
-                let event_id_owned: Option<String> = sound_name.or_else(|| {
-                    self.audio
-                        .sound_registry
-                        .event_id_by_index(sound_id)
-                        .map(|s| s.to_string())
-                });
-                let played = if let Some(ref eid) = event_id_owned {
-                    self.audio.play_server_sound(
+                let event_id_owned: Option<String> = sound_name
+                    .or_else(|| {
+                        self.registry_store
+                            .resolve_sound_event_name(sound_id)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        self.audio
+                            .sound_registry
+                            .event_id_by_index(sound_id)
+                            .map(str::to_owned)
+                    });
+                if let Some(ref eid) = event_id_owned {
+                    let _ = self.audio.play_server_sound(
                         eid,
                         cat,
                         Some(pos),
@@ -732,27 +767,7 @@ impl App {
                         pitch,
                         seed as u64,
                         fixed_range,
-                    )
-                } else {
-                    false
-                };
-                if !played {
-                    let gain = self.sound_mixer.gain_3d(
-                        vanilla_systems::SoundCategory::Blocks,
-                        self.camera.pos.to_array(),
-                        pos,
-                        volume,
                     );
-                    if gain > 0.05 {
-                        self.audio.play_at(SoundEvent::StepStone, pos);
-                    }
-                }
-                if let Some(ref eid) = event_id_owned {
-                    if let Some(label) = self.audio.subtitle_for_event(eid) {
-                        self.subtitles.push(label, pos);
-                    }
-                } else {
-                    self.subtitles.push("Sound", pos);
                 }
             }
             WorldEvent::SoundEntity {
@@ -767,20 +782,26 @@ impl App {
             } => {
                 let pos = if entity_id == self.local_entity_id {
                     self.camera.pos.to_array()
-                } else if let Some(ent) = self.entities.get(entity_id) {
-                    [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32]
                 } else {
-                    self.camera.pos.to_array()
+                    self.entities
+                        .get(entity_id)
+                        .map(|ent| [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32])?
                 };
                 let cat = crate::audio::sound_category_from_proto(category);
-                let event_id_owned: Option<String> = sound_name.or_else(|| {
-                    self.audio
-                        .sound_registry
-                        .event_id_by_index(sound_id)
-                        .map(|s| s.to_string())
-                });
+                let event_id_owned: Option<String> = sound_name
+                    .or_else(|| {
+                        self.registry_store
+                            .resolve_sound_event_name(sound_id)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        self.audio
+                            .sound_registry
+                            .event_id_by_index(sound_id)
+                            .map(str::to_owned)
+                    });
                 if let Some(ref eid) = event_id_owned {
-                    let played = self.audio.play_server_sound(
+                    let _ = self.audio.play_server_sound(
                         eid,
                         cat,
                         Some(pos),
@@ -790,12 +811,6 @@ impl App {
                         seed as u64,
                         fixed_range,
                     );
-                    if !played {
-                        self.audio.play_at(SoundEvent::StepStone, pos);
-                    }
-                    if let Some(label) = self.audio.subtitle_for_event(eid) {
-                        self.subtitles.push(label, pos);
-                    }
                 }
             }
             WorldEvent::StopSound {
@@ -819,7 +834,12 @@ impl App {
             } => {
                 let p = Vec3::new(x as f32, y as f32, z as f32);
                 let off = Vec3::new(ox, oy, oz);
-                let pname = crate::particles::particle_name_from_protocol_id(particle_id);
+                let dynamic_pname = self
+                    .registry_store
+                    .resolve_particle_type_name(particle_id)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+                let pname = dynamic_pname
+                    .unwrap_or_else(|| crate::particles::particle_name_from_protocol_id(particle_id));
                 let (color_override, scale_override) = match extra {
                     rc_proto::ParticleExtra::Dust { rgb, scale } => (Some(rgb), scale),
                     rc_proto::ParticleExtra::ColorRgba(rgba) => {
@@ -832,8 +852,10 @@ impl App {
                 };
                 if let rc_proto::ParticleExtra::BlockState(raw_state) = extra {
                     let bp = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
+                    let mapped = self.registry.map_protocol_state(raw_state.max(0) as u32);
+                    let (tile_idx, tint) = self.particle_tile_and_tint(mapped, bp);
                     self.particles
-                        .spawn_block_break(bp, BlockStateId(raw_state.max(0) as u32));
+                        .spawn_block_break_textured(bp, mapped, tile_idx, tint);
                 } else {
                     let n = count.clamp(1, 12) as usize;
                     for _ in 0..n {
@@ -879,7 +901,16 @@ impl App {
                 light,
                 ..
             } => {
-                let min_sec_y = self.dimension.min_section_y();
+                let dim_key = match self.dimension {
+                    Dimension::Overworld => "minecraft:overworld",
+                    Dimension::Nether => "minecraft:the_nether",
+                    Dimension::TheEnd => "minecraft:the_end",
+                };
+                let min_sec_y = self
+                    .registry_store
+                    .dimension_type_by_name(dim_key)
+                    .map(|d| d.min_y.div_euclid(16))
+                    .unwrap_or_else(|| self.dimension.min_section_y());
                 if let Some(light_data) = light {
                     let sky_secs = light_data.sky_sections(min_sec_y);
                     let block_secs = light_data.block_sections(min_sec_y);
@@ -1026,8 +1057,8 @@ impl App {
                 }
             }
             WorldEvent::StartConfiguration => {
-                // N27/F34: Clear old world, VRAM, entities, block entities & queued jobs while TCP stays open.
-                self.clear_transient_world_caches(dirty_sections, server_lit_cols, false);
+                // N27/F34: Clear old world, VRAM, entities, HUD & container state while TCP stays open.
+                self.clear_transient_world_caches(dirty_sections, server_lit_cols, true);
                 self.set_toast("正在动态重新配置服务器状态...");
             }
             WorldEvent::TransferServer { host, port } => {
@@ -1047,7 +1078,7 @@ impl App {
                     mojang_sess,
                 ));
             }
-            WorldEvent::DimensionRespawn { dimension_name } => {
+            WorldEvent::DimensionRespawn { dimension_name, .. } => {
                 self.clear_transient_world_caches(dirty_sections, server_lit_cols, false);
                 self.dimension = Dimension::from_identifier(&dimension_name);
                 self.set_toast(format!("Dimension -> {}", dimension_name));
@@ -1197,7 +1228,9 @@ impl App {
                 }
                 _ => {}
             },
-            WorldEvent::KeepAlive { .. } | WorldEvent::ChunkBatchFinished { .. } => {}
+            WorldEvent::KeepAlive { .. }
+            | WorldEvent::Ping { .. }
+            | WorldEvent::ChunkBatchFinished { .. } => {}
             other => return Some(other),
         }
         None
@@ -1265,11 +1298,23 @@ impl App {
                             .iter()
                             .map(|m| (m.amount, m.operation))
                             .collect();
-                        self.player.attributes.apply_network_attribute(
-                            entry.attribute_id,
-                            entry.base_value,
-                            &mods,
-                        );
+                        let applied = self
+                            .registry_store
+                            .resolve_attribute_name(entry.attribute_id)
+                            .is_some_and(|name| {
+                                self.player.attributes.apply_network_attribute_by_name(
+                                    name,
+                                    entry.base_value,
+                                    &mods,
+                                )
+                            });
+                        if !applied {
+                            self.player.attributes.apply_network_attribute(
+                                entry.attribute_id,
+                                entry.base_value,
+                                &mods,
+                            );
+                        }
                     }
                 }
             }
@@ -1355,7 +1400,11 @@ impl App {
                         24 => {
                             self.player.effects.levitation_amp = Some(amplifier.clamp(0, 255) as u8)
                         }
+                        1 => {
+                            self.player.effects.slowness_amp = Some(amplifier.clamp(0, 255) as u8);
+                        }
                         27 => self.player.effects.slow_falling = true,
+                        30 => self.player.effects.dolphins_grace = true,
                         32 => self.darkness_timer = secs.max(2.0),
                         _ => {}
                     }
@@ -1371,6 +1420,9 @@ impl App {
                             self.speed_effect_amp = 0;
                             self.inventory
                                 .remove_effect(crate::inventory::StatusEffectKind::Speed);
+                        }
+                        1 => {
+                            self.player.effects.slowness_amp = None;
                         }
                         2 => {
                             self.haste_level = 0;
@@ -1411,6 +1463,7 @@ impl App {
                             .remove_effect(crate::inventory::StatusEffectKind::Absorption),
                         24 => self.player.effects.levitation_amp = None,
                         27 => self.player.effects.slow_falling = false,
+                        30 => self.player.effects.dolphins_grace = false,
                         32 => self.darkness_timer = 0.0,
                         _ => {}
                     }
@@ -1420,6 +1473,7 @@ impl App {
                 vehicle_id,
                 passenger_ids,
             } => {
+                self.entities.set_passengers(vehicle_id, &passenger_ids);
                 if passenger_ids.contains(&self.local_entity_id) {
                     self.riding_vehicle_id = Some(vehicle_id);
                     self.riding_vehicle_vel = SimVec3::default();
@@ -1476,6 +1530,65 @@ impl App {
             } => {
                 self.entities.set_painting_variant(entity_id, variant_id);
             }
+            WorldEvent::EntityBabyFlag { entity_id, is_baby } => {
+                self.entities.set_is_baby(entity_id, is_baby);
+            }
+            WorldEvent::EntityCreeperState { entity_id, state } => {
+                self.entities.set_creeper_state(entity_id, state);
+            }
+            WorldEvent::EntitySkinLayers { entity_id, mask } => {
+                self.entities.set_skin_layers_mask(entity_id, mask);
+                self.entities.set_mob_data_byte(entity_id, mask);
+            }
+            WorldEvent::EntityDataBatch {
+                entity_id,
+                flags,
+                item_slot,
+                item_frame_rotation,
+                painting_variant,
+                is_baby,
+                creeper_state,
+                skin_layers_mask,
+                mob_data_byte,
+                mob_bool_flag,
+                variant_id,
+                health,
+            } => {
+                if let Some(f) = flags {
+                    self.entities.set_metadata_flags(entity_id, f);
+                }
+                if let Some((item_id, count, enchanted)) = item_slot {
+                    self.entities
+                        .set_item_slot(entity_id, item_id, count, enchanted);
+                }
+                if let Some(rot) = item_frame_rotation {
+                    self.entities.set_item_frame_rotation(entity_id, rot);
+                }
+                if let Some(vid) = painting_variant {
+                    self.entities.set_painting_variant(entity_id, vid);
+                }
+                if let Some(baby) = is_baby {
+                    self.entities.set_is_baby(entity_id, baby);
+                }
+                if let Some(state) = creeper_state {
+                    self.entities.set_creeper_state(entity_id, state);
+                }
+                if let Some(mask) = skin_layers_mask {
+                    self.entities.set_skin_layers_mask(entity_id, mask);
+                }
+                if let Some(b) = mob_data_byte {
+                    self.entities.set_mob_data_byte(entity_id, b);
+                }
+                if let Some(flag) = mob_bool_flag {
+                    self.entities.set_mob_bool_flag(entity_id, flag);
+                }
+                if let Some(vid) = variant_id {
+                    self.entities.set_variant_id(entity_id, vid);
+                }
+                if let Some(hp) = health {
+                    self.entities.set_entity_health(entity_id, hp);
+                }
+            }
             WorldEvent::EntityEquipment { entity_id, slots } => {
                 self.entities.set_equipment(entity_id, &slots);
             }
@@ -1505,6 +1618,7 @@ impl App {
                     }
                 }
                 3 => {
+                    self.entities.trigger_death(id);
                     if let Some(ent) = self.entities.iter().find(|e| e.id == id) {
                         self.particles.spawn_death_puff(Vec3::new(
                             ent.pos[0] as f32,
@@ -1546,21 +1660,30 @@ impl App {
                 food,
                 saturation,
             } => {
-                if health < self.inventory.health - 0.1 {
+                let safe_health = if health.is_finite() {
+                    health.clamp(0.0, 20.0)
+                } else {
+                    self.inventory.health
+                };
+                if safe_health < self.inventory.health - 0.1 {
                     self.damage_flash = 1.0;
                     self.audio.play(SoundEvent::Hurt);
                 }
-                self.inventory.health = health.clamp(0.0, 20.0);
+                self.inventory.health = safe_health;
                 self.inventory.hunger = (food as f32).clamp(0.0, 20.0);
-                self.inventory.saturation = saturation.clamp(0.0, 20.0);
-                if health <= 0.0 && self.screen != ScreenState::Dead {
+                if saturation.is_finite() {
+                    self.inventory.saturation = saturation.clamp(0.0, 20.0);
+                }
+                if safe_health <= 0.0 && self.screen != ScreenState::Dead {
                     self.set_screen(ScreenState::Dead);
                 }
             }
             WorldEvent::ExperienceUpdate {
                 progress, level, ..
             } => {
-                self.inventory.xp_progress = progress.clamp(0.0, 1.0);
+                if progress.is_finite() {
+                    self.inventory.xp_progress = progress.clamp(0.0, 1.0);
+                }
                 self.inventory.xp_level = level.max(0) as u32;
             }
             WorldEvent::HeldSlotUpdate { slot } => {
@@ -1574,8 +1697,12 @@ impl App {
             } => {
                 self.remote_window_id = Some(window_id);
                 self.remote_window_state_id = 0;
-                // N25 (v194): Vanilla Lectern (`window_type == 17`) opens parchment book viewer with "Take Book" button.
-                if window_type == 17 {
+                let menu_name = self
+                    .registry_store
+                    .resolve_menu_type_name(window_type)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+                let is_lectern = menu_name == Some("lectern") || (menu_name.is_none() && window_type == 17);
+                if is_lectern {
                     self.vanilla_modals
                         .open_lectern_book(window_id, title.clone());
                     self.set_cursor_grab(false);
@@ -1583,14 +1710,37 @@ impl App {
                 } else {
                     self.inventory
                         .open_remote_container(window_id, window_type, title.clone());
-                    // Exact Java 26.4.1 minecraft:menu registry IDs
-                    let target_screen = match window_type {
-                        11 | 15 | 23 => ScreenState::Furnace, // blast_furnace, furnace, smoker
-                        12 => ScreenState::BrewingStand,      // brewing_stand
-                        13 => ScreenState::CraftingTable,     // crafting
-                        20 => ScreenState::VillagerTrade,     // merchant
-                        22 => ScreenState::SmithingTable,     // smithing
-                        _ => ScreenState::Chest,
+                    let target_screen = match menu_name {
+                        Some("anvil") => ScreenState::Anvil,
+                        Some("beacon") => ScreenState::Beacon,
+                        Some("blast_furnace" | "furnace" | "smoker") => ScreenState::Furnace,
+                        Some("brewing_stand") => ScreenState::BrewingStand,
+                        Some("crafting") => ScreenState::CraftingTable,
+                        Some("enchantment") => ScreenState::EnchantingTable,
+                        Some("grindstone") => ScreenState::Grindstone,
+                        Some("loom") => ScreenState::Loom,
+                        Some("merchant") => ScreenState::VillagerTrade,
+                        Some("smithing") => ScreenState::SmithingTable,
+                        Some("cartography_table") => ScreenState::CartographyTable,
+                        Some("stonecutter") => ScreenState::Stonecutter,
+                        Some("crafter_3x3") => ScreenState::Crafter,
+                        Some(_) => ScreenState::Chest,
+                        None => match window_type {
+                            7 => ScreenState::Anvil,
+                            8 => ScreenState::Beacon,
+                            11 | 15 | 23 => ScreenState::Furnace,
+                            12 => ScreenState::BrewingStand,
+                            13 => ScreenState::CraftingTable,
+                            14 => ScreenState::EnchantingTable,
+                            18 => ScreenState::Grindstone,
+                            19 => ScreenState::Loom,
+                            20 => ScreenState::VillagerTrade,
+                            21 => ScreenState::CartographyTable,
+                            22 => ScreenState::SmithingTable,
+                            24 => ScreenState::Crafter,
+                            25 => ScreenState::Stonecutter,
+                            _ => ScreenState::Chest,
+                        },
                     };
                     self.set_screen(target_screen);
                     self.set_toast(format!("Container: {title}"));
@@ -1614,6 +1764,14 @@ impl App {
                             | ScreenState::BrewingStand
                             | ScreenState::VillagerTrade
                             | ScreenState::SmithingTable
+                            | ScreenState::Anvil
+                            | ScreenState::EnchantingTable
+                            | ScreenState::Stonecutter
+                            | ScreenState::Loom
+                            | ScreenState::Grindstone
+                            | ScreenState::CartographyTable
+                            | ScreenState::Beacon
+                            | ScreenState::Crafter
                     ) {
                         self.set_screen(ScreenState::InGame);
                     }
@@ -1642,7 +1800,7 @@ impl App {
                     components,
                     &mut self.offhand_slot,
                 );
-                if window_id == 0 && slot == 6 {
+                if (window_id == 0 && slot == 6) || (window_id == -2 && slot == 38) {
                     self.local_chest_elytra_intact =
                         self.inventory.armor_stacks[1].as_ref().is_some_and(|s| {
                             let is_elytra = self.inventory.catalog[s.catalog_idx].id == "elytra";
@@ -1803,7 +1961,7 @@ impl App {
                 property, value, ..
             } => {
                 self.vanilla_modals
-                    .apply_container_property(property, value);
+                    .apply_container_property_for_screen(self.screen, property, value);
                 match self.screen {
                     ScreenState::Furnace => match property {
                         0 => self.inventory.furnace.burn_remaining = (value.max(0) as f32) / 20.0,
@@ -1822,6 +1980,9 @@ impl App {
                         }
                         _ => {}
                     },
+                    ScreenState::Anvil if property == 0 => {
+                        self.vanilla_modals.anvil_cost = value.max(0);
+                    }
                     ScreenState::Crafter if (0..=8).contains(&property) => {
                         self.inventory
                             .set_crafter_slot_disabled(property as usize, value != 0);
@@ -1858,7 +2019,12 @@ impl App {
                     let _ = r.upload_map_canvas(map_id, &rgba);
                 }
             }
-            WorldEvent::MerchantOffers { offers, .. } => {
+            WorldEvent::MerchantOffers {
+                window_id, offers, ..
+            } => {
+                if self.remote_window_id.is_some() && self.remote_window_id != Some(window_id) {
+                    return None;
+                }
                 self.vanilla_modals.merchant_offers = offers
                     .into_iter()
                     .map(
@@ -1893,6 +2059,7 @@ impl App {
                 component,
                 trust,
                 sender_uuid: packet_sender_uuid,
+                ..
             } => {
                 let spans = if let Some(comp) = component.as_ref() {
                     crate::i18n::flatten_component_i18n(comp)

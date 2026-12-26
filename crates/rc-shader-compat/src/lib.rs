@@ -40,7 +40,8 @@ pub use spec::{
 };
 pub use translator::{
     GLSL_IN_UNAVAILABLE_REASON, GlslStage, TranslatedStage, TranslationError, TranslationStatus,
-    preflight_glsl_stage, scan_unsupported_glsl_features, translate_glsl_stage_to_wgsl,
+    expand_glsl_includes, preflight_glsl_stage, scan_unsupported_glsl_features,
+    translate_glsl_stage_to_wgsl,
 };
 
 /// Classification of a shader pack source format.

@@ -140,26 +140,27 @@ impl TranslationCache {
             seq
         ));
 
-        {
-            let mut file = fs::File::create(&tmp_path).map_err(|e| CompatError::Io {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(wgsl.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CompatError::Io {
                 path: tmp_path.display().to_string(),
                 message: e.to_string(),
-            })?;
-            file.write_all(wgsl.as_bytes())
-                .map_err(|e| CompatError::Io {
-                    path: tmp_path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-            file.sync_all().map_err(|e| CompatError::Io {
-                path: tmp_path.display().to_string(),
-                message: e.to_string(),
-            })?;
+            });
         }
 
-        atomic_replace_cache_file(&tmp_path, &final_path).map_err(|e| CompatError::Io {
-            path: final_path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        if let Err(e) = atomic_replace_cache_file(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CompatError::Io {
+                path: final_path.display().to_string(),
+                message: e.to_string(),
+            });
+        }
 
         Ok(final_path)
     }

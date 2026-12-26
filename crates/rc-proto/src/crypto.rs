@@ -277,11 +277,12 @@ fn read_der_tlv<'a>(
         }
         v
     };
-    if *c + len > buf.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let val = &buf[*c..*c + len];
-    *c += len;
+    let end = c
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or(ProtoError::UnexpectedEof)?;
+    let val = &buf[*c..end];
+    *c = end;
     Ok(val)
 }
 

@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Default maximum cumulative uncompressed size for an entire shader pack (64 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Default maximum number of files read from a single shader pack archive or directory.
-pub const DEFAULT_MAX_FILES: usize = 512;
+pub const DEFAULT_MAX_FILES: usize = 2048;
 
 /// Security limits applied when reading shader pack archives or subdirectories.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

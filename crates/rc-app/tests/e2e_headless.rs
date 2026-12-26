@@ -100,11 +100,11 @@ fn offline_naga_validates_concatenated_and_auxiliary_wgsl_modules() {
         ("wgsl/world (common+sky+water+terrain)", WORLD_WGSL),
         ("wgsl/entity.wgsl", ENTITY_WGSL),
         ("wgsl/ui_hud.wgsl", UI_HUD_WGSL),
-        ("postprocess.wgsl", include_str!("../src/postprocess.wgsl")),
-        ("bloom.wgsl", include_str!("../src/bloom.wgsl")),
-        ("gtao.wgsl", include_str!("../src/gtao.wgsl")),
-        ("volumetric.wgsl", include_str!("../src/volumetric.wgsl")),
-        ("temporal.wgsl", include_str!("../src/temporal.wgsl")),
+        ("postprocess.wgsl", rc_app::shaders::POSTPROCESS_WGSL),
+        ("bloom.wgsl", rc_app::shaders::BLOOM_WGSL),
+        ("gtao.wgsl", rc_app::shaders::GTAO_WGSL),
+        ("volumetric.wgsl", rc_app::shaders::VOLUMETRIC_WGSL),
+        ("temporal.wgsl", rc_app::shaders::TEMPORAL_WGSL),
     ];
 
     for (label, src) in shaders {

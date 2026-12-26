@@ -546,8 +546,10 @@ pub fn mesh_section_with_light_sampler<L: lighting::LightSampler>(
                     }
                     BlockShape::SlabBottom | BlockShape::SlabTop | BlockShape::Bed => {
                         let is_top = props.shape == BlockShape::SlabTop;
-                        let (sky_l, blk_l) = padded_light.get(px, py + 1, pz);
-                        let blk_l = blk_l.max(props.light_emission);
+                        let (s0, b0) = padded_light.get(px, py, pz);
+                        let (s1, b1) = padded_light.get(px, py + 1, pz);
+                        let sky_l = s0.max(s1);
+                        let blk_l = b0.max(b1).max(props.light_emission);
                         emit_slab(
                             &mut mesh.vertices,
                             &mut mesh.indices,
@@ -562,8 +564,10 @@ pub fn mesh_section_with_light_sampler<L: lighting::LightSampler>(
                         continue;
                     }
                     BlockShape::Stair => {
-                        let (sky_l, blk_l) = padded_light.get(px, py + 1, pz);
-                        let blk_l = blk_l.max(props.light_emission);
+                        let (s0, b0) = padded_light.get(px, py, pz);
+                        let (s1, b1) = padded_light.get(px, py + 1, pz);
+                        let sky_l = s0.max(s1);
+                        let blk_l = b0.max(b1).max(props.light_emission);
                         emit_stair(
                             &mut mesh.vertices,
                             &mut mesh.indices,

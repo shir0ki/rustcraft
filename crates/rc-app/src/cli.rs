@@ -462,8 +462,8 @@ pub fn run_desktop_cli() {
                         ("wgsl/world (composed)", crate::shaders::WORLD_WGSL),
                         ("wgsl/entity.wgsl", crate::shaders::ENTITY_WGSL),
                         ("wgsl/ui_hud.wgsl", crate::shaders::UI_HUD_WGSL),
-                        ("postprocess.wgsl", include_str!("postprocess.wgsl")),
-                        ("temporal.wgsl", include_str!("temporal.wgsl")),
+                        ("postprocess.wgsl", rc_shaders::POSTPROCESS_WGSL),
+                        ("temporal.wgsl", rc_shaders::TEMPORAL_WGSL),
                     ];
                     for (name, src) in shaders {
                         device.push_error_scope(wgpu::ErrorFilter::Validation);

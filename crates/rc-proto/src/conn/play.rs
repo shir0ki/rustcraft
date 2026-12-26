@@ -55,6 +55,7 @@ impl VanillaClientConn {
             cs.session_sent = false;
             cs.message_index = 0;
             cs.last_seen_signatures.clear();
+            cs.last_seen_offset = 0;
         }
         self.send_config_client_info().await?;
         self.complete_login_to_play(timeout).await

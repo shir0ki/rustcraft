@@ -41,9 +41,11 @@ pub struct BiomeRegistryEntry {
     pub water_color: [f32; 3],
     pub water_fog_color: [f32; 3],
     pub foliage_color: Option<[f32; 3]>,
+    pub dry_foliage_color: Option<[f32; 3]>,
     pub grass_color: Option<[f32; 3]>,
     pub has_precipitation: bool,
     pub temperature: f32,
+    pub downfall: f32,
 }
 
 impl BiomeRegistryEntry {
@@ -57,9 +59,11 @@ impl BiomeRegistryEntry {
             water_color: srgb_u32_to_linear(0x3F76E4),
             water_fog_color: srgb_u32_to_linear(0x050533),
             foliage_color: None,
+            dry_foliage_color: None,
             grass_color: None,
             has_precipitation: true,
             temperature: 0.8,
+            downfall: 0.4,
         }
     }
 
@@ -238,6 +242,8 @@ pub struct VanillaRegistryStore {
     pub biomes: HashMap<String, BiomeAtmosphere>,
     pub registry_entries: HashMap<String, Vec<String>>,
     pub block_tags: HashMap<String, HashSet<i32>>,
+    /// Per-registry tag sets keyed by `(registry_id -> tag_name -> set of protocol IDs)`.
+    pub tags_by_registry: HashMap<String, HashMap<String, HashSet<i32>>>,
     pub cookies: HashMap<String, Vec<u8>>,
     pub server_links: Vec<ServerLinkEntry>,
     pub biome_entries: HashMap<String, BiomeRegistryEntry>,
@@ -400,6 +406,57 @@ impl VanillaRegistryStore {
             .get(registry_id)
             .map(|v| v.len())
             .unwrap_or(0)
+    }
+
+    /// Resolve a network numeric ID from any Configuration-synced registry (`RegistryData`)
+    /// by checking both exact `registry_id` and `"minecraft:{registry_id}"`.
+    pub fn registry_entry_by_id(&self, registry_id: &str, id: i32) -> Option<&str> {
+        let idx = usize::try_from(id).ok()?;
+        let entries = self.registry_entries.get(registry_id).or_else(|| {
+            let norm = normalize_resource_id(registry_id);
+            self.registry_entries.get(&norm)
+        })?;
+        entries.get(idx).map(String::as_str).filter(|s| !s.is_empty())
+    }
+
+    /// Dynamic `minecraft:item` network ID -> canonical resource location.
+    pub fn resolve_item_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:item", id)
+    }
+
+    /// Dynamic `minecraft:sound_event` network ID -> canonical resource location.
+    pub fn resolve_sound_event_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:sound_event", id)
+    }
+
+    /// Dynamic `minecraft:mob_effect` network ID -> canonical resource location.
+    pub fn resolve_mob_effect_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:mob_effect", id)
+    }
+
+    /// Dynamic `minecraft:particle_type` network ID -> canonical resource location.
+    pub fn resolve_particle_type_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:particle_type", id)
+    }
+
+    /// Dynamic `minecraft:attribute` network ID -> canonical resource location.
+    pub fn resolve_attribute_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:attribute", id)
+    }
+
+    /// Dynamic `minecraft:menu` network ID -> canonical resource location.
+    pub fn resolve_menu_type_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:menu", id)
+    }
+
+    /// Dynamic `minecraft:entity_type` network ID -> canonical resource location.
+    pub fn resolve_entity_type_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:entity_type", id)
+    }
+
+    /// Dynamic `minecraft:jukebox_song` network ID -> canonical resource location.
+    pub fn resolve_jukebox_song_name(&self, id: i32) -> Option<&str> {
+        self.registry_entry_by_id("minecraft:jukebox_song", id)
     }
 
     /// Look up a dynamic biome by identifier (with or without `minecraft:` prefix).
@@ -709,10 +766,38 @@ impl VanillaRegistryStore {
         self.block_tags.entry(tag_name).or_default().extend(ids);
     }
 
+    /// Registers a tag under its specific `registry_id` (e.g. `minecraft:block`, `minecraft:fluid`),
+    /// avoiding cross-registry ID collisions while keeping `block_tags` synced for block tags.
+    pub fn register_tag_in_registry(&mut self, registry_id: String, tag_name: String, ids: Vec<i32>) {
+        let norm_reg = registry_id
+            .strip_prefix("minecraft:")
+            .unwrap_or(&registry_id);
+        if matches!(norm_reg, "block" | "fluid") {
+            self.block_tags
+                .entry(tag_name.clone())
+                .or_default()
+                .extend(ids.iter().copied());
+        }
+        self.tags_by_registry
+            .entry(registry_id)
+            .or_default()
+            .entry(tag_name)
+            .or_default()
+            .extend(ids);
+    }
+
     pub fn block_has_tag(&self, tag_name: &str, block_id: i32) -> bool {
         self.block_tags
             .get(tag_name)
             .map(|set| set.contains(&block_id))
+            .unwrap_or(false)
+    }
+
+    pub fn registry_has_tag(&self, registry_id: &str, tag_name: &str, id: i32) -> bool {
+        self.tags_by_registry
+            .get(registry_id)
+            .and_then(|m| m.get(tag_name))
+            .map(|set| set.contains(&id))
             .unwrap_or(false)
     }
 
@@ -962,6 +1047,13 @@ pub fn parse_biome_entry_nbt(
                     }
                 }
             }
+            "downfall" => {
+                if let Some(v) = read_nbt_f64_value(buf, cursor, child_tag)? {
+                    if v.is_finite() {
+                        entry.downfall = (v as f32).clamp(0.0, 1.0);
+                    }
+                }
+            }
             "effects" | "attributes" if child_tag == 10 => loop {
                 if *cursor >= buf.len() {
                     return Err(ProtoError::UnexpectedEof);
@@ -996,6 +1088,11 @@ pub fn parse_biome_entry_nbt(
                     "foliage_color" | "minecraft:visual/foliage_color" => {
                         if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
                             entry.foliage_color = Some(srgb_u32_to_linear(rgb));
+                        }
+                    }
+                    "dry_foliage_color" | "minecraft:visual/dry_foliage_color" => {
+                        if let Some(rgb) = read_nbt_color_field(buf, cursor, etag)? {
+                            entry.dry_foliage_color = Some(srgb_u32_to_linear(rgb));
                         }
                     }
                     "grass_color" | "minecraft:visual/grass_color" => {

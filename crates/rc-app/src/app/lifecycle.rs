@@ -65,11 +65,8 @@ impl App {
             }
             _ => {}
         }
-        self.keys.clear();
-        self.touch.cancel_all();
-        self.reset_mining();
+        self.reset_all_held_inputs();
         self.set_cursor_grab(next.captures_cursor());
-        self.ime_state.clear_preedit();
         if leaving_modern {
             if let Some(window) = self.window.as_ref() {
                 window.set_ime_allowed(false);
@@ -80,20 +77,27 @@ impl App {
         self.sync_os_ime();
     }
 
-    /// Clear all held keys, drag states, IME preedit, and cursor-grab flags on window focus loss.
-    pub(crate) fn reset_input_on_focus_lost(&mut self) {
-        self.window_focused = false;
+    /// P1-F7-01: Idempotently clear all held keys, mining/shield-blocking, drag states,
+    /// touch contacts, and IME preedit across focus loss, screen transitions, and app suspend.
+    pub(crate) fn reset_all_held_inputs(&mut self) {
         self.keys.clear();
         self.touch.cancel_all();
         self.reset_mining();
+        self.fp_arm.shield_blocking = false;
         self.active_slider_drag = None;
         self.vanilla_modals.advancements_dragging = false;
-        self.inventory.quick_craft.active = false;
-        self.inventory.quick_craft.slots.clear();
+        self.inventory.cancel_quick_craft();
         self.ime_state.clear_preedit();
+    }
+
+    /// Clear all held keys, drag states, IME preedit, and cursor-grab flags on window focus loss.
+    pub(crate) fn reset_input_on_focus_lost(&mut self) {
+        self.window_focused = false;
+        self.reset_all_held_inputs();
         self.cursor_grabbed = false;
         self.cursor_grab_confined = false;
         self.last_cursor_phys = None;
+        self.skip_first_mouse_motion = false;
     }
 
     /// N41 (v210): Strictly disable OS IME during 3D gameplay so `WASD` never pops up a Pinyin
@@ -232,6 +236,23 @@ impl App {
         self.settings.ui_theme = self.ui_theme.as_cfg_str().to_owned();
         self.settings.language = crate::i18n::active_lang_code();
         self.settings.save(&self.config_path);
+        self.sync_client_information_to_server();
+    }
+
+    pub(crate) fn sync_client_information_to_server(&self) {
+        if let Some(net) = &self.net {
+            net.send_client_information(rc_proto::ClientInfoSettings {
+                locale: self.settings.language.clone(),
+                view_distance: self.settings.video.render_distance.clamp(2, 32),
+                chat_mode: self.settings.video.chat_visibility.min(2),
+                chat_colors: self.settings.video.chat_colors,
+                displayed_skin_parts: self.settings.video.skin_layers_mask & 0x7F,
+                main_hand_left: self.settings.controls.main_hand_left,
+                enable_text_filtering: false,
+                allow_server_listings: true,
+                particle_status: self.settings.video.particles.min(2),
+            });
+        }
     }
 
     pub(crate) fn apply_active_shader(&mut self) {
@@ -523,6 +544,7 @@ impl App {
     #[cfg(feature = "offline-sandbox")]
     pub(crate) fn launch_local_java_world(&mut self, world_cfg: local_server::LocalWorldConfig) {
         self.stop_local_singleplayer_backend();
+        self.local_server_bind_retries = 0;
         self.integrity_report = assets::source::verify_game_assets_integrity(&self.assets_root);
         log::info!("[integrity] {}", self.integrity_report.summary_line());
 
@@ -626,14 +648,60 @@ impl App {
     /// Unload active world, entities, block cracks, server registries/tags/links,
     /// chat suggestions, and any applied server resource pack (restoring the default atlas).
     /// When `keep_cookies` is `true` (for `TransferServer`), proxy cookies are preserved.
-    pub(crate) fn clear_session_data(&mut self, keep_cookies: bool) {
-        let had_pack = self.net_cache.active_server_pack.take().is_some();
+    /// P0-F10-01: Reset all world-scoped transient state shared across dimension switches,
+    /// server transfers, and disconnects (audio loops, remote containers, cursor_item, weather,
+    /// entities, block entities, particles, predictions, meshing queue, and renderer caches).
+    pub(crate) fn reset_transient_world_state(&mut self, clear_hud_state: bool) {
+        self.cancel_all_queued_mesh_tasks();
+        self.pending_bulk_net.clear();
         self.world.clear();
         self.mesh_cache.clear();
+        self.section_biomes.clear();
+        self.block_entities.clear();
         self.entities.clear();
         self.remote_block_cracks.clear();
-        self.chat_suggestions.clear();
-        self.chat_suggestion_idx = 0;
+        self.block_predictions.clear();
+
+        let max_particles = self.particles.max_particles;
+        self.particles = crate::particles::ParticleStore::new();
+        self.particles.max_particles = max_particles;
+
+        self.weather = crate::weather::WeatherState::default();
+        self.atmosphere_initialized = false;
+        self.last_water_sort_block = None;
+        self.mining_held = false;
+        self.mining_target = None;
+        self.mining_elapsed = 0.0;
+        self.fp_arm.shield_blocking = false;
+        self.riding_vehicle_id = None;
+        self.riding_vehicle_vel = rc_sim::Vec3::default();
+        self.horse_jump_charge = 0.0;
+        self.horse_jump_charging = false;
+
+        self.inventory.active_container = None;
+        self.inventory.cursor_item = None;
+        self.inventory.cancel_quick_craft();
+        self.audio.stop_all_world_loops();
+        self.world_border = Default::default();
+        self.subtitles = Default::default();
+
+        if clear_hud_state {
+            self.mp_hud.clear_server_state();
+            self.chat_suggestions.clear();
+            self.chat_suggestion_idx = 0;
+            self.vanilla_modals.resource_pack_prompt = None;
+            crate::net_dispatch::PLAYER_INVENTORY_STATE_ID.store(0, std::sync::atomic::Ordering::Release);
+            self.remote_window_state_id = 0;
+            self.net_cache.clear();
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_world_cache();
+        }
+    }
+
+    pub(crate) fn clear_session_data(&mut self, keep_cookies: bool) {
+        let had_pack = self.net_cache.active_server_pack.take().is_some();
+        self.reset_transient_world_state(true);
         self.registry_store.registry_entries.clear();
         self.registry_store.block_tags.clear();
         self.registry_store.biomes.clear();
@@ -653,9 +721,7 @@ impl App {
             let lang = self.i18n.lang_code.clone();
             let _ = self.i18n.reload_vanilla_base(&self.assets_root, &lang);
         }
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.upload_meshes(Vec::new());
-        }
+        // GPU world cache already cleared by `reset_transient_world_state(true)`.
         if had_pack {
             self.spawn_async_atlas_reload(None, None, "已恢复默认原版材质包".to_owned());
         }
@@ -745,16 +811,23 @@ impl App {
             return;
         };
         if grab {
+            let was_grabbed = self.cursor_grabbed;
             if window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                 window.set_cursor_visible(false);
                 self.cursor_grabbed = true;
                 self.cursor_grab_confined = false;
                 self.last_cursor_phys = None;
+                if !was_grabbed {
+                    self.skip_first_mouse_motion = true;
+                }
             } else if window.set_cursor_grab(CursorGrabMode::Confined).is_ok() {
                 window.set_cursor_visible(false);
                 self.cursor_grabbed = true;
                 self.cursor_grab_confined = true;
                 self.center_cursor_in_window();
+                if !was_grabbed {
+                    self.skip_first_mouse_motion = true;
+                }
             }
         } else {
             // Track D1 anti-regression: never force-center the cursor when releasing grab
@@ -880,7 +953,16 @@ impl ApplicationHandler for App {
         if self.settings.window_fullscreen {
             attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         }
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                let msg = format!("failed to create application window: {err}");
+                log::error!("[lifecycle] {msg}");
+                platform::log_blackbox("ERROR", &msg);
+                event_loop.exit();
+                return;
+            }
+        };
         let base_dir = self
             .save_path
             .parent()
@@ -901,7 +983,15 @@ impl ApplicationHandler for App {
                 backend_req.unwrap_or("auto")
             ),
         );
-        let mut renderer = GpuRenderer::new_splash(window.clone(), backend_req);
+        let mut renderer = match GpuRenderer::try_new_splash(window.clone(), backend_req) {
+            Ok(r) => r,
+            Err(err) => {
+                log::error!("[lifecycle] GPU initialization failed: {err}");
+                platform::log_blackbox("ERROR", &format!("GPU initialization failed: {err}"));
+                event_loop.exit();
+                return;
+            }
+        };
         renderer.set_vsync(self.settings.video.vsync);
         let _ = renderer.render_loading(0.02, "STARTING ENGINE", "INITIALIZING WGPU...", 0.0);
         self.window = Some(window);
@@ -914,8 +1004,7 @@ impl ApplicationHandler for App {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.set_cursor_grab(false);
-        self.keys.clear();
-        self.reset_mining();
+        self.reset_all_held_inputs();
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -924,6 +1013,10 @@ impl ApplicationHandler for App {
             && self.settings.controls.raw_input
         {
             if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                if self.skip_first_mouse_motion {
+                    self.skip_first_mouse_motion = false;
+                    return;
+                }
                 let zoom = self.camera.spyglass_sensitivity_scale();
                 let (dyaw, dpitch) = camera::mojang_mouse_delta_radians(
                     dx,
@@ -1149,16 +1242,14 @@ mod modern_ui_input_isolation_tests {
     #[test]
     fn modern_ui_blocks_pointer_and_wheel_passthrough() {
         let wheel = WindowEvent::MouseWheel {
-            // SAFETY: Test-only dummy `DeviceId` never dereferenced by OS APIs.
-            device_id: unsafe { std::mem::zeroed() },
+            device_id: winit::event::DeviceId::dummy(),
             delta: MouseScrollDelta::LineDelta(0.0, 1.0),
             phase: TouchPhase::Moved,
         };
         assert!(should_block_modern_ui_event(&wheel));
 
         let moved = WindowEvent::CursorMoved {
-            // SAFETY: Test-only dummy `DeviceId` never dereferenced by OS APIs.
-            device_id: unsafe { std::mem::zeroed() },
+            device_id: winit::event::DeviceId::dummy(),
             position: winit::dpi::PhysicalPosition::new(100.0, 200.0),
         };
         assert!(should_block_modern_ui_event(&moved));

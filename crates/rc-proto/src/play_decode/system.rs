@@ -152,14 +152,31 @@ impl VanillaClientConn {
                 let id = read_i64_be(body, &mut c)?;
                 Ok(Some(WorldEvent::KeepAlive { id }))
             }
+            0x33 => {
+                // login (26.4.1 official): entity_id (i32) at byte 0
+                Self::parse_play_event(0x2C, body)
+            }
+            0x3F => {
+                // ping (26.4.1 Play S2C): id (i32) -> must echo C2S Pong (0x2D)
+                let id = read_i32_be(body, &mut c)?;
+                Ok(Some(WorldEvent::Ping { id }))
+            }
+            0x42 => {
+                // player_abilities (26.4.1 official): flags, fly_speed, fov_modifier
+                Self::parse_play_event(0x39, body)
+            }
             0x4A => {
                 let p = Self::parse_player_position_sync(body)?;
                 Ok(Some(WorldEvent::Teleport {
                     x: p.x,
                     y: p.y,
                     z: p.z,
+                    vx: p.vx,
+                    vy: p.vy,
+                    vz: p.vz,
                     yaw: p.yaw,
                     pitch: p.pitch,
+                    relatives: p.relatives,
                     teleport_id: p.teleport_id,
                 }))
             }
@@ -176,9 +193,12 @@ impl VanillaClientConn {
             }
             0x55 => {
                 // respawn (26.4.1): dimension_type (VarInt), dimension_name (String)
-                let _dim_type = read_varint(body, &mut c)?;
+                let dim_type = read_varint(body, &mut c)?;
                 let dimension_name = read_string(body, &mut c, 256)?;
-                Ok(Some(WorldEvent::DimensionRespawn { dimension_name }))
+                Ok(Some(WorldEvent::DimensionRespawn {
+                    dimension_type_id: Some(dim_type),
+                    dimension_name,
+                }))
             }
             0x6A => {
                 // set_experience (26.4.1): progress (f32), level (VarInt), total_xp (VarInt)
@@ -301,23 +321,22 @@ impl VanillaClientConn {
             0x27 => Ok(Some(WorldEvent::KeepAlive {
                 id: read_i64_be(body, &mut c)?,
             })),
+            0x36 => Ok(Some(WorldEvent::Ping {
+                id: read_i32_be(body, &mut c)?,
+            })),
             0x41 => {
-                let teleport_id = read_varint(body, &mut c)?;
-                let x = read_f64_be(body, &mut c)?;
-                let y = read_f64_be(body, &mut c)?;
-                let z = read_f64_be(body, &mut c)?;
-                let _vx = read_f64_be(body, &mut c)?;
-                let _vy = read_f64_be(body, &mut c)?;
-                let _vz = read_f64_be(body, &mut c)?;
-                let yaw = read_f32_be(body, &mut c)?;
-                let pitch = read_f32_be(body, &mut c)?;
+                let p = Self::parse_player_position_sync(body)?;
                 Ok(Some(WorldEvent::Teleport {
-                    x,
-                    y,
-                    z,
-                    yaw,
-                    pitch,
-                    teleport_id,
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    vx: p.vx,
+                    vy: p.vy,
+                    vz: p.vz,
+                    yaw: p.yaw,
+                    pitch: p.pitch,
+                    relatives: p.relatives,
+                    teleport_id: p.teleport_id,
                 }))
             }
             0x39 => {
@@ -341,9 +360,12 @@ impl VanillaClientConn {
             }
             0x4B => {
                 // Respawn (1.21.4): dimension_type (VarInt), dimension_name (String)
-                let _dim_type = read_varint(body, &mut c)?;
+                let dim_type = read_varint(body, &mut c)?;
                 let dimension_name = read_string(body, &mut c, 256)?;
-                Ok(Some(WorldEvent::DimensionRespawn { dimension_name }))
+                Ok(Some(WorldEvent::DimensionRespawn {
+                    dimension_type_id: Some(dim_type),
+                    dimension_name,
+                }))
             }
             0x60 => {
                 // SetExperience (1.21.4): progress (f32), level (VarInt), total_xp (VarInt)

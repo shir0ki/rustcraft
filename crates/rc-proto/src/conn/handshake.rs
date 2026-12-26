@@ -274,7 +274,6 @@ impl VanillaClientConn {
             stream,
             state: ConnState::Login,
             compression_threshold: None,
-            pending_compression_threshold: None,
             protocol_version,
             cipher_tx: None,
             cipher_rx: None,

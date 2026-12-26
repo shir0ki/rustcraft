@@ -5,6 +5,7 @@
 
 #[cfg(feature = "offline-sandbox")]
 pub mod anvil;
+pub mod json;
 pub mod vanilla_blocks;
 pub use vanilla_blocks::{
     Aabb, BlockDigSpec, DigToolKind, SmallBoxes, block_dig_spec, query_block_collision_boxes,
@@ -807,6 +808,11 @@ impl BlockRegistry {
         self.get(self.water_state_id)
     }
 
+    #[inline]
+    pub fn water_state_id(&self) -> BlockStateId {
+        self.water_state_id
+    }
+
     /// Direct atlas tile for `block/water_overlay` (used on water side walls adjacent to glass).
     #[inline]
     pub fn water_overlay_tile(&self) -> Option<u16> {
@@ -1307,6 +1313,15 @@ impl World {
         }
     }
 
+    /// Returns `true` if at least one section in chunk column `(cx, cz)` is currently loaded.
+    pub fn has_chunk_column(&self, cx: i32, cz: i32) -> bool {
+        if self.sections.is_empty() {
+            return false;
+        }
+        (-4..=24).any(|sy| self.sections.contains_key(&SectionPos::new(cx, sy, cz)))
+            || self.sections.keys().any(|sp| sp.x == cx && sp.z == cz)
+    }
+
     /// Number of distinct loaded chunk columns `(cx, cz)`.
     pub fn loaded_chunk_count(&self) -> usize {
         let mut cols = std::collections::HashSet::with_capacity(self.sections.len() / 8 + 1);
@@ -1586,7 +1601,7 @@ fn move_file_ex_replace(tmp: &std::path::Path, dst: &std::path::Path) -> std::io
 }
 
 #[allow(dead_code)]
-pub(crate) fn atomic_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+pub fn atomic_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let mut last_err = std::io::Error::other("atomic replace failed");
@@ -2002,5 +2017,63 @@ mod v79_chunk_lifecycle_tests {
         sec.try_compact();
         assert!(sec.is_empty());
         verify_all(&sec, &truth);
+    }
+}
+
+#[cfg(test)]
+mod p1_f5_world_tests {
+    use super::*;
+
+    #[test]
+    fn has_chunk_column_reflects_loaded_sections() {
+        let mut world = World::new();
+        assert!(!world.has_chunk_column(0, 0));
+        world.set_block(4, 64, 4, BlockStateId(1));
+        assert!(world.has_chunk_column(0, 0));
+        assert!(!world.has_chunk_column(1, 0));
+    }
+
+    #[test]
+    fn hopper_cauldron_and_directional_anvil_have_accurate_collision_boxes() {
+        const BLOCKS_JSON: &str = r#"{
+            "minecraft:air": { "states": [{ "id": 0, "default": true }] },
+            "minecraft:cauldron": { "states": [{ "id": 1, "default": true }] },
+            "minecraft:hopper": { "states": [{ "id": 2, "default": true }] },
+            "minecraft:anvil": {
+                "states": [
+                    { "id": 3, "default": true, "properties": { "facing": "north" } },
+                    { "id": 4, "properties": { "facing": "east" } }
+                ]
+            }
+        }"#;
+        let reg = BlockRegistry::from_vanilla_blocks_json(BLOCKS_JSON, |_| Some(1))
+            .expect("parse test blocks.json");
+        let mut world = World::new();
+        let mut boxes = SmallBoxes::new();
+
+        world.set_block(0, 0, 0, BlockStateId(1));
+        query_block_collision_boxes(&world, &reg, 0, 0, 0, &mut boxes);
+        assert_eq!(boxes.len(), 5, "cauldron should have floor + 4 walls");
+
+        world.set_block(0, 0, 0, BlockStateId(2));
+        query_block_collision_boxes(&world, &reg, 0, 0, 0, &mut boxes);
+        assert_eq!(boxes.len(), 5, "hopper should have bowl + 4 walls");
+
+        world.set_block(0, 0, 0, BlockStateId(3));
+        query_block_collision_boxes(&world, &reg, 0, 0, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        let anvil_n = boxes.as_slice()[0];
+        world.set_block(0, 0, 0, BlockStateId(4));
+        query_block_collision_boxes(&world, &reg, 0, 0, 0, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        let anvil_e = boxes.as_slice()[0];
+        let n_dx = anvil_n.max[0] - anvil_n.min[0];
+        let n_dz = anvil_n.max[2] - anvil_n.min[2];
+        let e_dx = anvil_e.max[0] - anvil_e.min[0];
+        let e_dz = anvil_e.max[2] - anvil_e.min[2];
+        assert!(
+            (n_dx - e_dz).abs() < 1e-4 && (n_dz - e_dx).abs() < 1e-4 && (n_dx - e_dx).abs() > 0.2,
+            "directional anvil should rotate its X/Z footprint between north and east: N=({n_dx},{n_dz}) E=({e_dx},{e_dz})"
+        );
     }
 }

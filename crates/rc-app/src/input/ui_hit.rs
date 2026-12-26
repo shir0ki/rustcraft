@@ -31,8 +31,17 @@ impl App {
         if self.loading.is_some() {
             return;
         }
-        // R57 (v57): Interactive rich-text chat ClickEvent & external URL confirmation modal
+        // R57 (v57) / P1-F7-02: Interactive rich-text chat ClickEvent & external URL confirmation modal.
+        // Always release held mining / shield-blocking state on MouseInput::Released even in Chat.
         if self.screen == ScreenState::Chat {
+            if state == ElementState::Released {
+                if button == MouseButton::Left {
+                    self.reset_mining();
+                } else if button == MouseButton::Right {
+                    self.fp_arm.shield_blocking = false;
+                }
+                return;
+            }
             if state == ElementState::Pressed && button == MouseButton::Left {
                 let (nx, ny) = self.cursor_ndc;
                 if self.vanilla_modals.pending_chat_url.is_some() {
@@ -54,11 +63,15 @@ impl App {
                     self.audio.play(SoundEvent::UiClick);
                     match ce {
                         rc_proto::text_component::ClickEvent::OpenUrl(url) => {
-                            let lower = url.trim().to_ascii_lowercase();
-                            if lower.starts_with("https://") || lower.starts_with("http://") {
-                                self.vanilla_modals.pending_chat_url = Some(url);
+                            if !self.settings.video.chat_web_links {
+                                self.set_toast("Web links are disabled in Chat Settings".to_owned());
                             } else {
-                                self.set_toast("Blocked unsafe non-HTTP(S) link".to_owned());
+                                let lower = url.trim().to_ascii_lowercase();
+                                if lower.starts_with("https://") || lower.starts_with("http://") {
+                                    self.vanilla_modals.pending_chat_url = Some(url);
+                                } else {
+                                    self.set_toast("Blocked unsafe non-HTTP(S) link".to_owned());
+                                }
                             }
                         }
                         rc_proto::text_component::ClickEvent::RunCommand(cmd) => {
@@ -92,7 +105,10 @@ impl App {
         }
         if state == ElementState::Released {
             if self.inventory.quick_craft.active
-                && matches!(button, MouseButton::Left | MouseButton::Right)
+                && matches!(
+                    button,
+                    MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                )
             {
                 if let Some(tx) = self.inventory.finish_quick_craft(&mut self.offhand_slot) {
                     self.send_click_tx(tx);

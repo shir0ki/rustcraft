@@ -183,6 +183,9 @@ pub(crate) struct App {
     pub(crate) cursor_grab_confined: bool,
     /// N43 (v212): Last physical cursor position for non-Raw-Input relative look delta.
     pub(crate) last_cursor_phys: Option<(f64, f64)>,
+    /// P1-F7-03: Discard the first raw `DeviceEvent::MouseMotion` delta after transitioning
+    /// from ungrabbed -> grabbed to prevent camera whip-snapping.
+    pub(crate) skip_first_mouse_motion: bool,
     /// N44 (v213): Vanilla F3 chord state machine preventing accidental debug HUD toggle on F3 release.
     pub(crate) f3_chord: input::F3ChordState,
     /// N45 (v214): Edge flag so bow full-charge rumble fires once per draw.
@@ -233,9 +236,6 @@ pub(crate) struct App {
     pub(crate) teams: vanilla_systems::TeamRegistry,
     pub(crate) world_border: vanilla_systems::WorldBorderState,
     pub(crate) frame_graph: vanilla_systems::FrameTimeGraph,
-    #[allow(dead_code)]
-    pub(crate) keybinds: vanilla_systems::KeybindConfig,
-    pub(crate) sound_mixer: vanilla_systems::SoundMixerConfig,
     pub(crate) riding_vehicle_id: Option<i32>,
     pub(crate) riding_vehicle_vel: SimVec3,
     pub(crate) riding_vehicle_yaw: f32,
@@ -244,8 +244,6 @@ pub(crate) struct App {
     pub(crate) last_vehicle_input_flags: u8,
     pub(crate) local_chest_elytra_intact: bool,
     pub(crate) elytra_firework_boost_ticks: u8,
-    #[allow(dead_code)]
-    pub(crate) lan_servers: Vec<rc_proto::lan_discovery::LanServer>,
     #[cfg(feature = "bedrock-experimental")]
     pub(crate) recipe_book: ui::bedrock_recipe_book::BedrockRecipeBookState,
     pub(crate) subtitles: ui::subtitles::SubtitleOverlayState,
@@ -253,7 +251,6 @@ pub(crate) struct App {
     pub(crate) scanned_resource_packs: Vec<assets::ScannedResourcePack>,
     pub(crate) resource_packs_snapshot: Vec<String>,
     pub(crate) active_server_pack_path: Option<PathBuf>,
-    pub(crate) atlas_animator: vanilla_visuals::AnimatedAtlasDriver,
     pub(crate) map_store: vanilla_visuals::MapCanvasStore,
     pub(crate) elytra_gliding: bool,
     pub(crate) last_jump_tap_secs: f32,
@@ -272,6 +269,10 @@ pub(crate) struct App {
     pub(crate) clock_wobble: assets::WobbleNeedle,
     /// Lightweight metadata-only atlas snapshot for 26.4.1 item model evaluation (Track F2).
     pub(crate) item_model_atlas: assets::VanillaAtlas,
+    /// Official 256×256 biome colormaps loaded from JAR / resource pack stack (falls back to analytic).
+    pub(crate) grass_colormap: rc_data::colormap::BiomeColormap,
+    pub(crate) foliage_colormap: rc_data::colormap::BiomeColormap,
+    pub(crate) dry_foliage_colormap: rc_data::colormap::BiomeColormap,
     pub(crate) last_compass_frame: Option<usize>,
     pub(crate) last_recovery_frame: Option<usize>,
     pub(crate) last_clock_frame: Option<usize>,
@@ -283,7 +284,6 @@ pub(crate) struct App {
     pub(crate) fp_arm: vanilla_models::FirstPersonArmState,
     pub(crate) spectator: vanilla_models::SpectatorState,
     pub(crate) totem_anim: vanilla_atmosphere::TotemPopAnim,
-    pub(crate) clouds_3d: vanilla_atmosphere::FancyCloudLayer,
     pub(crate) ambience: vanilla_sounds::VanillaAmbienceState,
     pub(crate) i18n: i18n::VanillaI18n,
     pub(crate) screen_filters: vanilla_polish::ScreenFilterState,
@@ -292,7 +292,6 @@ pub(crate) struct App {
     pub(crate) ime_allowed_cached: bool,
     pub(crate) ime_cursor_cached: (i32, i32),
     pub(crate) chat_editor: input::TextEditBuffer,
-    pub(crate) skin_cache: vanilla_polish::SkinAtlasCache,
     pub(crate) combat: rc_sim::vanilla_mechanics::CombatState,
     pub(crate) registry_store: rc_proto::java_registry::VanillaRegistryStore,
     pub(crate) async_mesher: rc_mesh::async_pool::PriorityMeshPool,
@@ -317,6 +316,8 @@ pub(crate) struct App {
     #[cfg(feature = "offline-sandbox")]
     pub(crate) local_server: Option<local_server::LocalJavaServer>,
     pub(crate) pending_local_connect: Option<(String, u16, Instant)>,
+    #[cfg(feature = "offline-sandbox")]
+    pub(crate) local_server_bind_retries: u8,
     #[cfg(feature = "offline-sandbox")]
     pub(crate) pending_local_world_cfg: Option<local_server::LocalWorldConfig>,
     #[cfg(feature = "offline-sandbox")]
@@ -571,6 +572,7 @@ impl App {
             cursor_grabbed: false,
             cursor_grab_confined: false,
             last_cursor_phys: None,
+            skip_first_mouse_motion: false,
             f3_chord: input::F3ChordState::default(),
             bow_full_rumbled: false,
             keys: HashSet::new(),
@@ -621,13 +623,6 @@ impl App {
             teams: vanilla_systems::TeamRegistry::default(),
             world_border: vanilla_systems::WorldBorderState::default(),
             frame_graph: vanilla_systems::FrameTimeGraph::default(),
-            keybinds: vanilla_systems::KeybindConfig::load(
-                &save_path
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("keybinds.cfg"),
-            ),
-            sound_mixer: vanilla_systems::SoundMixerConfig::default(),
             riding_vehicle_id: None,
             riding_vehicle_vel: SimVec3::default(),
             riding_vehicle_yaw: 0.0,
@@ -636,7 +631,6 @@ impl App {
             last_vehicle_input_flags: 0,
             local_chest_elytra_intact: false,
             elytra_firework_boost_ticks: 0,
-            lan_servers: Vec::new(),
             #[cfg(feature = "bedrock-experimental")]
             recipe_book: ui::bedrock_recipe_book::BedrockRecipeBookState::default(),
             subtitles: {
@@ -652,7 +646,6 @@ impl App {
             scanned_resource_packs: Vec::new(),
             resource_packs_snapshot: Vec::new(),
             active_server_pack_path: None,
-            atlas_animator: vanilla_visuals::AnimatedAtlasDriver::default(),
             map_store: vanilla_visuals::MapCanvasStore::default(),
             elytra_gliding: false,
             last_jump_tap_secs: -10.0,
@@ -670,6 +663,15 @@ impl App {
             recovery_wobble: assets::WobbleNeedle::default(),
             clock_wobble: assets::WobbleNeedle::default(),
             item_model_atlas: assets::VanillaAtlas::empty_for_tests(),
+            grass_colormap: rc_data::colormap::BiomeColormap::analytic_fallback(
+                rc_data::colormap::ColormapKind::Grass,
+            ),
+            foliage_colormap: rc_data::colormap::BiomeColormap::analytic_fallback(
+                rc_data::colormap::ColormapKind::Foliage,
+            ),
+            dry_foliage_colormap: rc_data::colormap::BiomeColormap::analytic_fallback(
+                rc_data::colormap::ColormapKind::DryFoliage,
+            ),
             last_compass_frame: None,
             last_recovery_frame: None,
             last_clock_frame: None,
@@ -681,7 +683,6 @@ impl App {
             fp_arm: vanilla_models::FirstPersonArmState::default(),
             spectator: vanilla_models::SpectatorState::default(),
             totem_anim: vanilla_atmosphere::TotemPopAnim::default(),
-            clouds_3d: vanilla_atmosphere::FancyCloudLayer::default(),
             ambience: vanilla_sounds::VanillaAmbienceState::default(),
             i18n: i18n::VanillaI18n::default(),
             screen_filters: vanilla_polish::ScreenFilterState {
@@ -693,7 +694,6 @@ impl App {
             ime_allowed_cached: false,
             ime_cursor_cached: (-1, -1),
             chat_editor: input::TextEditBuffer::new(256),
-            skin_cache: vanilla_polish::SkinAtlasCache::default(),
             combat: rc_sim::vanilla_mechanics::CombatState::default(),
             registry_store: rc_proto::java_registry::VanillaRegistryStore::default(),
             async_mesher: rc_mesh::async_pool::PriorityMeshPool::new(),
@@ -711,6 +711,8 @@ impl App {
             #[cfg(feature = "offline-sandbox")]
             local_server: None,
             pending_local_connect: None,
+            #[cfg(feature = "offline-sandbox")]
+            local_server_bind_retries: 0,
             #[cfg(feature = "offline-sandbox")]
             pending_local_world_cfg: None,
             #[cfg(feature = "offline-sandbox")]
@@ -1000,20 +1002,49 @@ impl App {
                     self.dynamic_item_tiles
                         .fishing_rod_cast
                         .unwrap_or(layers.layer0_tile)
+                } else if let Ok(eval_app) =
+                    crate::assets::gui_icons::evaluate_item_icon_appearance(
+                        &self.item_model_atlas,
+                        self.item_model_atlas.item_definition(def.id),
+                        def.id,
+                        Some(&self.inventory.bundle_contents),
+                        self.compass_wobble.rotation as f32,
+                        self.clock_wobble.rotation as f32,
+                    )
+                {
+                    // Prefer live F18/F19 evaluated tile for dynamic/item-definition items
+                    // (compass, clock, bundle, custom range_dispatch/select) when resolved.
+                    if (self.item_model_atlas.item_definition(def.id).is_some()
+                        || matches!(def.id, "compass" | "recovery_compass" | "clock")
+                        || crate::inventory::tooltip::is_bundle_item_id(def.id))
+                        && eval_app.primary_tile.is_some()
+                    {
+                        eval_app.primary_tile.unwrap_or(layers.layer0_tile)
+                    } else {
+                        layers.layer0_tile
+                    }
                 } else {
                     layers.layer0_tile
                 };
+                let glint_override = stack
+                    .components
+                    .as_ref()
+                    .and_then(|c| c.enchantment_glint_override);
                 let stack_ench = stack
                     .components
                     .as_ref()
-                    .map(|c| !c.enchantments.is_empty())
+                    .map(|c| c.has_glint())
                     .unwrap_or(false);
+                let enchanted = match glint_override {
+                    Some(v) => v,
+                    None => stack_ench || (has_ench && def.is_tool_shape),
+                };
                 HotbarIcon {
                     tile_idx: dynamic_tile,
                     tint: layers.layer0_tint,
                     count: stack.count,
                     occupied: true,
-                    enchanted: stack_ench || (has_ench && def.is_tool_shape),
+                    enchanted,
                     durability: self.inventory.hotbar_durability[i],
                     pop_scale: {
                         let t = (self.inventory.pickup_pop_timer[i] / 0.25).clamp(0.0, 1.0);
@@ -1056,6 +1087,7 @@ impl App {
             tint: def.tint,
             is_tool,
             is_shield,
+            shield_pattern_sig: None,
             enchanted: self.has_active_enchant() && def.is_tool_shape,
         }
     }
@@ -1225,10 +1257,28 @@ impl App {
                 player_skin_uuid,
                 player_skin_seed,
                 player_skin_slim,
+                player_skin_layers: self.settings.video.skin_layers_mask & 0x7F,
                 ranged_state,
                 weapon_time: self.start_time.elapsed().as_secs_f32(),
                 is_shield: def.id.contains("shield")
                     || def.name.to_ascii_lowercase().contains("shield"),
+                shield_pattern_sig: stack
+                    .components
+                    .as_ref()
+                    .filter(|c| !c.banner_patterns.is_empty())
+                    .map(|c| {
+                        let layers: Vec<rc_proto::BannerPatternLayer> = c
+                            .banner_patterns
+                            .iter()
+                            .map(|l| rc_proto::BannerPatternLayer {
+                                pattern: l.pattern.clone(),
+                                color: rc_proto::item_components::dye_color_name(l.color)
+                                    .to_ascii_lowercase()
+                                    .replace(' ', "_"),
+                            })
+                            .collect();
+                        crate::assets::banner_pattern_signature([1.0, 1.0, 1.0], &layers)
+                    }),
                 shield_block_blend: self.shield_block_blend,
                 hand_use_pose: if self.item_use_secs > 0.001 {
                     if matches!(def.action, rc_data::items::ItemAction::Food { .. }) {
@@ -1323,9 +1373,11 @@ impl App {
                 player_skin_uuid,
                 player_skin_seed,
                 player_skin_slim,
+                player_skin_layers: self.settings.video.skin_layers_mask & 0x7F,
                 ranged_state: renderer::RangedWeaponState::None,
                 weapon_time: self.start_time.elapsed().as_secs_f32(),
                 is_shield: false,
+                shield_pattern_sig: None,
                 shield_block_blend: self.shield_block_blend,
                 hand_use_pose: renderer::HandUsePose::None,
                 active_map: None,

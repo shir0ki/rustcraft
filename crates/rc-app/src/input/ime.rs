@@ -298,13 +298,13 @@ impl App {
                 self.ime_state.clear_preedit();
                 if self.vanilla_modals.cmd_block_open && !text.is_empty() {
                     for ch in text.chars() {
-                        if !ch.is_control() && self.vanilla_modals.cmd_block_command.len() < 32500 {
+                        if !ch.is_control() && self.vanilla_modals.cmd_block_command.chars().count() < 32500 {
                             self.vanilla_modals.cmd_block_command.push(ch);
                         }
                     }
                 } else if self.vanilla_modals.struct_block_open && !text.is_empty() {
                     for ch in text.chars() {
-                        if !ch.is_control() && self.vanilla_modals.struct_block_name.len() < 128 {
+                        if !ch.is_control() && self.vanilla_modals.struct_block_name.chars().count() < 128 {
                             self.vanilla_modals.struct_block_name.push(ch);
                         }
                     }
@@ -359,7 +359,7 @@ impl App {
                 {
                     for ch in text.chars() {
                         if !ch.is_control()
-                            && self.inventory.recipe_book_panel.search_query.len() < 32
+                            && self.inventory.recipe_book_panel.search_query.chars().count() < 32
                         {
                             self.inventory.recipe_book_panel.search_query.push(ch);
                         }
@@ -382,7 +382,12 @@ impl App {
                     let avail =
                         50usize.saturating_sub(self.vanilla_modals.anvil_rename.chars().count());
                     let clean = crate::platform::sanitize_clipboard_text(&text, avail);
-                    self.vanilla_modals.anvil_rename.push_str(&clean);
+                    if !clean.is_empty() {
+                        self.vanilla_modals.anvil_rename.push_str(&clean);
+                        if let Some(net) = self.net.as_ref() {
+                            net.send_rename_item(self.vanilla_modals.anvil_rename.clone());
+                        }
+                    }
                 } else if self.screen == ScreenState::EditWorld && !text.is_empty() {
                     for ch in text.chars() {
                         if !ch.is_control()

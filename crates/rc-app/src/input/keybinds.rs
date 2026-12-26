@@ -39,97 +39,7 @@ impl F3ChordState {
     }
 }
 
-/// F46 (v126): Group of action slots bound to the exact same key name.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KeybindConflictGroup {
-    pub key_name: String,
-    pub action_indices: Vec<usize>,
-}
-
-/// F46 (v126): Snapshot of all duplicate keybindings in `ControlSettings`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct KeybindConflictSummary {
-    pub conflicting_indices: std::collections::HashSet<usize>,
-    pub groups: Vec<KeybindConflictGroup>,
-}
-
-impl KeybindConflictSummary {
-    pub fn has_conflict(&self, idx: usize) -> bool {
-        self.conflicting_indices.contains(&idx)
-    }
-
-    pub fn conflict_count(&self) -> usize {
-        self.conflicting_indices.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.conflicting_indices.is_empty()
-    }
-
-    /// Return other action indices that share the same key as `idx`.
-    pub fn conflict_partners(&self, idx: usize) -> Vec<usize> {
-        for group in &self.groups {
-            if group.action_indices.contains(&idx) {
-                return group
-                    .action_indices
-                    .iter()
-                    .copied()
-                    .filter(|&other| other != idx)
-                    .collect();
-            }
-        }
-        Vec::new()
-    }
-
-    pub fn summary_banner_text(&self) -> Option<String> {
-        let count = self.conflict_count();
-        if count == 0 {
-            return None;
-        }
-        Some(format!(
-            "检测到 {count} 项重复按键绑定（红色高亮），可点击「恢复默认」重置"
-        ))
-    }
-}
-
-/// F46 (v126): Detect all duplicate non-empty key bindings across `ControlSettings`.
-pub fn detect_keybind_conflicts(cfg: &crate::settings::ControlSettings) -> KeybindConflictSummary {
-    let mut by_key: std::collections::BTreeMap<String, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for idx in 0..crate::settings::KEYBIND_COUNT {
-        if let Some(raw_key) = cfg.bind_of(idx) {
-            let trimmed = raw_key.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            by_key
-                .entry(trimmed.to_ascii_uppercase())
-                .or_default()
-                .push(idx);
-        }
-    }
-
-    let mut summary = KeybindConflictSummary::default();
-    for (key_name, indices) in by_key {
-        if indices.len() > 1 {
-            for &idx in &indices {
-                summary.conflicting_indices.insert(idx);
-            }
-            summary.groups.push(KeybindConflictGroup {
-                key_name,
-                action_indices: indices,
-            });
-        }
-    }
-    summary
-}
-
-/// F46 (v126): Restore all keybindings in `ControlSettings` to defaults and return how many changed.
-pub fn reset_keybinds_to_default(cfg: &mut crate::settings::ControlSettings) -> usize {
-    let changed = cfg.modified_count();
-    cfg.reset_all();
-    changed
-}
+pub use rc_config::settings::{detect_keybind_conflicts, reset_keybinds_to_default};
 
 impl App {
     pub(super) fn handle_keyboard_input(
@@ -398,14 +308,14 @@ impl App {
                         self.language_scroll = 0;
                     }
                     Key::Named(NamedKey::Space) => {
-                        if self.language_search.len() < 32 {
+                        if self.language_search.chars().count() < 32 {
                             self.language_search.push(' ');
                             self.language_scroll = 0;
                         }
                     }
                     Key::Character(txt) => {
                         for ch in txt.chars() {
-                            if !ch.is_control() && self.language_search.len() < 32 {
+                            if !ch.is_control() && self.language_search.chars().count() < 32 {
                                 self.language_search.push(ch);
                                 self.language_scroll = 0;
                             }
@@ -433,14 +343,14 @@ impl App {
                         self.world_scroll = 0;
                     }
                     Key::Named(NamedKey::Space) => {
-                        if self.world_search.len() < 32 {
+                        if self.world_search.chars().count() < 32 {
                             self.world_search.push(' ');
                             self.world_scroll = 0;
                         }
                     }
                     Key::Character(txt) => {
                         for ch in txt.chars() {
-                            if !ch.is_control() && self.world_search.len() < 32 {
+                            if !ch.is_control() && self.world_search.chars().count() < 32 {
                                 self.world_search.push(ch);
                                 self.world_scroll = 0;
                             }
@@ -467,14 +377,14 @@ impl App {
                         self.inventory.recipe_book_panel.search_query.pop();
                     }
                     Key::Named(NamedKey::Space) => {
-                        if self.inventory.recipe_book_panel.search_query.len() < 32 {
+                        if self.inventory.recipe_book_panel.search_query.chars().count() < 32 {
                             self.inventory.recipe_book_panel.search_query.push(' ');
                         }
                     }
                     Key::Character(txt) => {
                         for ch in txt.chars() {
                             if !ch.is_control()
-                                && self.inventory.recipe_book_panel.search_query.len() < 32
+                                && self.inventory.recipe_book_panel.search_query.chars().count() < 32
                             {
                                 self.inventory.recipe_book_panel.search_query.push(ch);
                             }
@@ -640,12 +550,25 @@ impl App {
             return;
         }
 
+        // P1-F7-04: While an OS IME composition (preedit) is active, let the IME consume
+        // Enter / Escape / Backspace instead of triggering in-game send/close/delete actions.
+        if !self.ime_state.preedit.is_empty()
+            && matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Backspace)
+            )
+        {
+            return;
+        }
+
         if self.vanilla_modals.cmd_block_open {
             if event.state == ElementState::Pressed {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         self.vanilla_modals.cmd_block_open = false;
-                        self.set_cursor_grab(true);
+                        if self.window_focused && self.screen.captures_cursor() {
+                            self.set_cursor_grab(true);
+                        }
                         return;
                     }
                     Key::Named(NamedKey::Enter) => {
@@ -663,7 +586,9 @@ impl App {
                             );
                         }
                         self.vanilla_modals.cmd_block_open = false;
-                        self.set_cursor_grab(true);
+                        if self.window_focused && self.screen.captures_cursor() {
+                            self.set_cursor_grab(true);
+                        }
                         self.set_toast("已发送命令方块更新");
                         return;
                     }
@@ -672,7 +597,7 @@ impl App {
                         return;
                     }
                     Key::Named(NamedKey::Space) => {
-                        if self.vanilla_modals.cmd_block_command.len() < 32500 {
+                        if self.vanilla_modals.cmd_block_command.chars().count() < 32500 {
                             self.vanilla_modals.cmd_block_command.push(' ');
                         }
                         return;
@@ -683,7 +608,7 @@ impl App {
                         if !ctrl {
                             for ch in txt.chars() {
                                 if !ch.is_control()
-                                    && self.vanilla_modals.cmd_block_command.len() < 32500
+                                    && self.vanilla_modals.cmd_block_command.chars().count() < 32500
                                 {
                                     self.vanilla_modals.cmd_block_command.push(ch);
                                 }
@@ -702,7 +627,9 @@ impl App {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         self.vanilla_modals.struct_block_open = false;
-                        self.set_cursor_grab(true);
+                        if self.window_focused && self.screen.captures_cursor() {
+                            self.set_cursor_grab(true);
+                        }
                         return;
                     }
                     Key::Named(NamedKey::Enter) => {
@@ -711,7 +638,9 @@ impl App {
                             net.send_set_structure_block(payload);
                         }
                         self.vanilla_modals.struct_block_open = false;
-                        self.set_cursor_grab(true);
+                        if self.window_focused && self.screen.captures_cursor() {
+                            self.set_cursor_grab(true);
+                        }
                         self.set_toast("已发送结构方块更新");
                         return;
                     }
@@ -725,7 +654,7 @@ impl App {
                         if !ctrl {
                             for ch in txt.chars() {
                                 if !ch.is_control()
-                                    && self.vanilla_modals.struct_block_name.len() < 128
+                                    && self.vanilla_modals.struct_block_name.chars().count() < 128
                                 {
                                     self.vanilla_modals.struct_block_name.push(ch);
                                 }
@@ -744,7 +673,9 @@ impl App {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         self.vanilla_modals.social_open = false;
-                        self.set_cursor_grab(true);
+                        if self.window_focused && self.screen.captures_cursor() {
+                            self.set_cursor_grab(true);
+                        }
                         return;
                     }
                     Key::Named(NamedKey::Backspace) => {
@@ -853,19 +784,32 @@ impl App {
             match &event.logical_key {
                 Key::Named(NamedKey::Backspace) => {
                     self.vanilla_modals.anvil_rename.pop();
+                    if let Some(net) = self.net.as_ref() {
+                        net.send_rename_item(self.vanilla_modals.anvil_rename.clone());
+                    }
                     return;
                 }
                 Key::Named(NamedKey::Space) => {
                     if self.vanilla_modals.anvil_rename.chars().count() < 50 {
                         self.vanilla_modals.anvil_rename.push(' ');
+                        if let Some(net) = self.net.as_ref() {
+                            net.send_rename_item(self.vanilla_modals.anvil_rename.clone());
+                        }
                     }
                     return;
                 }
                 Key::Character(txt) => {
+                    let mut changed = false;
                     for ch in txt.chars() {
                         if !ch.is_control() && self.vanilla_modals.anvil_rename.chars().count() < 50
                         {
                             self.vanilla_modals.anvil_rename.push(ch);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if let Some(net) = self.net.as_ref() {
+                            net.send_rename_item(self.vanilla_modals.anvil_rename.clone());
                         }
                     }
                     return;
@@ -1161,6 +1105,9 @@ impl App {
                                     | crate::debug_overlays::DebugChordAction::ReloadResourcePacksAndAudio
                                     | crate::debug_overlays::DebugChordAction::ReloadAudioAndSubtitles
                                     | crate::debug_overlays::DebugChordAction::ReloadChunks
+                                    | crate::debug_overlays::DebugChordAction::CycleRenderDistance
+                                    | crate::debug_overlays::DebugChordAction::ToggleCreativeSpectator
+                                    | crate::debug_overlays::DebugChordAction::TogglePauseOnLostFocus
                                 )
                             ) => {
                                 use crate::debug_overlays::DebugChordAction;
@@ -1229,6 +1176,50 @@ impl App {
                                             r.upload_meshes(Vec::new());
                                         }
                                         self.push_chat("[Debug]: Reloaded all chunks".to_owned());
+                                        return;
+                                    }
+                                    Some(DebugChordAction::CycleRenderDistance) if is_java => {
+                                        self.f3_chord.mark_chord_used();
+                                        let shift = self.keys.contains(&KeyCode::ShiftLeft)
+                                            || self.keys.contains(&KeyCode::ShiftRight);
+                                        let cur = self.settings.video.render_distance as i32;
+                                        let next = if shift {
+                                            (cur - 1).max(2)
+                                        } else {
+                                            (cur + 1).min(32)
+                                        } as u8;
+                                        self.settings.video.render_distance = next;
+                                        self.push_chat(format!("[Debug]: Render Distance: {next}"));
+                                        self.set_toast(format!("渲染距离 (F3+F): {next} 区块"));
+                                        return;
+                                    }
+                                    Some(DebugChordAction::ToggleCreativeSpectator) if is_java => {
+                                        self.f3_chord.mark_chord_used();
+                                        let cmd = self.debug_tools.toggle_f3_n();
+                                        self.spectator.active = cmd.contains("spectator");
+                                        if let Some(net) = &self.net {
+                                            net.send_chat(cmd);
+                                        }
+                                        self.push_chat(format!("[Debug]: {cmd}"));
+                                        self.set_toast(format!(
+                                            "游戏模式 (F3+N): {}",
+                                            if self.spectator.active { "旁观" } else { "创造" }
+                                        ));
+                                        return;
+                                    }
+                                    Some(DebugChordAction::TogglePauseOnLostFocus) => {
+                                        self.f3_chord.mark_chord_used();
+                                        self.debug_tools.pause_on_lost_focus =
+                                            !self.debug_tools.pause_on_lost_focus;
+                                        let en = self.debug_tools.pause_on_lost_focus;
+                                        self.push_chat(format!(
+                                            "[Debug]: Pause on lost focus: {}",
+                                            if en { "enabled" } else { "disabled" }
+                                        ));
+                                        self.set_toast(format!(
+                                            "失焦自动暂停 (F3+P): {}",
+                                            if en { "开启" } else { "关闭" }
+                                        ));
                                         return;
                                     }
                                     _ => {}
@@ -1317,7 +1308,7 @@ impl App {
                             }
                             KeyCode::KeyQ if self.keys.contains(&KeyCode::F3) && self.edition_state.edition == rc_proto::ServerEdition::Java => {
                                 self.f3_chord.mark_chord_used();
-                                self.push_chat("F3+1 Pie | F3+2 FPS | F3+3 Net | F3+A Chunks | F3+B Hitboxes | F3+C Coords | F3+D Clear Chat | F3+G Borders | F3+H Tooltips | F3+I Inspect | F3+L Diag | F3+N Mode | F3+S Audio | F3+T Packs".to_owned());
+                                self.push_chat("F3+1 Pie | F3+2 FPS | F3+3 Net | F3+A Chunks | F3+B Hitboxes | F3+C Coords | F3+F RenderDist | F3+N Creative/Spec | F3+P PauseOnBlur | F3+D Clear Chat | F3+G Borders | F3+H Tooltips | F3+I Inspect | F3+L Diag | F3+N Mode | F3+S Audio | F3+T Packs".to_owned());
                             }
                             KeyCode::KeyD if f3_held => {
                                 self.f3_chord.mark_chord_used();
@@ -1638,67 +1629,6 @@ impl App {
     }
 }
 
-#[cfg(test)]
-mod f37_chord_state_tests {
-    use super::F3ChordState;
-
-    #[test]
-    fn f3_chord_suppresses_hud_toggle_when_shortcut_fires() {
-        let mut st = F3ChordState::default();
-        assert!(!st.on_f3_press(false));
-        st.mark_chord_used();
-        assert!(!st.on_f3_release());
-
-        // Plain F3 press + release toggles HUD
-        assert!(!st.on_f3_press(false));
-        assert!(st.on_f3_release());
-
-        // Alt+F3 triggers profiler immediately and suppresses HUD toggle on release
-        assert!(st.on_f3_press(true));
-        assert!(!st.on_f3_release());
-    }
-}
-
-#[cfg(test)]
-mod f46_keybind_conflict_tests {
-    use super::{detect_keybind_conflicts, reset_keybinds_to_default};
-    use crate::settings::ControlSettings;
-
-    #[test]
-    fn f46_detect_keybind_conflicts_identifies_duplicates_and_ignores_unbound() {
-        let mut cfg = ControlSettings::default();
-        assert!(detect_keybind_conflicts(&cfg).is_empty());
-
-        // Bind Jump (4) to the same key as Move Forward (0, "KeyW")
-        cfg.set_bind(4, Some("KeyW".to_owned()));
-        // Unbind two slots (7, 8) — unbound slots must never count as conflicts
-        cfg.set_bind(7, None);
-        cfg.set_bind(8, None);
-
-        let summary = detect_keybind_conflicts(&cfg);
-        assert_eq!(summary.conflict_count(), 2);
-        assert!(summary.has_conflict(0));
-        assert!(summary.has_conflict(4));
-        assert!(!summary.has_conflict(7));
-        assert!(!summary.has_conflict(8));
-        assert_eq!(summary.conflict_partners(4), vec![0]);
-        assert!(summary.summary_banner_text().unwrap().contains("2"));
-    }
-
-    #[test]
-    fn f46_reset_keybinds_to_default_clears_all_conflicts() {
-        let mut cfg = ControlSettings::default();
-        cfg.set_bind(1, Some("KeyW".to_owned()));
-        cfg.set_bind(2, Some("KeyW".to_owned()));
-        assert_eq!(detect_keybind_conflicts(&cfg).conflict_count(), 3);
-
-        let restored = reset_keybinds_to_default(&mut cfg);
-        assert_eq!(restored, 2);
-        assert!(detect_keybind_conflicts(&cfg).is_empty());
-        assert_eq!(cfg.modified_count(), 0);
-    }
-}
-
 // Moved from `settings.rs` so `settings/` has zero `winit` dependency.
 pub fn keycode_to_bind_name(code: winit::keyboard::KeyCode) -> Option<String> {
     use winit::keyboard::KeyCode;
@@ -1786,8 +1716,18 @@ pub fn mouse_button_to_bind_name(button: winit::event::MouseButton) -> Option<St
     }
 }
 
-impl crate::settings::ControlSettings {
-    pub fn matches_keycode(&self, idx: usize, code: winit::keyboard::KeyCode) -> bool {
+pub(crate) trait ControlSettingsInputExt {
+    fn matches_keycode(&self, idx: usize, code: winit::keyboard::KeyCode) -> bool;
+    fn matches_mouse_button(&self, idx: usize, button: winit::event::MouseButton) -> bool;
+    fn is_action_pressed(
+        &self,
+        idx: usize,
+        keys: &std::collections::HashSet<winit::keyboard::KeyCode>,
+    ) -> bool;
+}
+
+impl ControlSettingsInputExt for crate::settings::ControlSettings {
+    fn matches_keycode(&self, idx: usize, code: winit::keyboard::KeyCode) -> bool {
         let Some(bound) = self.bind_of(idx) else {
             return false;
         };
@@ -1795,14 +1735,14 @@ impl crate::settings::ControlSettings {
     }
 
     /// N44 (v213): Match mouse button (including Middle & Side 4/5) against a keybind slot.
-    pub fn matches_mouse_button(&self, idx: usize, button: winit::event::MouseButton) -> bool {
+    fn matches_mouse_button(&self, idx: usize, button: winit::event::MouseButton) -> bool {
         let Some(bound) = self.bind_of(idx) else {
             return false;
         };
         mouse_button_to_bind_name(button).as_deref() == Some(bound)
     }
 
-    pub fn is_action_pressed(
+    fn is_action_pressed(
         &self,
         idx: usize,
         keys: &std::collections::HashSet<winit::keyboard::KeyCode>,
@@ -1812,5 +1752,27 @@ impl crate::settings::ControlSettings {
         };
         keys.iter()
             .any(|&kc| keycode_to_bind_name(kc).as_deref() == Some(bound))
+    }
+}
+
+
+#[cfg(test)]
+mod f37_chord_state_tests {
+    use super::F3ChordState;
+
+    #[test]
+    fn f3_chord_suppresses_hud_toggle_when_shortcut_fires() {
+        let mut st = F3ChordState::default();
+        assert!(!st.on_f3_press(false));
+        st.mark_chord_used();
+        assert!(!st.on_f3_release());
+
+        // Plain F3 press + release toggles HUD
+        assert!(!st.on_f3_press(false));
+        assert!(st.on_f3_release());
+
+        // Alt+F3 triggers profiler immediately and suppresses HUD toggle on release
+        assert!(st.on_f3_press(true));
+        assert!(!st.on_f3_release());
     }
 }

@@ -28,7 +28,7 @@ fn is_wall_connectable(world: &World, registry: &BlockRegistry, x: i32, y: i32, 
     let b = outline_bare_name(&props.name);
     b.ends_with("_wall")
         || b.ends_with("_fence_gate")
-        || b == "iron_bars"
+        || b.ends_with("_bars")
         || b.contains("glass_pane")
 }
 
@@ -63,7 +63,7 @@ fn is_pane_connectable(world: &World, registry: &BlockRegistry, x: i32, y: i32, 
         return true;
     }
     let b = outline_bare_name(&props.name);
-    b == "iron_bars" || b.contains("glass_pane") || b.ends_with("_wall")
+    b.ends_with("_bars") || b.contains("glass_pane") || b.ends_with("_wall")
 }
 
 /// Computes exact 1:1 Vanilla VoxelShape multi-box outline coordinates (local `[x0, y0, z0, x1, y1, z1]`
@@ -161,12 +161,14 @@ pub fn block_outline_boxes(
         return boxes;
     }
 
-    // 2. Slabs
-    if props.shape == rc_world::BlockShape::SlabBottom {
-        return vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]];
-    }
-    if props.shape == rc_world::BlockShape::SlabTop {
-        return vec![[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]];
+    // 2. Slabs (exclude trapdoors & campfires which have dedicated thin outlines below)
+    if !bare.ends_with("_trapdoor") && !bare.ends_with("campfire") {
+        if props.shape == rc_world::BlockShape::SlabBottom {
+            return vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]];
+        }
+        if props.shape == rc_world::BlockShape::SlabTop {
+            return vec![[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]];
+        }
     }
 
     // 3. Fences, Walls, Fence Gates, Bamboo, Chorus Plant
@@ -423,7 +425,7 @@ pub fn block_outline_boxes(
                 _ => [0.0, 0.0, 1.0 - t, 1.0, 1.0, 1.0],
             }];
         }
-        if bare == "chain" {
+        if bare == "chain" || bare.ends_with("_chain") {
             return vec![match prop("axis").unwrap_or("y") {
                 "x" => [0.0, 6.5 / 16.0, 6.5 / 16.0, 1.0, 9.5 / 16.0, 9.5 / 16.0],
                 "z" => [6.5 / 16.0, 6.5 / 16.0, 0.0, 9.5 / 16.0, 9.5 / 16.0, 1.0],
@@ -452,7 +454,12 @@ pub fn block_outline_boxes(
     }
 
     // 6. Torches, Wall Torches, End Rods, Lightning Rods
-    if props.shape == rc_world::BlockShape::Torch {
+    // (exclude buttons, levers, and piston_head which have dedicated boxes below)
+    if props.shape == rc_world::BlockShape::Torch
+        && !bare.ends_with("_button")
+        && bare != "lever"
+        && bare != "piston_head"
+    {
         if bare.contains("wall_torch") {
             return vec![match prop("facing").unwrap_or("north") {
                 "east" => [
@@ -489,7 +496,7 @@ pub fn block_outline_boxes(
                 ],
             }];
         }
-        if bare == "end_rod" || bare == "lightning_rod" {
+        if bare == "end_rod" || bare.ends_with("lightning_rod") {
             return vec![match prop("facing").unwrap_or("up") {
                 "east" | "west" => [0.0, 6.0 / 16.0, 6.0 / 16.0, 1.0, 10.0 / 16.0, 10.0 / 16.0],
                 "north" | "south" => [6.0 / 16.0, 6.0 / 16.0, 0.0, 10.0 / 16.0, 10.0 / 16.0, 1.0],
@@ -506,7 +513,17 @@ pub fn block_outline_boxes(
         ]];
     }
 
-    // 7. Lanterns, Candles, Sea Pickles
+    // 7. Lanterns, Candles, Sea Pickles, Empty Flower Pot
+    if bare == "flower_pot" {
+        return vec![[
+            5.0 / 16.0,
+            0.0,
+            5.0 / 16.0,
+            11.0 / 16.0,
+            6.0 / 16.0,
+            11.0 / 16.0,
+        ]];
+    }
     if props.shape == rc_world::BlockShape::Lantern
         && (bare.contains("lantern") || bare.ends_with("candle") || bare == "sea_pickle")
     {

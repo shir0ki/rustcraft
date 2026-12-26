@@ -48,29 +48,14 @@ impl App {
                         elapsed,
                     ) {
                         Ok(()) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            crate::platform::log_blackbox(
-                                "WARN",
-                                "Surface Lost/Outdated during loading; reconfiguring swapchain",
-                            );
-                            if let Some(w) = self.window.as_ref() {
-                                let sz = w.inner_size();
-                                renderer.resize(sz.width, sz.height);
-                            } else {
-                                renderer.reconfigure_surface();
-                            }
-                        }
-                        Err(wgpu::SurfaceError::OutOfMemory | wgpu::SurfaceError::Timeout) => {
-                            crate::platform::log_blackbox(
-                                "WARN",
-                                "Surface OutOfMemory/Timeout during loading; skipping frame",
-                            );
-                        }
                         Err(e) => {
-                            crate::platform::log_blackbox(
-                                "WARN",
-                                &format!("Surface error during loading: {e:?}"),
-                            );
+                            let sz = self.window.as_ref().map(|w| {
+                                let s = w.inner_size();
+                                (s.width, s.height)
+                            });
+                            if !renderer.handle_surface_error(e, sz) {
+                                self.set_toast("显存不足 (GPU OutOfMemory)，已尝试降级恢复");
+                            }
                         }
                     }
                     return;
@@ -102,8 +87,9 @@ impl App {
                         self.player.pos.y,
                         self.player.pos.z,
                         self.camera.yaw.to_degrees(),
-                        self.camera.pitch.to_degrees(),
+                        -self.camera.pitch.to_degrees(),
                         self.player.on_ground,
+                        self.player.horizontal_collision,
                     );
                     self.net_move_timer = now;
                 }
@@ -194,8 +180,9 @@ impl App {
                     self.player.pos.y,
                     self.player.pos.z,
                     self.camera.yaw.to_degrees(),
-                    self.camera.pitch.to_degrees(),
+                    -self.camera.pitch.to_degrees(),
                     self.player.on_ground,
+                    self.player.horizontal_collision,
                 );
                 self.net_move_timer = now;
             }
@@ -214,34 +201,40 @@ impl App {
         } else {
             None
         };
+        // P2-F6-06: Interpolate local player render position with partial_tick for smooth 3rd-person rendering.
+        let render_alpha = (self.tick_accum / 0.05).clamp(0.0, 1.0);
         let player_pos_f32 = [
-            self.player.pos.x as f32,
-            self.player.pos.y as f32,
-            self.player.pos.z as f32,
+            (self.player.prev_pos.x + (self.player.pos.x - self.player.prev_pos.x) * render_alpha) as f32,
+            (self.player.prev_pos.y + (self.player.pos.y - self.player.prev_pos.y) * render_alpha) as f32,
+            (self.player.prev_pos.z + (self.player.pos.z - self.player.prev_pos.z) * render_alpha) as f32,
         ];
-        let active_hand_light: u8 = self.inventory.hotbar[self.inventory.selected_slot]
-            .as_ref()
-            .and_then(|s| self.inventory.catalog.get(s.catalog_idx))
-            .map(|d| match d.id {
-                "lantern"
-                | "glowstone"
-                | "sea_lantern"
-                | "shroomlight"
-                | "jack_o_lantern"
-                | "lava_bucket"
-                | "beacon"
-                | "end_rod"
-                | "ochre_froglight"
-                | "verdant_froglight"
-                | "pearlescent_froglight"
-                | "copper_bulb" => 15,
-                "torch" | "wall_torch" | "campfire" => 14,
-                "blaze_rod" | "glow_berries" | "glow_ink_sac" => 11,
-                "soul_torch" | "soul_lantern" | "soul_campfire" | "crying_obsidian" => 10,
-                "redstone_torch" | "magma_block" => 7,
-                _ => 0,
-            })
-            .unwrap_or(0);
+        let held_light_for = |stack: Option<&crate::inventory::ItemStack>| -> u8 {
+            stack
+                .and_then(|s| self.inventory.catalog.get(s.catalog_idx))
+                .map(|d| match d.id {
+                    "lantern"
+                    | "glowstone"
+                    | "sea_lantern"
+                    | "shroomlight"
+                    | "jack_o_lantern"
+                    | "lava_bucket"
+                    | "beacon"
+                    | "end_rod"
+                    | "ochre_froglight"
+                    | "verdant_froglight"
+                    | "pearlescent_froglight"
+                    | "copper_bulb" => 15,
+                    "torch" | "wall_torch" | "campfire" | "copper_torch" => 14,
+                    "blaze_rod" | "glow_berries" | "glow_ink_sac" => 11,
+                    "soul_torch" | "soul_lantern" | "soul_campfire" | "crying_obsidian" => 10,
+                    "redstone_torch" | "magma_block" => 7,
+                    _ => 0,
+                })
+                .unwrap_or(0)
+        };
+        let active_hand_light: u8 =
+            held_light_for(self.inventory.hotbar[self.inventory.selected_slot].as_ref())
+                .max(held_light_for(self.inventory.offhand_stack.as_ref()));
         // N05 (v174): Reuse persistent FrameScratchBuffers across frames (zero steady-state Vec allocs).
         let mut drop_renders = std::mem::take(&mut self.frame_scratch.drop_renders);
         drop_renders.clear();
@@ -257,12 +250,9 @@ impl App {
                     Some((id, cnt, ench)) => (cnt.clamp(1, 64) as u8, ench, id),
                     None => (1u8, false, 0i32),
                 };
-                let item_name = self
-                    .inventory
-                    .catalog
-                    .get(raw_item_id as usize)
-                    .map(|d| d.id)
-                    .unwrap_or("");
+                let (cat_idx, resolved_item_name) =
+                    self.inventory.resolve_protocol_item_id(raw_item_id);
+                let item_name = resolved_item_name.as_deref().unwrap_or("");
                 let mut dr = crate::drops::DroppedItemRender {
                     pos: glam::Vec3::new(
                         e.pos[0] as f32,
@@ -283,13 +273,7 @@ impl App {
                     stack_seed: crate::drops::DroppedItemStore::seed_for_item(item_name, count)
                         ^ (e.id as u32),
                 };
-                if let Some(cat_idx) = self
-                    .inventory
-                    .catalog
-                    .get(raw_item_id as usize)
-                    .map(|_| raw_item_id as usize)
-                {
-                    let def = &self.inventory.catalog[cat_idx];
+                if let Some(def) = self.inventory.catalog.get(cat_idx) {
                     let tile = self.inventory.tile_for_catalog(cat_idx);
                     dr.tile_idx = tile;
                     dr.color = def.hand_color;
@@ -316,10 +300,12 @@ impl App {
                 return None;
             }
             let p = [e.pos[0] as f32, e.pos[1] as f32, e.pos[2] as f32];
+            let eye_h = (crate::entities::entity_visual_style(e.entity_type).height * 0.85)
+                .clamp(0.35, 3.5);
             let (sky_light, block_light) = crate::entities::sample_entity_light(
                 &self.world,
                 p,
-                1.45,
+                eye_h,
                 e.metadata_flags,
                 player_pos_f32,
                 active_hand_light,
@@ -354,18 +340,18 @@ impl App {
             Some(EntityRenderInfo {
                 pos: p,
                 yaw: e.yaw,
-                head_yaw: 0.0,
+                head_yaw: e.head_yaw,
                 head_pitch: if matches!(e.entity_type, 88 | 25 | 57 | 67 | 138) {
                     e.slope_pitch
                 } else {
-                    0.0
+                    e.head_pitch
                 },
                 walk_phase: e.walk_phase,
-                limb_swing_amount: 0.75,
+                limb_swing_amount: e.anim_pose.limb_swing_amount,
                 entity_type: e.entity_type,
                 hurt_flash: e.hurt_flash,
-                death_progress: 0.0,
-                swell: 0.0,
+                death_progress: e.death_progress(),
+                swell: e.creeper_swell,
                 metadata_flags: e.metadata_flags,
                 equipment: e.equipment,
                 sky_light,
@@ -378,7 +364,7 @@ impl App {
                 } else {
                     (e.id as u64).wrapping_mul(0x9E3779B97F4A7C15)
                 },
-                is_baby: false,
+                is_baby: e.is_baby,
                 uuid: e.uuid,
                 custom_skin_slim: self.net_cache.skin_is_slim(&e.uuid),
                 has_cape: self.net_cache.has_cape(&e.uuid),
@@ -391,6 +377,13 @@ impl App {
                 frame_item_enchanted,
                 frame_item_tint,
                 painting_variant: e.painting_variant,
+                swing_progress: e.swing_timer,
+                skin_layers_mask: e.skin_layers_mask,
+                mob_data_byte: e.mob_data_byte,
+                mob_bool_flag: e.mob_bool_flag,
+                variant_id: e.variant_id,
+                health: e.health,
+                armor_dye_colors: [None; 4],
             })
         }));
         if self.camera.perspective != CameraPerspective::FirstPerson
@@ -414,7 +407,8 @@ impl App {
                 tier_id(arm[1])
             };
             let is_swimming = self.player.in_water && speed_xz > 0.12;
-            let p_flags = (if self.player.sneaking { 0x02 } else { 0 })
+            let p_flags = (if self.player.in_lava { 0x01 } else { 0 })
+                | (if self.player.sneaking { 0x02 } else { 0 })
                 | (if is_swimming { 0x10 } else { 0 })
                 | (if self.elytra_gliding { 0x80 } else { 0 });
             let (sky_light, block_light) = crate::entities::sample_entity_light(
@@ -477,11 +471,23 @@ impl App {
                 frame_item_enchanted: false,
                 frame_item_tint: [1.0; 3],
                 painting_variant: None,
+                swing_progress: self.hand_swing,
+                skin_layers_mask: self.settings.video.skin_layers_mask & 0x7F,
+                mob_data_byte: 0,
+                mob_bool_flag: false,
+                variant_id: 0,
+                health: Some(self.inventory.health),
+                armor_dye_colors: std::array::from_fn(|i| {
+                    self.inventory.armor_stacks[i]
+                        .as_ref()
+                        .and_then(|s| s.components.as_ref())
+                        .and_then(|c| c.dyed_color)
+                }),
             });
         }
         #[cfg(feature = "offline-sandbox")]
         for (mob_idx, mob) in self.mobs.mobs.iter().enumerate() {
-            let p = mob.pos.to_array();
+            let p = mob.prev_pos.lerp(mob.pos, render_alpha as f32).to_array();
             let tid = mob.kind.render_type_id();
             let (sky_light, block_light) = crate::entities::sample_entity_light(
                 &self.world,
@@ -525,6 +531,13 @@ impl App {
                 frame_item_enchanted: false,
                 frame_item_tint: [1.0; 3],
                 painting_variant: None,
+                swing_progress: 0.0,
+                skin_layers_mask: 0x7F,
+                mob_data_byte: 0,
+                mob_bool_flag: false,
+                variant_id: 0,
+                health: None,
+                armor_dye_colors: [None; 4],
             });
         }
         // W30: Sort entities back-to-front relative to camera so overlapping translucent shells
@@ -626,8 +639,13 @@ impl App {
             (1.0 - (label_age - 2.0) / 1.0).clamp(0.0, 0.98)
         };
         let underwater = self.is_eye_underwater();
-        let night_vision: f32 = if self.inventory.has_effect(StatusEffectKind::NightVision) {
+        // P2-F2-01: Vanilla Night Vision sine flicker during the final 10 seconds (200 ticks).
+        let nv_rem = self.inventory.effect_remaining_secs(StatusEffectKind::NightVision);
+        let night_vision: f32 = if nv_rem > 10.0 {
             1.0
+        } else if nv_rem > 0.0 {
+            let ticks = nv_rem * 20.0;
+            (0.7 + 0.3 * (ticks * std::f32::consts::PI * 0.2).sin()).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -918,8 +936,16 @@ impl App {
         } else {
             24
         };
-        let batch = self.async_mesher.try_recv_batch(mesh_budget);
-        for (sp, sm) in batch {
+        const MAX_MESH_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+        let mut uploaded_bytes: usize = 0;
+        let mut uploaded_count: usize = 0;
+        while uploaded_count < mesh_budget {
+            let batch = self.async_mesher.try_recv_batch(1);
+            let Some((sp, sm)) = batch.into_iter().next() else {
+                break;
+            };
+            let approx_bytes = (sm.vertices.len() + sm.water_vertices.len()) * 16
+                + (sm.indices.len() + sm.water_indices.len()) * 4;
             let tints = self.resolve_section_biome_tints(sp);
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.upsert_section_mesh(sp, &sm, tints);
@@ -928,6 +954,13 @@ impl App {
                 self.mesh_cache.remove(&sp);
             } else {
                 self.mesh_cache.insert(sp, sm);
+            }
+            uploaded_bytes = uploaded_bytes.saturating_add(approx_bytes);
+            uploaded_count += 1;
+            if uploaded_bytes >= MAX_MESH_UPLOAD_BYTES_PER_FRAME
+                || mesh_upload_t0.elapsed().as_secs_f32() >= 0.002
+            {
+                break;
             }
         }
         let mesh_upload_ms = mesh_upload_t0.elapsed().as_secs_f32() * 1000.0;
@@ -978,7 +1011,6 @@ impl App {
                 }
             }
         }
-        self.atlas_animator.tick();
         self.totem_anim.step(dt);
         let pbx_f = self.player.pos.x.floor() as i32;
         let pby_f = self.player.pos.y.floor() as i32;
@@ -1016,9 +1048,20 @@ impl App {
             self.screen_filters.spyglass_zoom = 0.0;
         }
         self.camera.spyglass_zoom = self.screen_filters.spyglass_zoom;
-        if self.settings.video.clouds > 0 {
-            self.clouds_3d.step(dt);
-        }
+        let is_fp = self.camera.perspective == CameraPerspective::FirstPerson;
+        self.screen_filters.wearing_pumpkin = is_fp
+            && self.inventory.armor_stacks[0]
+                .as_ref()
+                .and_then(|s| self.inventory.catalog.get(s.catalog_idx))
+                .is_some_and(|d| d.id == "carved_pumpkin");
+        let local_fire_flag = self
+            .entities
+            .iter()
+            .find(|e| e.id == self.local_entity_id)
+            .is_some_and(|e| (e.metadata_flags & 0x01) != 0);
+        self.screen_filters.on_fire = is_fp
+            && local_fire_flag
+            && self.inventory.mode != crate::inventory::GameMode::Creative;
         let h_spd = (self.player.vel.x.hypot(self.player.vel.z)) as f32;
         self.fp_arm.step(dt, h_spd, self.player.on_ground);
         self.combat.edition = if self.edition_state.edition == rc_proto::ServerEdition::Java {
@@ -1132,15 +1175,12 @@ impl App {
                 }
                 net_cache::CacheEvent::SkinReady {
                     uuid,
-                    is_slim,
                     rgba_64x64,
                     ..
                 } => {
                     if let Some(r) = self.renderer.as_mut() {
                         let _ = r.upload_player_skin(uuid, &rgba_64x64);
                     }
-                    self.skin_cache
-                        .insert_rgba(uuid, 64, 64, rgba_64x64, is_slim);
                 }
                 net_cache::CacheEvent::CapeReady { uuid, rgba_64x32 } => {
                     if let Some(r) = self.renderer.as_mut() {
@@ -1186,7 +1226,10 @@ impl App {
             self.camera.pos.y.floor() as i32,
             self.camera.pos.z.floor() as i32,
         );
-        let in_lava = self.dimension == Dimension::Nether && head_block == rc_data::blocks::WATER;
+        let in_lava = self.player.in_lava
+            || (self.dimension == Dimension::Nether && head_block == rc_data::blocks::WATER);
+        let head_name = &self.registry.get(head_block).name;
+        let in_powder_snow = rc_sim::vanilla_physics::is_powder_snow_block(head_name);
         if in_lava && self.inventory.apply_fire_damage(dt * 3.0) {
             self.damage_flash = self.damage_flash.max(0.32);
         }
@@ -1199,6 +1242,26 @@ impl App {
         let (biome_sky_col, biome_fog_col, biome_water_fog_col) =
             self.update_smoothed_atmosphere(dt);
         self.sync_os_ime();
+        if let Some(stack) = &self.inventory.hotbar[self.inventory.selected_slot] {
+            if let Some(c) = stack.components.as_ref().filter(|c| !c.banner_patterns.is_empty()) {
+                let def = &self.inventory.catalog[stack.catalog_idx];
+                if def.id.contains("shield") || def.name.to_ascii_lowercase().contains("shield") {
+                    let layers: Vec<rc_proto::BannerPatternLayer> = c
+                        .banner_patterns
+                        .iter()
+                        .map(|l| rc_proto::BannerPatternLayer {
+                            pattern: l.pattern.clone(),
+                            color: rc_proto::item_components::dye_color_name(l.color)
+                                .to_ascii_lowercase()
+                                .replace(' ', "_"),
+                        })
+                        .collect();
+                    let _ = self
+                        .block_entities
+                        .register_shield_pattern_composite([1.0, 1.0, 1.0], &layers);
+                }
+            }
+        }
         let held = self.held_item_info();
         let held_block_quads = held.block_state.and_then(|bs| {
             self.registry
@@ -1374,6 +1437,7 @@ impl App {
             chat_suggestion_idx: self.chat_suggestion_idx,
             chat_scroll: self.chat_scroll,
             in_lava,
+            in_powder_snow,
             debug_chunk_borders: self.debug_chunk_borders,
             debug_hitboxes: self.debug_hitboxes,
             remote_block_cracks: &crack_list,
@@ -1537,11 +1601,10 @@ impl App {
                     render_cam.pos.z,
                 ]);
             }
-            let precip_radius = if self.settings.video.clouds >= 2 {
-                10
-            } else {
-                5
-            };
+            let precip_radius = compute_precipitation_radius(
+                self.settings.video.weather_radius,
+                self.settings.video.weather_quality,
+            );
             let precip_enabled =
                 self.settings.video.detail_rain_snow && self.dimension == Dimension::Overworld;
             let pby_w = self.player.pos.y.floor() as i32;
@@ -1628,6 +1691,13 @@ impl App {
             } else {
                 None
             };
+            let dim_id = match self.dimension {
+                Dimension::Overworld => 0u8,
+                Dimension::Nether => 1u8,
+                Dimension::TheEnd => 2u8,
+            };
+            let persp_id = self.camera.perspective as u8;
+            renderer.check_temporal_discontinuity(self.camera.pos.to_array(), dim_id, persp_id);
             let render_res = renderer.render(
                 &render_cam,
                 elapsed,
@@ -1708,26 +1778,14 @@ impl App {
                         }
                     }
                 }
-                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                    crate::platform::log_blackbox(
-                        "WARN",
-                        "Surface Lost/Outdated; reconfiguring swapchain",
-                    );
-                    if let Some(w) = self.window.as_ref() {
-                        let sz = w.inner_size();
-                        renderer.resize(sz.width, sz.height);
-                    } else {
-                        renderer.reconfigure_surface();
-                    }
-                }
-                Err(wgpu::SurfaceError::OutOfMemory | wgpu::SurfaceError::Timeout) => {
-                    crate::platform::log_blackbox(
-                        "WARN",
-                        "Surface OutOfMemory/Timeout; skipping frame",
-                    );
-                }
                 Err(e) => {
-                    crate::platform::log_blackbox("WARN", &format!("Surface error: {e:?}"));
+                    let sz = self.window.as_ref().map(|w| {
+                        let s = w.inner_size();
+                        (s.width, s.height)
+                    });
+                    if !renderer.handle_surface_error(e, sz) {
+                        self.set_toast("显存不足 (GPU OutOfMemory)，已尝试降级恢复");
+                    }
                 }
             }
         }
@@ -1842,5 +1900,32 @@ impl App {
         if let Some(cap_fps) = self.settings.video.effective_fps_cap(self.window_focused) {
             crate::settings::VideoSettings::pace_frame(now, cap_fps);
         }
+    }
+}
+
+/// Compute precipitation column radius from `weather_radius` (3..=10) and `weather_quality`
+/// (`0 = Default`, `1 = Fast` capped at 5, `2 = Fancy` full radius).
+#[inline]
+pub(crate) fn compute_precipitation_radius(weather_radius: u8, weather_quality: u8) -> i32 {
+    let base = weather_radius.clamp(3, 10) as i32;
+    if weather_quality == 1 {
+        base.min(5)
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod v12_weather_radius_tests {
+    use super::compute_precipitation_radius;
+
+    #[test]
+    fn weather_radius_and_quality_gating() {
+        assert_eq!(compute_precipitation_radius(10, 0), 10);
+        assert_eq!(compute_precipitation_radius(10, 2), 10);
+        assert_eq!(compute_precipitation_radius(10, 1), 5);
+        assert_eq!(compute_precipitation_radius(4, 1), 4);
+        assert_eq!(compute_precipitation_radius(1, 2), 3);
+        assert_eq!(compute_precipitation_radius(25, 2), 10);
     }
 }

@@ -41,6 +41,8 @@ pub(crate) struct ChatSessionState {
     pub expires_at_ms: i64,
     pub message_index: i32,
     pub last_seen_signatures: Vec<[u8; 256]>,
+    /// Count of newly received incoming S2C `PlayerChat` signatures since the last acknowledgement.
+    pub last_seen_offset: i32,
     pub session_sent: bool,
 }
 
@@ -67,15 +69,18 @@ impl ChatSessionState {
             expires_at_ms: (cert.expires_at_unix as i64).saturating_mul(1000),
             message_index: 0,
             last_seen_signatures: Vec::with_capacity(20),
+            last_seen_offset: 0,
             session_sent: false,
         })
     }
 
+    /// Record an incoming S2C `PlayerChat` message signature in the 20-slot `LastSeenMessages` ring buffer.
     pub fn push_last_seen(&mut self, sig: [u8; 256]) {
         if self.last_seen_signatures.len() >= 20 {
             self.last_seen_signatures.remove(0);
         }
         self.last_seen_signatures.push(sig);
+        self.last_seen_offset = self.last_seen_offset.saturating_add(1);
     }
 }
 
@@ -86,7 +91,6 @@ pub struct VanillaClientConn {
     pub(super) stream: TcpStream,
     pub(crate) state: ConnState,
     pub(super) compression_threshold: Option<usize>,
-    pub(super) pending_compression_threshold: Option<usize>,
     pub(crate) protocol_version: i32,
     pub(super) cipher_tx: Option<Aes128Cfb8>,
     pub(super) cipher_rx: Option<Aes128Cfb8>,

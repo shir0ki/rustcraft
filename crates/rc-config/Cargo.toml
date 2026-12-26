@@ -7,5 +7,9 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
+rc-world = { path = "../rc-world" }
+log = "0.4"
+rc-auth = { path = "../rc-auth" }
+rc-data = { path = "../rc-data" }
 rc-proto = { path = "../rc-proto" }
 zip = { version = "2", default-features = false, features = ["deflate"] }

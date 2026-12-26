@@ -53,7 +53,7 @@ impl App {
             UiAction::SelectHotbarSlot(s) if s < 9 => {
                 Some(offset.map_or(36 + s as i16, |n| n + 27 + s as i16))
             }
-            UiAction::ChestTakeSlot(idx) => Some(idx as i16),
+            UiAction::ChestTakeSlot(idx) | UiAction::ContainerSlotClick(idx) => Some(idx as i16),
             UiAction::FurnaceLoadInput if self.screen == ScreenState::Furnace => Some(0),
             UiAction::FurnaceLoadFuel if self.screen == ScreenState::Furnace => Some(1),
             UiAction::FurnaceTakeOutput if self.screen == ScreenState::Furnace => Some(2),
@@ -1489,7 +1489,13 @@ impl App {
                 }
             }
             UiAction::DestroyHeldItem => {
-                if self.inventory.cursor_item.take().is_some() {
+                if self.net.is_some() {
+                    if self.inventory.cursor_item.is_some() {
+                        self.dispatch_container_click(-999, 0, 0);
+                    } else if let Some(net) = self.net.as_ref() {
+                        net.send_drop_item(true);
+                    }
+                } else if self.inventory.cursor_item.take().is_some() {
                     self.set_toast("已销毁手持物品".to_owned());
                 } else {
                     let slot = self.inventory.selected_slot;
@@ -1723,8 +1729,12 @@ impl App {
             }
             UiAction::ToggleGamemode => self.toggle_gamemode(),
             UiAction::CycleWeather => {
-                let w = self.weather.cycle();
-                self.set_toast(format!("Weather -> {}", w.label()));
+                if self.net.is_none() {
+                    let w = self.weather.cycle();
+                    self.set_toast(format!("Weather -> {}", w.label()));
+                } else {
+                    self.set_toast("天气由服务器权威控制".to_owned());
+                }
             }
             UiAction::SaveWorld => self.save_world(),
             UiAction::SelectTab(tab) => {
@@ -1732,8 +1742,12 @@ impl App {
                 self.inventory.creative_scroll_row = 0;
             }
             UiAction::EquipCatalogItem(cat_idx) => {
-                self.inventory.equip_catalog_item(cat_idx);
-                self.held_label_timer = Instant::now();
+                if self.net.is_none() {
+                    self.inventory.equip_catalog_item(cat_idx);
+                    self.held_label_timer = Instant::now();
+                } else {
+                    self.set_toast("联机物品栏由服务器权威控制".to_owned());
+                }
             }
             UiAction::SelectHotbarSlot(slot) => {
                 if matches!(
@@ -1764,21 +1778,35 @@ impl App {
                 }
             }
             UiAction::FurnaceLoadInput => {
-                if let Some(msg) = self.inventory.furnace_load_input_from_selected() {
+                if self.net.is_some() {
+                    let hotbar_slot = self.inventory.selected_slot;
+                    let proto_slot = self
+                        .protocol_slot_for_action(UiAction::SelectHotbarSlot(hotbar_slot))
+                        .unwrap_or((30 + hotbar_slot) as i16);
+                    self.dispatch_container_click(proto_slot, 0, 1);
+                } else if let Some(msg) = self.inventory.furnace_load_input_from_selected() {
                     self.set_toast(msg);
                 } else {
                     self.set_toast("Hold Raw Iron, Raw Gold, Sand, or Cobble to smelt");
                 }
             }
             UiAction::FurnaceLoadFuel => {
-                if let Some(msg) = self.inventory.furnace_load_fuel() {
+                if self.net.is_some() {
+                    let hotbar_slot = self.inventory.selected_slot;
+                    let proto_slot = self
+                        .protocol_slot_for_action(UiAction::SelectHotbarSlot(hotbar_slot))
+                        .unwrap_or((30 + hotbar_slot) as i16);
+                    self.dispatch_container_click(proto_slot, 0, 1);
+                } else if let Some(msg) = self.inventory.furnace_load_fuel() {
                     self.set_toast(msg);
                 } else {
                     self.set_toast("No Coal, Logs, Planks, or Sticks for fuel");
                 }
             }
             UiAction::FurnaceTakeOutput => {
-                if let Some(msg) = self.inventory.furnace_take_output() {
+                if self.net.is_some() {
+                    self.dispatch_container_click(2, 0, 1);
+                } else if let Some(msg) = self.inventory.furnace_take_output() {
                     self.set_toast(msg.clone());
                     self.push_chat(msg);
                 }
@@ -2010,7 +2038,11 @@ impl App {
             }
             UiAction::SelectLanguage(idx) => {
                 if let Some(lang) = crate::i18n::SUPPORTED_LANGUAGES.get(idx) {
-                    crate::i18n::set_language(lang.code);
+                    let _ = crate::i18n::reload_global_vanilla_base(&self.assets_root, lang.code);
+                    if let Some(ref jar_path) = self.launch.jar_override {
+                        let _ = crate::i18n::overlay_from_zip(jar_path);
+                    }
+                    self.sync_client_information_to_server();
                     self.persist_settings();
                     self.set_toast(format!(
                         "{}: {}",
@@ -2044,8 +2076,22 @@ impl App {
                     self.set_toast(msg);
                 }
             }
+            UiAction::ContainerSlotClick(idx) => {
+                let quick_move = self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight);
+                if self.inventory.active_container.is_some() || self.net.is_some() {
+                    self.dispatch_container_click(idx as i16, 0, if quick_move { 1 } else { 0 });
+                }
+            }
             UiAction::ChestStoreHeld => {
-                if let Some(msg) = self.chests.store_selected(&mut self.inventory) {
+                if self.net.is_some() {
+                    let hotbar_slot = self.inventory.selected_slot;
+                    if let Some(proto_slot) =
+                        self.protocol_slot_for_action(UiAction::SelectHotbarSlot(hotbar_slot))
+                    {
+                        self.dispatch_container_click(proto_slot, 0, 1);
+                    }
+                } else if let Some(msg) = self.chests.store_selected(&mut self.inventory) {
                     self.set_toast(msg);
                 } else {
                     self.set_toast("Select a hotbar item or free a chest slot");
@@ -2057,7 +2103,11 @@ impl App {
                     let wid = self.remote_window_id.unwrap_or(1);
                     match act_id {
                         1 => {
-                            let rename = self.inventory.selected_item_name().to_owned();
+                            let rename = if !self.vanilla_modals.anvil_rename.is_empty() {
+                                self.vanilla_modals.anvil_rename.clone()
+                            } else {
+                                self.inventory.selected_item_name().to_owned()
+                            };
                             net.send_rename_item(rename.clone());
                             net.send_container_click(wid, self.remote_window_state_id, 2, 0, 0);
                             self.set_toast(format!("已发送铁砧操作至服务端: {rename}"));
@@ -2093,8 +2143,19 @@ impl App {
                             self.set_toast(format!("已发送信标主效果至服务端: {lbl}"));
                         }
                         50..=58 => {
-                            let slot = (act_id - 50) as i16;
-                            net.send_container_click(wid, self.remote_window_state_id, slot, 0, 0);
+                            let slot = (act_id - 50) as usize;
+                            if let Some(tx) = self.inventory.toggle_crafter_slot_tx(slot) {
+                                net.send_container_slot_state_changed(
+                                    tx.slot_id,
+                                    tx.window_id,
+                                    tx.enabled,
+                                );
+                                self.set_toast(format!(
+                                    "合成器槽位 {} 已{}",
+                                    slot + 1,
+                                    if tx.enabled { "启用" } else { "锁定" }
+                                ));
+                            }
                         }
                         _ => {}
                     }

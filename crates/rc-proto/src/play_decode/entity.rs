@@ -104,8 +104,16 @@ pub enum EntityMetadataValue {
     Float(f32),
     Pose(i32),
     Bool(bool),
+    Text(String),
     OptText(Option<String>),
     Slot(EntitySlotData),
+    VillagerData {
+        villager_type: i32,
+        profession: i32,
+        level: i32,
+    },
+    Vector3([f32; 3]),
+    Quaternion([f32; 4]),
     Skipped,
 }
 
@@ -128,6 +136,26 @@ pub struct EntityDataPacket {
     pub item_slot: Option<EntitySlotData>,
     pub item_frame_rotation: Option<i32>,
     pub painting_variant: Option<i32>,
+    pub is_baby: Option<bool>,
+    pub creeper_state: Option<i32>,
+    /// Player metadata index 17 (`DATA_PLAYER_MODE_CUSTOMISATION`) bitmask.
+    pub skin_layers_mask: Option<u8>,
+    /// Mob-specific byte bitfield at index 17 (e.g., Sheep wool+sheared `0x10`, TamableAnimal tamed `0x04`, Bee nectar `0x08`).
+    pub mob_data_byte: Option<u8>,
+    /// Mob-specific boolean state at index 17 (e.g., Creeper powered, Ghast shooting, Enderman screaming, Pig saddled).
+    pub mob_bool_flag: Option<bool>,
+    /// Mob variant / state VarInt (Villager profession, Cat/Wolf/Frog/Pig/Cow/Chicken variant, Fox type, Copper Golem oxidation, Wither invuln).
+    pub variant_id: Option<i32>,
+    /// `minecraft:text_display` text component (index 23).
+    pub display_text: Option<String>,
+    /// `Display` entity translation vector (index 11).
+    pub display_translation: Option<[f32; 3]>,
+    /// `Display` entity scale vector (index 12).
+    pub display_scale: Option<[f32; 3]>,
+    /// `Display` entity left rotation quaternion (index 13).
+    pub display_left_rot: Option<[f32; 4]>,
+    /// `Display` entity right rotation quaternion (index 14).
+    pub display_right_rot: Option<[f32; 4]>,
 }
 
 /// Single attribute modifier from Java `UpdateAttributes` (`0=AddValue`, `1=AddMultipliedBase`, `2=AddMultipliedTotal`).
@@ -165,9 +193,20 @@ impl VanillaClientConn {
         let mut item_slot = None;
         let mut item_frame_rotation = None;
         let mut painting_variant = None;
+        let mut is_baby = None;
+        let mut creeper_state = None;
+        let mut skin_layers_mask = None;
+        let mut mob_data_byte = None;
+        let mut mob_bool_flag = None;
+        let mut variant_id = None;
+        let mut display_text = None;
+        let mut display_translation = None;
+        let mut display_scale = None;
+        let mut display_left_rot = None;
+        let mut display_right_rot = None;
         let mut stop_after_entry = false;
 
-        for _ in 0..64 {
+        for _ in 0..255 {
             let Some(&idx) = body.get(c) else { break };
             c += 1;
             if idx == 0xFF {
@@ -183,6 +222,9 @@ impl VanillaClientConn {
                     c += 1;
                     if idx == 0 {
                         flags = Some(b);
+                    } else if idx == 17 {
+                        skin_layers_mask = Some(b);
+                        mob_data_byte = Some(b);
                     }
                     EntityMetadataValue::Byte(b)
                 }
@@ -195,6 +237,10 @@ impl VanillaClientConn {
                         item_frame_rotation = Some(v & 7);
                     } else if idx == 8 {
                         painting_variant = Some(v);
+                    } else if idx == 16 {
+                        creeper_state = Some(v);
+                    } else if matches!(idx, 17..=19) {
+                        variant_id = Some(v);
                     }
                     EntityMetadataValue::VarInt(v)
                 }
@@ -223,11 +269,18 @@ impl VanillaClientConn {
                     EntityMetadataValue::Skipped
                 }
                 5 => {
-                    // COMPONENT (NBT)
-                    if skip_anonymous_nbt(body, &mut c).is_err() {
-                        break;
+                    // COMPONENT (NBT text component — e.g., TextDisplay index 23)
+                    let start = c;
+                    let txt = crate::text_component::read_nbt_text_component(body, &mut c)
+                        .unwrap_or_else(|_| {
+                            c = start;
+                            let _ = skip_anonymous_nbt(body, &mut c);
+                            String::new()
+                        });
+                    if idx == 23 && !txt.is_empty() {
+                        display_text = Some(txt.clone());
                     }
-                    EntityMetadataValue::Skipped
+                    EntityMetadataValue::Text(txt)
                 }
                 6 => {
                     // OPTIONAL_COMPONENT (bool + optional NBT text)
@@ -257,27 +310,18 @@ impl VanillaClientConn {
                         let Ok(item_id) = read_varint(body, &mut c) else {
                             break;
                         };
-                        let Ok(added_count) = read_varint(body, &mut c) else {
-                            break;
-                        };
-                        let Ok(removed_count) = read_varint(body, &mut c) else {
-                            break;
-                        };
-                        if added_count < 0
-                            || removed_count < 0
-                            || added_count > 64
-                            || removed_count > 64
-                        {
-                            break;
-                        }
-                        if added_count != 0 || removed_count != 0 {
-                            // Component payloads vary across protocol revisions; capture item_id/count safely and stop.
+                        let (comps, parse_ok) =
+                            super::inventory::decode_slot_components_26_4_1(body, &mut c, 0);
+                        if !parse_ok {
                             stop_after_entry = true;
                         }
+                        let enchanted = comps
+                            .as_ref()
+                            .is_some_and(|dc| !dc.enchantments.is_empty());
                         EntitySlotData {
                             count,
                             item_id,
-                            enchanted: false,
+                            enchanted,
                         }
                     } else {
                         EntitySlotData {
@@ -295,6 +339,11 @@ impl VanillaClientConn {
                     // BOOLEAN
                     let Some(&b) = body.get(c) else { break };
                     c += 1;
+                    if idx == 16 {
+                        is_baby = Some(b != 0);
+                    } else if idx == 17 {
+                        mob_bool_flag = Some(b != 0);
+                    }
                     EntityMetadataValue::Bool(b != 0)
                 }
                 9 => {
@@ -349,8 +398,93 @@ impl VanillaClientConn {
                     }
                     EntityMetadataValue::Skipped
                 }
+                16 => {
+                    // COMPOUND_TAG (anonymous NBT)
+                    if skip_anonymous_nbt(body, &mut c).is_err() {
+                        break;
+                    }
+                    EntityMetadataValue::Skipped
+                }
+                18 => {
+                    // VILLAGER_DATA (type: VarInt, profession: VarInt, level: VarInt)
+                    let Ok(villager_type) = read_varint(body, &mut c) else {
+                        break;
+                    };
+                    let Ok(profession) = read_varint(body, &mut c) else {
+                        break;
+                    };
+                    let Ok(level) = read_varint(body, &mut c) else {
+                        break;
+                    };
+                    variant_id = Some(profession);
+                    EntityMetadataValue::VillagerData {
+                        villager_type,
+                        profession,
+                        level,
+                    }
+                }
+                21 | 22 | 23 | 25 | 26 | 27 => {
+                    // CAT_VARIANT, WOLF_VARIANT, FROG_VARIANT, PAINTING_VARIANT, SNIFFER_STATE, ARMADILLO_STATE
+                    // (+ 26.4.1 PIG/COW/CHICKEN/COPPER_GOLEM VarInt/Holder variants)
+                    let Ok(v) = read_varint(body, &mut c) else {
+                        break;
+                    };
+                    if val_type == 25 {
+                        painting_variant = Some(v);
+                    } else {
+                        variant_id = Some(v);
+                    }
+                    EntityMetadataValue::VarInt(v)
+                }
+                24 => {
+                    // OPTIONAL_GLOBAL_POS (bool + optional (Identifier dimension + i64 pos))
+                    let Some(&present) = body.get(c) else { break };
+                    c += 1;
+                    if present != 0 {
+                        if read_string(body, &mut c, 256).is_err() || c + 8 > body.len() {
+                            break;
+                        }
+                        c += 8;
+                    }
+                    EntityMetadataValue::Skipped
+                }
+                28 => {
+                    // VECTOR3 (3x f32 = 12 bytes, used by Display Entities)
+                    let (Ok(x), Ok(y), Ok(z)) = (
+                        read_f32_be(body, &mut c),
+                        read_f32_be(body, &mut c),
+                        read_f32_be(body, &mut c),
+                    ) else {
+                        break;
+                    };
+                    let vec3 = [x, y, z];
+                    if idx == 11 {
+                        display_translation = Some(vec3);
+                    } else if idx == 12 {
+                        display_scale = Some(vec3);
+                    }
+                    EntityMetadataValue::Vector3(vec3)
+                }
+                29 => {
+                    // QUATERNION (4x f32 = 16 bytes, used by Display Entities)
+                    let (Ok(x), Ok(y), Ok(z), Ok(w)) = (
+                        read_f32_be(body, &mut c),
+                        read_f32_be(body, &mut c),
+                        read_f32_be(body, &mut c),
+                        read_f32_be(body, &mut c),
+                    ) else {
+                        break;
+                    };
+                    let quat = [x, y, z, w];
+                    if idx == 13 {
+                        display_left_rot = Some(quat);
+                    } else if idx == 14 {
+                        display_right_rot = Some(quat);
+                    }
+                    EntityMetadataValue::Quaternion(quat)
+                }
                 _ => {
-                    // Stop cleanly on unknown/complex serializer (e.g., Slot/Particle/VillagerData)
+                    // Stop cleanly on unknown/exotic serializer (e.g., complex Particle payload)
                     break;
                 }
             };
@@ -370,6 +504,17 @@ impl VanillaClientConn {
             item_slot,
             item_frame_rotation,
             painting_variant,
+            is_baby,
+            creeper_state,
+            skin_layers_mask,
+            mob_data_byte,
+            mob_bool_flag,
+            variant_id,
+            display_text,
+            display_translation,
+            display_scale,
+            display_left_rot,
+            display_right_rot,
         })
     }
 
@@ -444,6 +589,9 @@ impl VanillaClientConn {
         let mut c = 0usize;
         match packet_id {
             0x01 => Self::parse_play_event(0x01, body), // add_entity
+            0x02 => Self::parse_play_event(0x02, body), // animate (26.4.1 official)
+            0x23 => Self::parse_play_event(0x1E, body), // entity_event (26.4.1 official)
+            0x39 => Self::parse_play_event(0x30, body), // move_entity_rot
             0x37 | 0x38 => {
                 // move_entity_pos / pos_rot (26.4.1): entity_id (VarInt), properties (VarInt: bit0=onGround, >>1=stepCount), VecDelta
                 let id = read_varint(body, &mut c)?;
@@ -522,17 +670,31 @@ impl VanillaClientConn {
                 Ok(Some(WorldEvent::EntityMove { id, x, y, z }))
             }
             0x66 => {
-                // set_entity_motion (26.4.1 official): entity_id (VarInt), vx/vy/vz (i16 / 8000.0)
-                Self::parse_play_event(0x5E, body)
+                // set_entity_data (26.4.1 official): entity_id + metadata entries
+                Self::parse_play_event(0x5C, body)
+            }
+            0x68 => {
+                // set_entity_motion (26.4.1 official): entity_id (VarInt), velocity (LpVec3)
+                let id = read_varint(body, &mut c)?;
+                let (vx, vy, vz) = read_lp_vec3(body, &mut c)?;
+                Ok(Some(WorldEvent::EntityVelocity {
+                    id,
+                    vx: vx as f32,
+                    vy: vy as f32,
+                    vz: vz as f32,
+                }))
+            }
+            0x69 => {
+                // set_equipment (26.4.1 official): entity_id + slot/item pairs
+                Self::parse_play_event(0x5F, body)
             }
             0x6E => {
-                // N32 (v201): Sound (26.4.1 official) — Registry ID or inline resource_location,
-                // SoundSource 0..=9, fixed-point x/8, y/8, z/8, volume, pitch, seed
-                Self::parse_play_event(0x6E, body)
+                // set_passengers (26.4.1 official): vehicle_id (VarInt) + passenger_ids[]
+                Ok(Some(Self::parse_set_passengers_packet(body)?))
             }
-            0x71 => {
-                // N32 (v201): StopSound (26.4.1 official)
-                Self::parse_play_event(0x71, body)
+            0x70 => {
+                // set_player_team (26.4.1 official)
+                Self::parse_play_event(0x67, body)
             }
             0x87 => {
                 // update_attributes (26.4.1 official)
@@ -599,7 +761,34 @@ impl VanillaClientConn {
             }
             0x5C => {
                 let pkt = Self::parse_set_entity_data(body)?;
-                if let Some(flags) = pkt.flags {
+                let has_mob_ext = pkt.mob_bool_flag.is_some()
+                    || pkt.variant_id.is_some()
+                    || pkt.health.is_some();
+                let present_count = usize::from(pkt.flags.is_some())
+                    + usize::from(pkt.item_slot.is_some())
+                    + usize::from(pkt.item_frame_rotation.is_some())
+                    + usize::from(pkt.painting_variant.is_some())
+                    + usize::from(pkt.is_baby.is_some())
+                    + usize::from(pkt.creeper_state.is_some())
+                    + usize::from(pkt.skin_layers_mask.is_some());
+                if present_count >= 2 || has_mob_ext {
+                    Ok(Some(WorldEvent::EntityDataBatch {
+                        entity_id: pkt.entity_id,
+                        flags: pkt.flags,
+                        item_slot: pkt
+                            .item_slot
+                            .map(|s| (s.item_id, s.count, s.enchanted)),
+                        item_frame_rotation: pkt.item_frame_rotation.map(|r| (r & 7) as u8),
+                        painting_variant: pkt.painting_variant,
+                        is_baby: pkt.is_baby,
+                        creeper_state: pkt.creeper_state,
+                        skin_layers_mask: pkt.skin_layers_mask,
+                        mob_data_byte: pkt.mob_data_byte,
+                        mob_bool_flag: pkt.mob_bool_flag,
+                        variant_id: pkt.variant_id,
+                        health: pkt.health,
+                    }))
+                } else if let Some(flags) = pkt.flags {
                     Ok(Some(WorldEvent::EntityMetadataFlags {
                         entity_id: pkt.entity_id,
                         flags,
@@ -621,6 +810,21 @@ impl VanillaClientConn {
                         entity_id: pkt.entity_id,
                         variant_id,
                     }))
+                } else if let Some(is_baby) = pkt.is_baby {
+                    Ok(Some(WorldEvent::EntityBabyFlag {
+                        entity_id: pkt.entity_id,
+                        is_baby,
+                    }))
+                } else if let Some(state) = pkt.creeper_state {
+                    Ok(Some(WorldEvent::EntityCreeperState {
+                        entity_id: pkt.entity_id,
+                        state,
+                    }))
+                } else if let Some(mask) = pkt.skin_layers_mask {
+                    Ok(Some(WorldEvent::EntitySkinLayers {
+                        entity_id: pkt.entity_id,
+                        mask,
+                    }))
                 } else {
                     Ok(None)
                 }
@@ -639,11 +843,13 @@ impl VanillaClientConn {
                     let has_more = (raw_slot & 0x80) != 0;
                     let item_count = read_varint(body, &mut c).unwrap_or(0);
                     let item_id = if item_count > 0 {
-                        let id = read_varint(body, &mut c).unwrap_or(0);
-                        let added = read_varint(body, &mut c).unwrap_or(0);
-                        let removed = read_varint(body, &mut c).unwrap_or(0);
+                        let Ok(id) = read_varint(body, &mut c) else {
+                            break;
+                        };
                         slots.push((slot, id));
-                        if added != 0 || removed != 0 {
+                        let (_, comp_ok) =
+                            super::inventory::decode_slot_components_26_4_1(body, &mut c, 0);
+                        if !comp_ok {
                             break;
                         }
                         id
@@ -743,8 +949,8 @@ impl VanillaClientConn {
                 let vz = read_i16_be(body, &mut c)? as f32 / 8000.0;
                 Ok(Some(WorldEvent::EntityVelocity { id, vx, vy, vz }))
             }
-            0x64 => {
-                // SetPassengers (Java Play S2C): vehicle_id (VarInt), count (VarInt), passenger_ids[]
+            0x65 => {
+                // SetPassengers (1.21.4 Play S2C): vehicle_id (VarInt), count (VarInt), passenger_ids[]
                 let vehicle_id = read_varint(body, &mut c)?;
                 let count = read_varint(body, &mut c)?.clamp(0, 16) as usize;
                 let mut passenger_ids = Vec::with_capacity(count);
@@ -758,8 +964,8 @@ impl VanillaClientConn {
                     passenger_ids,
                 }))
             }
-            0x65 => {
-                // SetPlayerTeam (Java Play S2C): name(String), mode(u8), [meta], [entities]
+            0x67 => {
+                // SetPlayerTeam (1.21.4 Play S2C): name(String), mode(u8), [meta], [entities]
                 let name = read_string(body, &mut c, 64)?;
                 if c >= body.len() {
                     return Err(ProtoError::UnexpectedEof);
@@ -825,4 +1031,235 @@ impl VanillaClientConn {
             _ => Ok(None),
         }
     }
+}
+
+#[cfg(test)]
+mod v10_entity_metadata_serializer_tests {
+    use super::*;
+
+    #[test]
+    fn set_entity_data_continues_past_villager_global_pos_vec3_and_quaternion() {
+        let mut body = Vec::new();
+        body.push(7); // entity_id = 7
+        // Entry 1: idx=18, type=18 (VILLAGER_DATA: 3 VarInts)
+        body.extend_from_slice(&[18, 18, 1, 2, 3]);
+        // Entry 2: idx=19, type=24 (OPTIONAL_GLOBAL_POS: present=1, dim="minecraft:overworld", pos=0i64)
+        body.extend_from_slice(&[19, 24, 1]);
+        let dim = b"minecraft:overworld";
+        body.push(dim.len() as u8);
+        body.extend_from_slice(dim);
+        body.extend_from_slice(&0i64.to_be_bytes());
+        // Entry 3: idx=11, type=28 (VECTOR3: 12 bytes)
+        body.extend_from_slice(&[11, 28]);
+        body.extend_from_slice(&[0u8; 12]);
+        // Entry 4: idx=13, type=29 (QUATERNION: 16 bytes)
+        body.extend_from_slice(&[13, 29]);
+        body.extend_from_slice(&[0u8; 16]);
+        // Entry 5: idx=6, type=20 (POSE = 5 crouching)
+        body.extend_from_slice(&[6, 20, 5]);
+        // Terminator
+        body.push(0xFF);
+
+        let pkt = VanillaClientConn::parse_set_entity_data(&body).expect("must decode without truncating");
+        assert_eq!(pkt.entity_id, 7);
+        assert_eq!(pkt.pose, Some(5));
+        assert_eq!(pkt.entries.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod v13_entity_data_batch_tests {
+    use super::*;
+    use crate::write_varint;
+
+    #[test]
+    fn set_entity_data_with_multiple_fields_emits_aggregated_batch() {
+        let mut body = Vec::new();
+        write_varint(&mut body, 42);
+        // idx 0: BYTE flags = 0x01 (on fire)
+        body.push(0);
+        write_varint(&mut body, 0);
+        body.push(0x01);
+        // idx 16: BOOLEAN is_baby = true
+        body.push(16);
+        write_varint(&mut body, 8);
+        body.push(1);
+        body.push(0xFF);
+
+        let ev = VanillaClientConn::parse_play_event(0x5C, &body)
+            .expect("decode")
+            .expect("event");
+        match ev {
+            WorldEvent::EntityDataBatch {
+                entity_id,
+                flags,
+                is_baby,
+                ..
+            } => {
+                assert_eq!(entity_id, 42);
+                assert_eq!(flags, Some(0x01));
+                assert_eq!(is_baby, Some(true));
+            }
+            other => panic!("expected EntityDataBatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_779_decodes_entity_data_equipment_animate_and_event() {
+        // 0x66 set_entity_data
+        let mut data_body = Vec::new();
+        write_varint(&mut data_body, 99);
+        data_body.push(0);
+        write_varint(&mut data_body, 0);
+        data_body.push(0x40); // glowing
+        data_body.push(0xFF);
+        let ev_data = VanillaClientConn::parse_play_event_779(0x66, &data_body)
+            .expect("779 set_entity_data")
+            .expect("some");
+        assert!(matches!(
+            ev_data,
+            WorldEvent::EntityMetadataFlags {
+                entity_id: 99,
+                flags: 0x40
+            }
+        ));
+
+        // 0x69 set_equipment
+        let mut eq_body = Vec::new();
+        write_varint(&mut eq_body, 99);
+        eq_body.push(0); // mainhand, no more
+        write_varint(&mut eq_body, 1); // count
+        write_varint(&mut eq_body, 850); // item_id
+        write_varint(&mut eq_body, 0);
+        write_varint(&mut eq_body, 0);
+        let ev_eq = VanillaClientConn::parse_play_event_779(0x69, &eq_body)
+            .expect("779 set_equipment")
+            .expect("some");
+        assert!(matches!(
+            ev_eq,
+            WorldEvent::EntityEquipment { entity_id: 99, .. }
+        ));
+
+        // 0x02 animate
+        let mut anim_body = Vec::new();
+        write_varint(&mut anim_body, 99);
+        anim_body.push(0); // swing main arm
+        let ev_anim = VanillaClientConn::parse_play_event_779(0x02, &anim_body)
+            .expect("779 animate")
+            .expect("some");
+        assert!(matches!(
+            ev_anim,
+            WorldEvent::EntityAnimation {
+                id: 99,
+                animation: 0
+            }
+        ));
+
+        // 0x23 entity_event
+        let mut ev_body = Vec::new();
+        ev_body.extend_from_slice(&99i32.to_be_bytes());
+        ev_body.push(35); // totem
+        let ev_status = VanillaClientConn::parse_play_event_779(0x23, &ev_body)
+            .expect("779 entity_event")
+            .expect("some");
+        assert!(matches!(
+            ev_status,
+            WorldEvent::EntityEvent { id: 99, status: 35 }
+        ));
+    }
+
+    #[test]
+    fn decodes_display_transforms_villager_data_and_mob_substates() {
+        let mut body = Vec::new();
+        write_varint(&mut body, 55);
+        // index 11: VECTOR3 translation (val_type = 28)
+        body.push(11);
+        write_varint(&mut body, 28);
+        for f in [1.5_f32, 2.0, -0.5] {
+            body.extend_from_slice(&f.to_be_bytes());
+        }
+        // index 13: QUATERNION left_rotation (val_type = 29)
+        body.push(13);
+        write_varint(&mut body, 29);
+        for f in [0.0_f32, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2] {
+            body.extend_from_slice(&f.to_be_bytes());
+        }
+        // index 17: BYTE mob_data_byte (e.g. sheared red sheep = 0x10 | 14)
+        body.push(17);
+        write_varint(&mut body, 0);
+        body.push(0x1E);
+        // index 17: BOOL mob_bool_flag (e.g. charged creeper = true)
+        body.push(17);
+        write_varint(&mut body, 8);
+        body.push(1);
+        // index 18: VILLAGER_DATA (val_type = 18: type=2, profession=5, level=3)
+        body.push(18);
+        write_varint(&mut body, 18);
+        write_varint(&mut body, 2);
+        write_varint(&mut body, 5);
+        write_varint(&mut body, 3);
+        // index 23: COMPONENT (val_type = 5: anonymous TAG_String "Hello")
+        body.push(23);
+        write_varint(&mut body, 5);
+        body.push(8); // TAG_String
+        body.extend_from_slice(&5u16.to_be_bytes());
+        body.extend_from_slice(b"Hello");
+        body.push(0xFF);
+
+        let pkt = VanillaClientConn::parse_set_entity_data(&body).expect("parse entity data");
+        assert_eq!(pkt.entity_id, 55);
+        assert_eq!(pkt.display_translation, Some([1.5, 2.0, -0.5]));
+        assert_eq!(pkt.display_left_rot, Some([0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2]));
+        assert_eq!(pkt.mob_data_byte, Some(0x1E));
+        assert_eq!(pkt.mob_bool_flag, Some(true));
+        assert_eq!(pkt.variant_id, Some(5));
+        assert_eq!(pkt.display_text.as_deref(), Some("Hello"));
+        assert!(pkt.entries.iter().any(|e| matches!(
+            e.value,
+            EntityMetadataValue::VillagerData {
+                villager_type: 2,
+                profession: 5,
+                level: 3
+            }
+        )));
+    }
+}
+
+/// Decode Java 26.4.1 `Vec3.LP_STREAM_CODEC` (low-precision packed 3D velocity vector).
+fn read_lp_vec3(buf: &[u8], cursor: &mut usize) -> Result<(f64, f64, f64), ProtoError> {
+    if *cursor >= buf.len() {
+        return Err(ProtoError::UnexpectedEof);
+    }
+    let flags = buf[*cursor];
+    *cursor += 1;
+    if flags == 0 {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    if *cursor + 5 > buf.len() {
+        return Err(ProtoError::UnexpectedEof);
+    }
+    let b1 = buf[*cursor] as u64;
+    *cursor += 1;
+    let hi = u32::from_be_bytes([
+        buf[*cursor],
+        buf[*cursor + 1],
+        buf[*cursor + 2],
+        buf[*cursor + 3],
+    ]) as u64;
+    *cursor += 4;
+    let packed: u64 = (hi << 16) | (b1 << 8) | (flags as u64);
+    let mut scale: i64 = (flags & 0x03) as i64;
+    if (flags & 0x04) != 0 {
+        let extra = read_varint(buf, cursor)? as i64;
+        scale |= extra << 2;
+    }
+    let unpack = |bits: u64| -> f64 {
+        let q = (bits & 0x7FFF) as f64;
+        ((q / 16383.5) - 1.0) * (scale as f64)
+    };
+    Ok((
+        unpack(packed >> 3),
+        unpack(packed >> 18),
+        unpack(packed >> 33),
+    ))
 }

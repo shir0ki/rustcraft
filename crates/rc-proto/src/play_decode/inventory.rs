@@ -309,10 +309,78 @@ fn skip_firework_explosion(body: &[u8], c: &mut usize) -> bool {
     true
 }
 
+/// Skip a Java 1.21.4+/26.4.1 `BlockPredicate` inside `can_place_on` (11) / `can_break` (14).
+fn skip_block_predicate(body: &[u8], c: &mut usize) -> bool {
+    if *c >= body.len() {
+        return false;
+    }
+    let has_blocks = body[*c] != 0;
+    *c += 1;
+    if has_blocks && !skip_holder_set(body, c) {
+        return false;
+    }
+    if *c >= body.len() {
+        return false;
+    }
+    let has_props = body[*c] != 0;
+    *c += 1;
+    if has_props {
+        let Ok(pcnt) = read_varint(body, c) else {
+            return false;
+        };
+        if !(0..=64).contains(&pcnt) {
+            return false;
+        }
+        for _ in 0..pcnt {
+            if read_string(body, c, 128).is_err() || *c >= body.len() {
+                return false;
+            }
+            let is_exact = body[*c] != 0;
+            *c += 1;
+            if is_exact {
+                if read_string(body, c, 128).is_err() {
+                    return false;
+                }
+            } else {
+                // Ranged property matcher: Opt<String> min + Opt<String> max
+                for _ in 0..2 {
+                    if *c >= body.len() {
+                        return false;
+                    }
+                    let has_bound = body[*c] != 0;
+                    *c += 1;
+                    if has_bound && read_string(body, c, 128).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if *c >= body.len() {
+        return false;
+    }
+    let has_nbt = body[*c] != 0;
+    *c += 1;
+    !(has_nbt && skip_anonymous_nbt(body, c).is_err())
+}
+
 /// Decode Java 26.4.1 / 1.21.4+ Slot Data Components (`added` + `removed` patch) into
 /// [`ItemDisplayComponents`]. Returns `(Some(components), parse_ok)` when any display component
 /// was decoded; `parse_ok == false` signals an unsupported trailing component so callers can
 /// stop scanning further slots safely without corrupting the cursor.
+/// Castagnoli CRC32C (polynomial `0x82F63B78`) used by Java 1.21.5+ / 26.4.1 `HashedStack`.
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
+        }
+    }
+    !crc
+}
+
 pub(super) fn decode_slot_components_26_4_1(
     body: &[u8],
     c: &mut usize,
@@ -330,7 +398,10 @@ pub(super) fn decode_slot_components_26_4_1(
     if added == 0 && removed == 0 {
         return (None, true);
     }
-    let mut comp = ItemDisplayComponents::default();
+    let mut comp = ItemDisplayComponents {
+        component_count: added as usize,
+        ..Default::default()
+    };
     let mut has_any_display = false;
     let mut parse_ok = true;
 
@@ -339,6 +410,7 @@ pub(super) fn decode_slot_components_26_4_1(
             parse_ok = false;
             break;
         };
+        let comp_val_start = *c;
         match comp_id {
             0 => {
                 // custom_data -> anonymous NBT compound/tag
@@ -395,11 +467,11 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 };
-                if lcnt < 0 {
+                if !(0..=256).contains(&lcnt) {
                     parse_ok = false;
                     break;
                 }
-                for _ in 0..(lcnt as usize).min(256) {
+                for _ in 0..(lcnt as usize) {
                     let (tc, _) = decode_network_text_component(body, c);
                     comp.lore.push(tc);
                 }
@@ -427,11 +499,11 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 };
-                if ecnt < 0 {
+                if !(0..=64).contains(&ecnt) {
                     parse_ok = false;
                     break;
                 }
-                for _ in 0..(ecnt as usize).min(64) {
+                for _ in 0..(ecnt as usize) {
                     let Ok(eid) = read_varint(body, c) else {
                         parse_ok = false;
                         break;
@@ -455,20 +527,59 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 };
-                if acnt < 0 {
+                if !(0..=64).contains(&acnt) {
                     parse_ok = false;
                     break;
                 }
-                for _ in 0..(acnt as usize).min(64) {
-                    if read_varint(body, c).is_err()
-                        || read_string(body, c, 256).is_err()
-                        || read_f64_be(body, c).is_err()
-                        || read_varint(body, c).is_err()
-                        || read_varint(body, c).is_err()
-                    {
+                for _ in 0..acnt {
+                    let (Ok(attr_id), Ok(_mod_id), Ok(amount), Ok(op), Ok(slot_grp)) = (
+                        read_varint(body, c),
+                        read_string(body, c, 256),
+                        read_f64_be(body, c),
+                        read_varint(body, c),
+                        read_varint(body, c),
+                    ) else {
                         parse_ok = false;
                         break;
-                    }
+                    };
+                    let attr_name = match attr_id {
+                        0 => "armor",
+                        1 => "armor_toughness",
+                        2 => "attack_damage",
+                        3 => "attack_knockback",
+                        4 => "attack_speed",
+                        5 => "block_break_speed",
+                        6 => "block_interaction_range",
+                        7 => "burning_time",
+                        9 => "entity_interaction_range",
+                        10 => "fall_damage_multiplier",
+                        12 => "flying_speed",
+                        14 => "gravity",
+                        15 => "jump_strength",
+                        16 => "knockback_resistance",
+                        17 => "luck",
+                        18 => "max_absorption",
+                        19 => "max_health",
+                        20 => "mining_efficiency",
+                        21 => "movement_efficiency",
+                        22 => "movement_speed",
+                        23 => "oxygen_bonus",
+                        24 => "safe_fall_distance",
+                        25 => "scale",
+                        27 => "step_height",
+                        28 => "submerged_mining_speed",
+                        29 => "sweeping_damage_ratio",
+                        30 => "water_movement_efficiency",
+                        _ => "attribute",
+                    };
+                    comp.attribute_modifiers
+                        .push(crate::item_components::AttributeModifierDisplay {
+                            attribute: attr_name.to_owned(),
+                            amount,
+                            operation: op.clamp(0, 2) as u8,
+                            slot_group: slot_grp.clamp(0, 10) as u8,
+                        });
+                    has_any_display = true;
                 }
                 if !parse_ok {
                     break;
@@ -480,7 +591,9 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 }
+                comp.enchantment_glint_override = Some(body[*c] != 0);
                 *c += 1;
+                has_any_display = true;
             }
             36 => {
                 // potion_contents -> opt VarInt potion, opt i32 custom_color, VarInt custom_effects, opt string custom_name
@@ -565,11 +678,11 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 };
-                if scnt < 0 {
+                if !(0..=64).contains(&scnt) {
                     parse_ok = false;
                     break;
                 }
-                for _ in 0..(scnt as usize).min(64) {
+                for _ in 0..(scnt as usize) {
                     let Ok(sub_count) = read_varint(body, c) else {
                         parse_ok = false;
                         break;
@@ -657,7 +770,7 @@ pub(super) fn decode_slot_components_26_4_1(
                 });
                 has_any_display = true;
             }
-            6 | 29 => {
+            6 | 29 | 57 => {
                 // item_model / damage_resistant -> Identifier string
                 if read_string(body, c, 256).is_err() {
                     parse_ok = false;
@@ -727,10 +840,15 @@ pub(super) fn decode_slot_components_26_4_1(
                     break;
                 }
             }
-            17 | 18 | 20 => {
-                // hide_additional_tooltip / hide_tooltip / creative_slot_lock -> 0 bytes
+            17 | 20 | 32 => {
+                // hide_additional_tooltip / creative_slot_lock / intangible_projectile -> 0 bytes
             }
-            22 | 43 | 61 | 62 | 63 | 67 | 74 | 75 => {
+            18 => {
+                // hide_tooltip -> 0 bytes
+                comp.hide_tooltip = true;
+                has_any_display = true;
+            }
+            22 | 43 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 74 | 75 => {
                 // NBT-backed components (entity_data, block_entity_data, map_decorations, lock, container_loot, etc.)
                 if skip_anonymous_nbt(body, c).is_err() {
                     parse_ok = false;
@@ -748,12 +866,21 @@ pub(super) fn decode_slot_components_26_4_1(
                 }
                 *c += 1;
             }
-            34 | 42 | 44 | 52 | 69 => {
-                // enchantable / map_id / map_post_processing / ominous_bottle_amplifier / base_color -> VarInt
+            34 | 42 | 44 | 69 => {
+                // enchantable / map_id / map_post_processing / base_color -> VarInt
                 if read_varint(body, c).is_err() {
                     parse_ok = false;
                     break;
                 }
+            }
+            52 => {
+                // ominous_bottle_amplifier -> VarInt (0..=4)
+                let Ok(amp) = read_varint(body, c) else {
+                    parse_ok = false;
+                    break;
+                };
+                comp.ominous_bottle_amplifier = Some(amp);
+                has_any_display = true;
             }
             41 => {
                 // map_color -> i32 RGB
@@ -784,10 +911,12 @@ pub(super) fn decode_slot_components_26_4_1(
                     if sub_count <= 0 {
                         continue;
                     }
-                    if read_varint(body, c).is_err() {
+                    let Ok(sub_id) = read_varint(body, c) else {
                         parse_ok = false;
                         break;
-                    }
+                    };
+                    comp.charged_projectiles.push(format!("#id:{sub_id}"));
+                    has_any_display = true;
                     let (_, sub_ok) = decode_slot_components_26_4_1(body, c, depth + 1);
                     if !sub_ok {
                         parse_ok = false;
@@ -895,6 +1024,7 @@ pub(super) fn decode_slot_components_26_4_1(
                     parse_ok = false;
                     break;
                 }
+                comp.hide_tooltip = body[*c] != 0;
                 *c += 1;
                 let Ok(hcnt) = read_varint(body, c) else {
                     parse_ok = false;
@@ -905,13 +1035,17 @@ pub(super) fn decode_slot_components_26_4_1(
                     break;
                 }
                 for _ in 0..hcnt {
-                    if read_varint(body, c).is_err() {
+                    let Ok(hid) = read_varint(body, c) else {
                         parse_ok = false;
                         break;
-                    }
+                    };
+                    comp.hidden_components.push(hid);
                 }
                 if !parse_ok {
                     break;
+                }
+                if comp.hide_tooltip || !comp.hidden_components.is_empty() {
+                    has_any_display = true;
                 }
             }
             24 => {
@@ -1353,6 +1487,151 @@ pub(super) fn decode_slot_components_26_4_1(
                     break;
                 }
             }
+            11 | 14 => {
+                // can_place_on (11) / can_break (14): AdventureModePredicate (VarInt count + [BlockPredicate])
+                let Ok(cnt) = read_varint(body, c) else {
+                    parse_ok = false;
+                    break;
+                };
+                if !(0..=256).contains(&cnt) {
+                    parse_ok = false;
+                    break;
+                }
+                for _ in 0..cnt {
+                    if !skip_block_predicate(body, c) {
+                        parse_ok = false;
+                        break;
+                    }
+                }
+                if !parse_ok {
+                    break;
+                }
+            }
+            27 => {
+                // repairable -> HolderSet<Item>
+                if !skip_holder_set(body, c) {
+                    parse_ok = false;
+                    break;
+                }
+            }
+            38 => {
+                // potion_duration_scale -> f32
+                if read_f32_be(body, c).is_err() {
+                    parse_ok = false;
+                    break;
+                }
+            }
+            39 => {
+                // suspicious_stew_effects -> VarInt count + [VarInt effect_id, VarInt duration]
+                let Ok(cnt) = read_varint(body, c) else {
+                    parse_ok = false;
+                    break;
+                };
+                if !(0..=64).contains(&cnt) {
+                    parse_ok = false;
+                    break;
+                }
+                for _ in 0..cnt {
+                    if read_varint(body, c).is_err() || read_varint(body, c).is_err() {
+                        parse_ok = false;
+                        break;
+                    }
+                }
+                if !parse_ok {
+                    break;
+                }
+            }
+            50 => {
+                // provides_trim_material -> EitherHolder (bool direct_mode; true => Holder<TrimMaterial>, false => Identifier)
+                if *c >= body.len() {
+                    parse_ok = false;
+                    break;
+                }
+                let direct = body[*c] != 0;
+                *c += 1;
+                if direct {
+                    let Ok(holder) = read_varint(body, c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if holder == 0 {
+                        // Inline TrimMaterial: asset_name, VarInt item_id, f32 model_index, overrides, description
+                        if read_string(body, c, 256).is_err()
+                            || read_varint(body, c).is_err()
+                            || read_f32_be(body, c).is_err()
+                        {
+                            parse_ok = false;
+                            break;
+                        }
+                        let Ok(ov) = read_varint(body, c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        if !(0..=64).contains(&ov) {
+                            parse_ok = false;
+                            break;
+                        }
+                        for _ in 0..ov {
+                            if read_string(body, c, 256).is_err()
+                                || read_string(body, c, 256).is_err()
+                            {
+                                parse_ok = false;
+                                break;
+                            }
+                        }
+                        if !parse_ok || skip_anonymous_nbt(body, c).is_err() {
+                            parse_ok = false;
+                            break;
+                        }
+                    }
+                } else if read_string(body, c, 256).is_err() {
+                    parse_ok = false;
+                    break;
+                }
+            }
+            71 => {
+                // lodestone_tracker -> Opt<(Identifier dimension, i64 packed_pos)> + bool tracked
+                if *c >= body.len() {
+                    parse_ok = false;
+                    break;
+                }
+                let has_pos = body[*c] != 0;
+                *c += 1;
+                if has_pos
+                    && (read_string(body, c, 256).is_err() || read_i64_be(body, c).is_err())
+                {
+                    parse_ok = false;
+                    break;
+                }
+                if *c >= body.len() {
+                    parse_ok = false;
+                    break;
+                }
+                *c += 1; // tracked
+            }
+            73 => {
+                // bees -> VarInt count + [Anonymous NBT entity_data, VarInt ticks_in_hive, VarInt min_ticks_in_hive]
+                let Ok(cnt) = read_varint(body, c) else {
+                    parse_ok = false;
+                    break;
+                };
+                if !(0..=64).contains(&cnt) {
+                    parse_ok = false;
+                    break;
+                }
+                for _ in 0..cnt {
+                    if skip_anonymous_nbt(body, c).is_err()
+                        || read_varint(body, c).is_err()
+                        || read_varint(body, c).is_err()
+                    {
+                        parse_ok = false;
+                        break;
+                    }
+                }
+                if !parse_ok {
+                    break;
+                }
+            }
             other => {
                 // Unimplemented/exotic component ID: stop scanning trailing bytes safely without disconnecting.
                 log::debug!("[rc-proto] skipping unsupported item data component id={other}");
@@ -1360,18 +1639,26 @@ pub(super) fn decode_slot_components_26_4_1(
                 break;
             }
         }
+        if parse_ok && *c >= comp_val_start && *c <= body.len() {
+            let hash = crc32c(&body[comp_val_start..*c]) as i32;
+            comp.added_component_hashes.push((comp_id, hash));
+        }
     }
 
     if parse_ok {
         for _ in 0..removed.clamp(0, 256) {
-            if read_varint(body, c).is_err() {
+            let Ok(rem_id) = read_varint(body, c) else {
                 parse_ok = false;
                 break;
-            }
+            };
+            comp.removed_component_ids.push(rem_id);
         }
     }
 
-    (if has_any_display { Some(comp) } else { None }, parse_ok)
+    let has_any = has_any_display
+        || !comp.added_component_hashes.is_empty()
+        || !comp.removed_component_ids.is_empty();
+    (if has_any { Some(comp) } else { None }, parse_ok)
 }
 
 impl VanillaClientConn {
@@ -1606,6 +1893,63 @@ impl VanillaClientConn {
         })
     }
 
+    /// Decode `ClientboundMerchantOffersPacket` (`0x32` on 769, `0x36` on 779).
+    fn parse_merchant_offers_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0usize;
+        let window_id = read_varint(body, &mut c)?;
+        let mut offers = Vec::new();
+        let Ok(raw_count) = read_varint(body, &mut c) else {
+            return Ok(WorldEvent::MerchantOffers { window_id, offers });
+        };
+        let count = raw_count.clamp(0, 64) as usize;
+        for _ in 0..count {
+            let Ok(cost_a_id) = read_varint(body, &mut c) else { break };
+            let Ok(cost_a_count) = read_varint(body, &mut c) else { break };
+            // DataComponentPredicate on ItemCost: count of exact component matchers
+            let Ok(cost_a_preds) = read_varint(body, &mut c) else { break };
+            if cost_a_preds != 0 {
+                // Non-empty predicate components have variable wire format; stop cleanly without corrupting prior offers.
+                break;
+            }
+            let Ok(result_count) = read_varint(body, &mut c) else { break };
+            let result_id = if result_count > 0 {
+                let Ok(id) = read_varint(body, &mut c) else { break };
+                let (_, ok) = decode_slot_components_26_4_1(body, &mut c, 0);
+                if !ok {
+                    break;
+                }
+                id
+            } else {
+                0
+            };
+            if c >= body.len() {
+                break;
+            }
+            let has_cost_b = body[c] != 0;
+            c += 1;
+            if has_cost_b {
+                if read_varint(body, &mut c).is_err() || read_varint(body, &mut c).is_err() {
+                    break;
+                }
+                let Ok(cost_b_preds) = read_varint(body, &mut c) else { break };
+                if cost_b_preds != 0 {
+                    break;
+                }
+            }
+            // out_of_stock(1B) + uses(4B) + max_uses(4B) + xp(4B) + special_price_diff(4B) + price_mult(4B) + demand(4B) = 25B
+            if c + 25 > body.len() {
+                break;
+            }
+            c += 1; // out_of_stock
+            let uses = i32::from_be_bytes([body[c], body[c + 1], body[c + 2], body[c + 3]]);
+            c += 4;
+            let max_uses = i32::from_be_bytes([body[c], body[c + 1], body[c + 2], body[c + 3]]);
+            c += 20; // max_uses(4) + xp(4) + special_price_diff(4) + price_multiplier(4) + demand(4)
+            offers.push((cost_a_id, cost_a_count, result_id, result_count, uses, max_uses));
+        }
+        Ok(WorldEvent::MerchantOffers { window_id, offers })
+    }
+
     /// Decode a common Play packet into our version-agnostic `WorldEvent`.
     pub(super) fn parse_inventory_event_779(
         packet_id: i32,
@@ -1617,12 +1961,8 @@ impl VanillaClientConn {
         }
         match packet_id {
             0x36 => {
-                // merchant_offers (26.4.1): window_id (VarInt), size (VarInt)
-                let window_id = read_varint(body, &mut c)?;
-                Ok(Some(WorldEvent::MerchantOffers {
-                    window_id,
-                    offers: Vec::new(),
-                }))
+                // merchant_offers (26.4.1 official)
+                Ok(Some(Self::parse_merchant_offers_packet(body)?))
             }
             0x3C => {
                 // open_book (26.4.1 official): hand (VarInt)
@@ -1647,10 +1987,18 @@ impl VanillaClientConn {
                 let is_front = body.get(c).copied().unwrap_or(1) != 0;
                 Ok(Some(WorldEvent::OpenSignEditor { x, y, z, is_front }))
             }
+            0x63 => {
+                // set_cursor_item (26.4.1 official): Slot
+                Ok(Some(Self::parse_set_cursor_item_packet(body)?))
+            }
             0x6C => {
                 // set_held_slot (26.4.1): slot (VarInt)
                 let slot = read_varint(body, &mut c)?.clamp(0, 8) as u8;
                 Ok(Some(WorldEvent::HeldSlotUpdate { slot }))
+            }
+            0x6F => {
+                // set_player_inventory (26.4.1 official): slot (VarInt 0..=40), Slot
+                Ok(Some(Self::parse_set_player_inventory_packet(body)?))
             }
             _ => Ok(None),
         }
@@ -1792,6 +2140,10 @@ impl VanillaClientConn {
                     title,
                 }))
             }
+            0x32 => {
+                // MerchantOffers (1.21.4): window_id, offers[]
+                Ok(Some(Self::parse_merchant_offers_packet(body)?))
+            }
             0x33 => {
                 // OpenBook (Java Play S2C): hand (VarInt)
                 let hand = read_varint(body, &mut c).unwrap_or(0);
@@ -1804,13 +2156,70 @@ impl VanillaClientConn {
                 let is_front = c < body.len() && body[c] != 0;
                 Ok(Some(WorldEvent::OpenSignEditor { x, y, z, is_front }))
             }
-            0x62 => {
+            0x5A => {
+                // SetCursorItem (1.21.4): Slot
+                Ok(Some(Self::parse_set_cursor_item_packet(body)?))
+            }
+            0x63 => {
                 // SetHeldSlot (1.21.4): slot (VarInt 0..=8)
                 let slot = read_varint(body, &mut c)?.clamp(0, 8) as u8;
                 Ok(Some(WorldEvent::HeldSlotUpdate { slot }))
             }
+            0x66 => {
+                // SetPlayerInventory (1.21.4): slot (VarInt 0..=40), Slot
+                Ok(Some(Self::parse_set_player_inventory_packet(body)?))
+            }
             _ => Ok(None),
         }
+    }
+
+    fn parse_set_cursor_item_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0usize;
+        let item_count = read_varint(body, &mut c)?;
+        let (item_id, components) = if item_count > 0 {
+            let id = read_varint(body, &mut c)?;
+            let comps = if c < body.len() {
+                decode_slot_components_26_4_1(body, &mut c, 0).0
+            } else {
+                None
+            };
+            (id, comps)
+        } else {
+            (0, None)
+        };
+        Ok(WorldEvent::ContainerSetSlot {
+            window_id: -1,
+            state_id: 0,
+            slot: -1,
+            item_count,
+            item_id,
+            components,
+        })
+    }
+
+    fn parse_set_player_inventory_packet(body: &[u8]) -> Result<WorldEvent, ProtoError> {
+        let mut c = 0usize;
+        let slot = read_varint(body, &mut c)?;
+        let item_count = read_varint(body, &mut c)?;
+        let (item_id, components) = if item_count > 0 {
+            let id = read_varint(body, &mut c)?;
+            let comps = if c < body.len() {
+                decode_slot_components_26_4_1(body, &mut c, 0).0
+            } else {
+                None
+            };
+            (id, comps)
+        } else {
+            (0, None)
+        };
+        Ok(WorldEvent::ContainerSetSlot {
+            window_id: -2,
+            state_id: 0,
+            slot: slot.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            item_count,
+            item_id,
+            components,
+        })
     }
 }
 
@@ -2142,5 +2551,76 @@ mod item_component_decode_tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_slot_components_handles_all_p0_protocol_779_ids_and_glint_override() {
+        // 10 added components, 0 removed; starts with 11 (can_place_on: 1 BlockPredicate, tag mode)
+        let mut buf = vec![10u8, 0, 11, 1, 1, 0];
+        let tag = b"minecraft:stone";
+        buf.push(tag.len() as u8);
+        buf.extend_from_slice(tag);
+        buf.push(0); // has_props = false
+        buf.push(0); // has_nbt = false
+
+        // 21: enchantment_glint_override = true
+        buf.push(21);
+        buf.push(1);
+
+        // 27: repairable (HolderSet: 1 item id = 42 => kind = 2, item_id = 42)
+        buf.push(27);
+        buf.push(2);
+        buf.push(42);
+
+        // 32: intangible_projectile (0 bytes)
+        buf.push(32);
+
+        // 38: potion_duration_scale = 0.5f32
+        buf.push(38);
+        buf.extend_from_slice(&0.5f32.to_be_bytes());
+
+        // 39: suspicious_stew_effects (1 entry: effect=1, duration=200)
+        buf.push(39);
+        buf.push(1);
+        buf.push(1);
+        buf.extend_from_slice(&[0xC8, 0x01]); // VarInt 200
+
+        // 50: provides_trim_material (direct=false, identifier="minecraft:gold")
+        buf.push(50);
+        buf.push(0);
+        let mat = b"minecraft:gold";
+        buf.push(mat.len() as u8);
+        buf.extend_from_slice(mat);
+
+        // 57: note_block_sound ("minecraft:entity.zombie.ambient")
+        buf.push(57);
+        let snd = b"minecraft:entity.zombie.ambient";
+        buf.push(snd.len() as u8);
+        buf.extend_from_slice(snd);
+
+        // 71: lodestone_tracker (has_pos=true, dim="minecraft:overworld", pos=0, tracked=true)
+        buf.push(71);
+        buf.push(1);
+        let dim = b"minecraft:overworld";
+        buf.push(dim.len() as u8);
+        buf.extend_from_slice(dim);
+        buf.extend_from_slice(&0i64.to_be_bytes());
+        buf.push(1);
+
+        // 73: bees (1 bee: empty compound TAG_Compound(10)+TAG_End(0), ticks=10, min_ticks=60)
+        buf.push(73);
+        buf.push(1);
+        buf.push(10);
+        buf.push(0);
+        buf.push(10);
+        buf.push(60);
+
+        let mut c = 0usize;
+        let (comp_opt, ok) = decode_slot_components_26_4_1(&buf, &mut c, 0);
+        assert!(ok, "all 10 Protocol 779 components must decode cleanly without skipping");
+        assert_eq!(c, buf.len(), "cursor must consume exact wire length");
+        let comp = comp_opt.expect("glint override must yield ItemDisplayComponents");
+        assert_eq!(comp.enchantment_glint_override, Some(true));
+        assert!(comp.has_glint());
     }
 }

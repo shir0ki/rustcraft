@@ -1,9 +1,9 @@
 //! Zero-dependency Vanilla `26.4.1` `assets/minecraft/sounds.json` parser,
 //! weighted sound event resolver, and `SoundCategory` router for client audio mixing.
 
+use rc_world::json::{JsonVal, parse_json};
 use std::collections::{BTreeMap, HashSet};
 
-const MAX_JSON_DEPTH: usize = 32;
 const MAX_EVENT_RECURSION_DEPTH: usize = 8;
 
 /// Vanilla Java Edition audio mixer categories (for independent volume sliders).
@@ -19,14 +19,14 @@ pub enum SoundCategory {
     Players,
     Ambient,
     Voice,
+    Ui,
 }
 
 /// N31 (v200): Parse an official Minecraft `assets/indexes/<ver>.json` file into a
 /// virtual-path -> SHA-1 hash index (e.g. `"minecraft/sounds/dig/stone1.ogg"` -> `"<40-hex>"`)
 /// with zero file copying and zero external C dependencies.
 pub fn parse_asset_index_objects(json: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut parser = JsonParser::new(json);
-    let root = parser.parse_value(0)?;
+    let root = parse_json(json)?;
     let obj = root
         .as_object()
         .ok_or_else(|| "asset index root must be a JSON object".to_owned())?;
@@ -56,6 +56,9 @@ pub fn classify_sound_event(event_id: &str) -> SoundCategory {
         .strip_prefix("minecraft:")
         .unwrap_or(event_id.trim());
 
+    if key.starts_with("ui.") {
+        return SoundCategory::Ui;
+    }
     if key.starts_with("music.") {
         return SoundCategory::Music;
     }
@@ -205,12 +208,7 @@ impl SoundRegistry {
 
     /// Merge an overlay resource pack's `sounds.json` into this registry (honoring `"replace": true`).
     pub fn merge_sounds_json(&mut self, json: &str) -> Result<(), String> {
-        let mut parser = JsonParser::new(json);
-        let root = parser.parse_value(0)?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            return Err("trailing characters after sounds.json root".to_owned());
-        }
+        let root = parse_json(json)?;
         let obj = root
             .as_object()
             .ok_or_else(|| "sounds.json root must be a JSON object".to_owned())?;
@@ -535,298 +533,6 @@ fn parse_sound_entry(val: &JsonVal, event_id: &str) -> Result<SoundEntry, String
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal Zero-Dependency JSON Parser
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Array(Vec<JsonVal>),
-    Object(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Array(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting depth exceeded".to_owned());
-        }
-        self.skip_ws();
-        let b = self
-            .peek()
-            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
-        match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonVal::Str),
-            b't' => self.expect_literal(b"true", JsonVal::Bool(true)),
-            b'f' => self.expect_literal(b"false", JsonVal::Bool(false)),
-            b'n' => self.expect_literal(b"null", JsonVal::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!("unexpected JSON token '{}'", other as char)),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err("invalid JSON literal".to_owned())
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err("expected '\"'".to_owned());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                if self.pos >= self.bytes.len() {
-                    return Err("unterminated JSON string escape".to_owned());
-                }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.read_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err("unpaired UTF-16 high surrogate".to_owned());
-                            }
-                            self.pos += 2;
-                            let low = self.read_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("invalid UTF-16 low surrogate".to_owned());
-                            }
-                            let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                            let ch = char::from_u32(cp)
-                                .ok_or_else(|| "invalid Unicode scalar value".to_owned())?;
-                            out.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err("unpaired UTF-16 low surrogate".to_owned());
-                        } else if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(format!("unknown JSON escape '\\{}'", esc as char)),
-                }
-            } else if b < 0x20 {
-                return Err(format!("unescaped control character 0x{b:02x}"));
-            } else if b < 0x80 {
-                out.push(b as char);
-            } else {
-                let start = self.pos - 1;
-                while self.pos < self.bytes.len()
-                    && self.bytes[self.pos] != b'"'
-                    && self.bytes[self.pos] != b'\\'
-                    && self.bytes[self.pos] >= 0x20
-                {
-                    self.pos += 1;
-                }
-                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                out.push_str(chunk);
-            }
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn read_hex4(&mut self) -> Result<u32, String> {
-        let hex = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| "truncated \\u escape".to_owned())?;
-        let hex_str =
-            std::str::from_utf8(hex).map_err(|_| "invalid UTF-8 in \\u escape".to_owned())?;
-        let code =
-            u32::from_str_radix(hex_str, 16).map_err(|_| "invalid hex in \\u escape".to_owned())?;
-        self.pos += 4;
-        Ok(code)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err("leading zero in JSON number".to_owned());
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err("invalid JSON number".to_owned()),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("expected digit after decimal point in JSON number".to_owned());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("expected digit in JSON number exponent".to_owned());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in JSON number".to_owned())?;
-        let n = s
-            .parse::<f64>()
-            .map_err(|_| format!("invalid JSON number '{s}'"))?;
-        if !n.is_finite() {
-            return Err(format!("non-finite JSON number '{s}'"));
-        }
-        Ok(JsonVal::Num(n))
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1;
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array(out));
-        }
-        loop {
-            out.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array(out));
-                }
-                _ => return Err("expected ',' or ']' in JSON array".to_owned()),
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1;
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':' after JSON object key".to_owned());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(map));
-                }
-                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,7 +655,7 @@ mod tests {
         assert_eq!(classify_sound_event("ambient.cave"), SoundCategory::Ambient);
         assert_eq!(
             classify_sound_event("ui.button.click"),
-            SoundCategory::Master
+            SoundCategory::Ui
         );
         assert_eq!(classify_sound_event("voice.chat"), SoundCategory::Voice);
         assert_eq!(

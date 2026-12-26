@@ -99,6 +99,22 @@ pub struct RemoteEntityTrack {
 
 impl RemoteEntityTrack {
     /// Create a track initialized at a known spawn position and orientation.
+    /// Create a track with custom interpolation duration and teleport snap threshold
+    /// (used for high-speed projectiles and vehicles).
+    pub fn with_tuning(
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        head_yaw: f32,
+        interp_duration_secs: f32,
+        teleport_snap_dist: f64,
+    ) -> Self {
+        let mut tr = Self::new(pos, yaw, pitch, head_yaw);
+        tr.interp_duration_secs = interp_duration_secs.clamp(0.02, 0.50);
+        tr.teleport_snap_dist = teleport_snap_dist.max(4.0);
+        tr
+    }
+
     pub fn new(pos: [f64; 3], yaw: f32, pitch: f32, head_yaw: f32) -> Self {
         let safe_pos = sanitize_pos(pos).unwrap_or([0.0, 0.0, 0.0]);
         let safe_yaw = wrap_degrees(yaw);
@@ -122,6 +138,20 @@ impl RemoteEntityTrack {
             teleport_snap_dist: DEFAULT_TELEPORT_SNAP_DIST,
             snapped_this_frame: false,
         }
+    }
+
+    /// P1-F5-02 / P1-F6-02: Immediately synchronize both current and target transforms
+    /// (used for locally piloted vehicles and mounted passengers so `advance()` never
+    /// pulls them backward to a stale pre-mount or pre-prediction position).
+    pub fn snap_to(&mut self, pos: [f64; 3], yaw: f32) {
+        if let Some(safe_pos) = sanitize_pos(pos) {
+            self.current_pos = safe_pos;
+            self.target_pos = safe_pos;
+        }
+        let safe_yaw = wrap_degrees(yaw);
+        self.current_yaw = safe_yaw;
+        self.target_yaw = safe_yaw;
+        self.remaining_interp_secs = 0.0;
     }
 
     /// Push a new 20 Hz server position/orientation update.

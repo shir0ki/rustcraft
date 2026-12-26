@@ -9,6 +9,18 @@ members = [
     "crates/rc-sim",
     "crates/rc-shader-compat",
     "crates/rc-config",
+    "crates/rc-audio",
+    "crates/rc-shaders",
+    "crates/rc-net",
+    "crates/rc-assets",
+    "crates/rc-gameplay",
+    "crates/rc-device",
+    "crates/rc-inventory",
+    "crates/rc-hud",
+    "crates/rc-platform",
+    "crates/rc-entity-meshes",
+    "crates/rc-ui",
+    "crates/rc-renderer",
     "crates/rc-app",
 ]
 

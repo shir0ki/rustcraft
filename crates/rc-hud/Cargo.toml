@@ -1,0 +1,21 @@
+[package]
+name = "rc-hud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+glam = "0.29"
+log = "0.4"
+png = "0.17"
+rc-assets = { path = "../rc-assets" }
+rc-config = { path = "../rc-config" }
+rc-data = { path = "../rc-data" }
+rc-device = { path = "../rc-device" }
+rc-inventory = { path = "../rc-inventory" }
+rc-proto = { path = "../rc-proto" }
+rc-world = { path = "../rc-world" }

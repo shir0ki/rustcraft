@@ -11,6 +11,95 @@ pub struct SlotItem {
     pub count: i32,
 }
 
+/// Client settings transmitted in Java Edition `ClientInformation` (`0x00` in Configuration & Play).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientInfoSettings {
+    pub locale: String,
+    pub view_distance: u8,
+    /// `0` = Full, `1` = Commands Only, `2` = Hidden
+    pub chat_mode: u8,
+    pub chat_colors: bool,
+    /// 7-bit Vanilla skin customization bitmask (`0x01` Cape .. `0x40` Hat).
+    pub displayed_skin_parts: u8,
+    pub main_hand_left: bool,
+    pub enable_text_filtering: bool,
+    pub allow_server_listings: bool,
+    /// `0` = All, `1` = Decreased, `2` = Minimal
+    pub particle_status: u8,
+}
+
+impl Default for ClientInfoSettings {
+    fn default() -> Self {
+        Self {
+            locale: "en_us".to_owned(),
+            view_distance: 10,
+            chat_mode: 0,
+            chat_colors: true,
+            displayed_skin_parts: 0x7F,
+            main_hand_left: false,
+            enable_text_filtering: false,
+            allow_server_listings: true,
+            particle_status: 0,
+        }
+    }
+}
+
+/// Encode Java 1.21.2+ / 26.4.1 (Protocol 779) `ClientInformation` (`0x00` in Configuration).
+pub fn encode_client_information(settings: &ClientInfoSettings) -> Vec<u8> {
+    encode_client_information_for_state(settings, true, crate::JAVA_LATEST_PROTOCOL)
+}
+
+/// Encode `ClientInformation` with state-aware packet ID:
+/// - Configuration state: `0x00`
+/// - Play state: `0x0E` (Protocol >= 779 / 26.4.1) or `0x0C` (1.21.4 / 769)
+pub fn encode_client_information_for_state(
+    settings: &ClientInfoSettings,
+    in_configuration: bool,
+    protocol_version: i32,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(32);
+    let pkt_id = if in_configuration {
+        0x00
+    } else if protocol_version >= 779 {
+        0x0E
+    } else {
+        0x0C
+    };
+    write_varint(&mut pkt, pkt_id);
+    let loc = if settings.locale.trim().is_empty() {
+        "en_us"
+    } else {
+        settings.locale.trim()
+    };
+    write_string(&mut pkt, loc);
+    pkt.push(settings.view_distance.clamp(2, 32));
+    write_varint(&mut pkt, (settings.chat_mode.min(2)) as i32);
+    pkt.push(if settings.chat_colors { 1 } else { 0 });
+    pkt.push(settings.displayed_skin_parts & 0x7F);
+    write_varint(&mut pkt, if settings.main_hand_left { 0 } else { 1 });
+    pkt.push(if settings.enable_text_filtering { 1 } else { 0 });
+    pkt.push(if settings.allow_server_listings { 1 } else { 0 });
+    write_varint(&mut pkt, (settings.particle_status.min(2)) as i32);
+    pkt
+}
+
+impl VanillaClientConn {
+    /// Send state-aware `ClientInformation` (`0x00` in Configuration, `0x0E`/`0x0C` in Play)
+    /// so the server updates view distance, locale, chat colors, skin layers, main hand, and particle status live.
+    pub async fn send_client_information(
+        &mut self,
+        settings: &ClientInfoSettings,
+    ) -> Result<(), ProtoError> {
+        if self.state != ConnState::Play && self.state != ConnState::Configuration {
+            return Ok(());
+        }
+        let in_config = self.state == ConnState::Configuration;
+        let pkt = encode_client_information_for_state(settings, in_config, self.protocol_version);
+        self.send_raw(&pkt).await
+    }
+}
+
+
 /// N23 (v192): Java 1.21.5+ / 26.4.1 (Protocol 779) `HashedStack` representation for
 /// anti-desync `ContainerClick` (`changed_slots` & `carried_item`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -253,7 +342,7 @@ pub fn encode_player_command(
     jump_boost: i32,
 ) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(12);
-    write_varint(&mut pkt, if protocol_version >= 779 { 0x2A } else { 0x26 });
+    write_varint(&mut pkt, if protocol_version >= 779 { 0x2A } else { 0x28 });
     write_varint(&mut pkt, entity_id);
     write_varint(&mut pkt, action_id);
     write_varint(&mut pkt, jump_boost);
@@ -292,7 +381,7 @@ pub fn encode_use_item_on(
     sequence: i32,
 ) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(30);
-    write_varint(&mut pkt, if protocol_version >= 779 { 0x42 } else { 0x38 });
+    write_varint(&mut pkt, if protocol_version >= 779 { 0x42 } else { 0x3C });
     write_varint(&mut pkt, hand);
     pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
     write_varint(&mut pkt, face);
@@ -699,6 +788,17 @@ impl VanillaClientConn {
         if cs.session_sent {
             return Ok(());
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if cs.expires_at_ms > 0 && now_ms >= cs.expires_at_ms {
+            log::warn!(
+                "[rc-proto] Mojang chat certificate expired (expires_at_ms={}); skipping ChatSessionUpdate",
+                cs.expires_at_ms
+            );
+            return Ok(());
+        }
         let pkt = encode_chat_session_update(
             self.protocol_version,
             &cs.session_id,
@@ -707,6 +807,34 @@ impl VanillaClientConn {
             &cs.public_key_signature,
         );
         cs.session_sent = true;
+        self.send_raw(&pkt).await
+    }
+
+    /// Record an incoming S2C `PlayerChat` signature into the `LastSeenMessages` tracker.
+    pub fn record_incoming_chat_signature(&mut self, sig: [u8; 256]) {
+        if let Some(cs) = self.chat_session.as_mut() {
+            cs.push_last_seen(sig);
+        }
+    }
+
+    /// Send `ServerboundChatAck` (`0x05` on 779 / `0x04` on 769) to acknowledge accumulated incoming chat messages.
+    pub async fn send_chat_ack(&mut self, offset: i32) -> Result<(), ProtoError> {
+        if offset <= 0 {
+            return Ok(());
+        }
+        let mut pkt = Vec::with_capacity(8);
+        write_varint(
+            &mut pkt,
+            if self.protocol_version >= 779 {
+                0x05
+            } else {
+                0x04
+            },
+        );
+        write_varint(&mut pkt, offset);
+        if let Some(cs) = self.chat_session.as_mut() {
+            cs.last_seen_offset = cs.last_seen_offset.saturating_sub(offset).max(0);
+        }
         self.send_raw(&pkt).await
     }
 
@@ -759,11 +887,17 @@ impl VanillaClientConn {
                 pkt.extend_from_slice(&timestamp_ms.to_be_bytes());
                 pkt.extend_from_slice(&salt.to_be_bytes());
                 pkt.push(1); // has_signature = true
+                let ack_offset = cs.last_seen_offset;
                 pkt.extend_from_slice(&fixed);
-                write_varint(&mut pkt, last_seen_count as i32);
+                write_varint(&mut pkt, ack_offset);
                 pkt.extend_from_slice(&ack_bitset);
+                if self.protocol_version >= 770 {
+                    // Java 1.21.5+ / 26.4.1 LastSeenMessages.Update trailing checksum byte
+                    pkt.push(0u8);
+                }
                 cs.message_index = cs.message_index.saturating_add(1);
-                cs.push_last_seen(fixed);
+                // Vanilla tracks incoming S2C PlayerChat signatures, NOT our own outgoing signatures.
+                cs.last_seen_offset = 0;
                 return self.send_raw(&pkt).await;
             }
         }
@@ -774,6 +908,9 @@ impl VanillaClientConn {
         pkt.push(0);
         write_varint(&mut pkt, 0);
         pkt.extend_from_slice(&[0u8; 3]);
+        if self.protocol_version >= 770 {
+            pkt.push(0u8);
+        }
         self.send_raw(&pkt).await
     }
 
@@ -839,6 +976,20 @@ impl VanillaClientConn {
             .await
     }
 
+    /// Encode Play `Pong` (`0x2D` on 26.4.1 / protocol 779, `0x2A` on 1.21.4 / protocol 769).
+    pub fn encode_play_pong(protocol_version: i32, id: i32) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(6);
+        write_varint(&mut pkt, if protocol_version >= 779 { 0x2D } else { 0x2B });
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt
+    }
+
+    /// Send Play `Pong` response to S2C `Ping` (`0x3F` on 779 / `0x36` on 769).
+    pub async fn send_play_pong(&mut self, id: i32) -> Result<(), ProtoError> {
+        let pkt = Self::encode_play_pong(self.protocol_version, id);
+        self.send_raw(&pkt).await
+    }
+
     /// Send Play `KeepAlive` acknowledgment (`0x1A`).
     pub async fn send_keep_alive(&mut self, id: i64) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(9);
@@ -864,9 +1015,25 @@ impl VanillaClientConn {
         pitch: f32,
         on_ground: bool,
     ) -> Result<(), ProtoError> {
+        self.send_player_move_look_flags(x, y, z, yaw, pitch, on_ground, false)
+            .await
+    }
+
+    /// Send `SetPlayerPositionAndRotation` with explicit `on_ground` + `horizontal_collision` flags.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_player_move_look_flags(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+        horizontal_collision: bool,
+    ) -> Result<(), ProtoError> {
         let flags = MoveFlags {
             on_ground,
-            horizontal_collision: false,
+            horizontal_collision,
         };
         let pkt = encode_move_player_pos_rot(self.protocol_version, x, y, z, yaw, pitch, flags);
         self.send_raw(&pkt).await
@@ -945,7 +1112,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x29
             } else {
-                0x25
+                0x27
             },
         );
         write_varint(&mut pkt, wire_status);
@@ -1041,6 +1208,8 @@ impl VanillaClientConn {
     pub async fn send_player_loaded(&mut self) -> Result<(), ProtoError> {
         if self.protocol_version >= 779 {
             self.send_raw(&[0x2C]).await?;
+        } else if self.protocol_version >= 769 {
+            self.send_raw(&[0x2A]).await?;
         }
         Ok(())
     }
@@ -1053,6 +1222,35 @@ impl VanillaClientConn {
         Ok(())
     }
 
+    /// Encode Java Play `Swing` (`0x3F` on 26.4.1 / protocol 779, `0x36` on 1.21.4 / protocol 769).
+    pub fn encode_swing(protocol_version: i32, main_hand: bool) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(4);
+        write_varint(&mut pkt, if protocol_version >= 779 { 0x3F } else { 0x3A });
+        write_varint(&mut pkt, if main_hand { 0 } else { 1 });
+        pkt
+    }
+
+    /// Encode Java Play `MoveVehicle` (`0x22` on 779, `0x1E` on 769) including mandatory `on_ground: bool`.
+    pub fn encode_move_vehicle(
+        protocol_version: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(36);
+        write_varint(&mut pkt, if protocol_version >= 779 { 0x22 } else { 0x20 });
+        pkt.extend_from_slice(&x.to_be_bytes());
+        pkt.extend_from_slice(&y.to_be_bytes());
+        pkt.extend_from_slice(&z.to_be_bytes());
+        pkt.extend_from_slice(&yaw.to_be_bytes());
+        pkt.extend_from_slice(&pitch.to_be_bytes());
+        pkt.push(u8::from(on_ground));
+        pkt
+    }
+
     /// Send Java `PlayerAction` status=5 (`ReleaseUseItem`) for bow release, eating stop, shield lower.
     pub async fn send_release_use_item(&mut self) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(14);
@@ -1061,7 +1259,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x29
             } else {
-                0x28
+                0x27
             },
         );
         write_varint(&mut pkt, if self.protocol_version >= 779 { 6 } else { 5 });
@@ -1072,12 +1270,7 @@ impl VanillaClientConn {
     }
 
     pub async fn send_swing(&mut self, main_hand: bool) -> Result<(), ProtoError> {
-        if self.protocol_version >= 779 {
-            return Ok(()); // 26.4.1 folds arm swing into attack/use_item; 0x36 is set_carried_item!
-        }
-        let mut pkt = Vec::with_capacity(4);
-        write_varint(&mut pkt, 0x36);
-        write_varint(&mut pkt, if main_hand { 0 } else { 1 });
+        let pkt = Self::encode_swing(self.protocol_version, main_hand);
         self.send_raw(&pkt).await
     }
 
@@ -1089,7 +1282,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x29
             } else {
-                0x25
+                0x27
             },
         );
         write_varint(&mut pkt, if self.protocol_version >= 779 { 8 } else { 6 }); // SwapItemWithOffhand
@@ -1243,7 +1436,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x28
             } else {
-                0x27
+                0x26
             },
         );
         pkt.push(if flying { 0x02 } else { 0x00 });
@@ -1262,7 +1455,7 @@ impl VanillaClientConn {
         self.send_raw(&pkt).await
     }
 
-    /// Send Java `PlayerAction` (`0x28` in Play) drop item: status 3 = whole stack (`Ctrl+Q`), 4 = single (`Q`).
+    /// Send Java `PlayerAction` (`0x29` on 779 / `0x25` on 769) drop item: status 3 = whole stack (`Ctrl+Q`), 4 = single (`Q`).
     pub async fn send_drop_item(&mut self, entire_stack: bool) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(16);
         write_varint(
@@ -1270,7 +1463,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x29
             } else {
-                0x28
+                0x27
             },
         );
         let drop_action = if self.protocol_version >= 779 {
@@ -1353,7 +1546,7 @@ impl VanillaClientConn {
         self.send_raw(&pkt).await
     }
 
-    /// Send Java `MoveVehicle` (`0x1E` in Play) when riding a boat/minecart/mount.
+    /// Send Java `MoveVehicle` (`0x22` on 779 / `0x1E` on 769) when riding a boat/minecart/mount.
     pub async fn send_move_vehicle(
         &mut self,
         x: f64,
@@ -1362,24 +1555,11 @@ impl VanillaClientConn {
         yaw: f32,
         pitch: f32,
     ) -> Result<(), ProtoError> {
-        let mut pkt = Vec::with_capacity(36);
-        write_varint(
-            &mut pkt,
-            if self.protocol_version >= 779 {
-                0x22
-            } else {
-                0x1E
-            },
-        );
-        pkt.extend_from_slice(&x.to_be_bytes());
-        pkt.extend_from_slice(&y.to_be_bytes());
-        pkt.extend_from_slice(&z.to_be_bytes());
-        pkt.extend_from_slice(&yaw.to_be_bytes());
-        pkt.extend_from_slice(&pitch.to_be_bytes());
+        let pkt = Self::encode_move_vehicle(self.protocol_version, x, y, z, yaw, pitch, true);
         self.send_raw(&pkt).await
     }
 
-    /// Send Java `PaddleBoat` (`0x25` in Play).
+    /// Send Java `PaddleBoat` (`0x23` on 779 / `0x1F` on 769).
     pub async fn send_paddle_boat(&mut self, left: bool, right: bool) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(4);
         write_varint(
@@ -1387,7 +1567,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x23
             } else {
-                0x25
+                0x21
             },
         );
         pkt.push(u8::from(left));
@@ -1395,7 +1575,7 @@ impl VanillaClientConn {
         self.send_raw(&pkt).await
     }
 
-    /// Send Java `PlayerInput` (`0x26` in Play): bitflags (0x01=fwd, 0x02=back, 0x04=left, 0x08=right, 0x10=jump, 0x20=sneak, 0x40=sprint).
+    /// Send Java `PlayerInput` (`0x2B` on 779 / `0x28` on 769): bitflags (0x01=fwd, 0x02=back, 0x04=left, 0x08=right, 0x10=jump, 0x20=sneak, 0x40=sprint).
     pub async fn send_player_input(&mut self, flags: u8) -> Result<(), ProtoError> {
         let mut pkt = Vec::with_capacity(3);
         write_varint(
@@ -1403,7 +1583,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x2B
             } else {
-                0x26
+                0x29
             },
         );
         pkt.push(flags);
@@ -1424,7 +1604,7 @@ impl VanillaClientConn {
             if self.protocol_version >= 779 {
                 0x24
             } else {
-                0x20
+                0x22
             },
         );
         pkt.extend_from_slice(&pack_block_pos(x, y, z).to_be_bytes());
@@ -1781,5 +1961,60 @@ mod f35_cookie_brand_send_tests {
             assert_eq!(read_string(&pkt, &mut off, 256).unwrap(), "rustcraft");
             assert_eq!(off, pkt.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod client_info_v11_tests {
+    use super::*;
+    use crate::{read_string, read_varint};
+
+    #[test]
+    fn encode_client_information_roundtrips_settings() {
+        let cfg = ClientInfoSettings {
+            locale: "zh_cn".to_owned(),
+            view_distance: 16,
+            chat_mode: 1,
+            chat_colors: false,
+            displayed_skin_parts: 0x55,
+            main_hand_left: true,
+            enable_text_filtering: false,
+            allow_server_listings: true,
+            particle_status: 2,
+        };
+        let pkt = encode_client_information(&cfg);
+        let mut c = 0usize;
+        assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0x00);
+        assert_eq!(read_string(&pkt, &mut c, 16).unwrap(), "zh_cn");
+        assert_eq!(pkt[c], 16);
+        c += 1;
+        assert_eq!(read_varint(&pkt, &mut c).unwrap(), 1);
+        assert_eq!(pkt[c], 0);
+        c += 1;
+        assert_eq!(pkt[c], 0x55);
+        c += 1;
+        assert_eq!(read_varint(&pkt, &mut c).unwrap(), 0); // left hand = 0
+        assert_eq!(pkt[c], 0);
+        c += 1;
+        assert_eq!(pkt[c], 1);
+        c += 1;
+        assert_eq!(read_varint(&pkt, &mut c).unwrap(), 2);
+        assert_eq!(c, pkt.len());
+
+        // Play-state packet ID must not collide with ConfirmTeleportation (0x00)
+        let pkt_play_779 = encode_client_information_for_state(&cfg, false, 779);
+        let mut c2 = 0usize;
+        assert_eq!(read_varint(&pkt_play_779, &mut c2).unwrap(), 0x0E);
+        let pkt_play_769 = encode_client_information_for_state(&cfg, false, 769);
+        let mut c3 = 0usize;
+        assert_eq!(read_varint(&pkt_play_769, &mut c3).unwrap(), 0x0C);
+    }
+
+    #[test]
+    fn protocol_779_resource_pack_pop_routes_to_remove_pack_not_reset_score() {
+        let ev = VanillaClientConn::parse_play_event_779(0x52, &[0x00])
+            .expect("decode 0x52 pop-all")
+            .expect("some");
+        assert!(matches!(ev, crate::WorldEvent::ResourcePackPop { uuid: None }));
     }
 }

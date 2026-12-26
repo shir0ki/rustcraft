@@ -52,6 +52,31 @@ impl LightBitSet {
         Ok(Self { words })
     }
 
+    /// Decode Java 26.4.1 (`ByteBufCodecs.BIT_SET`, Protocol 779+) byte-array BitSet
+    /// (`VarInt byte_len` + little-endian bytes, matching `BitSet.valueOf(byte[])`).
+    pub fn decode_bytes(buf: &[u8], cursor: &mut usize) -> Result<Self, ProtoError> {
+        let len_raw = read_varint(buf, cursor)?;
+        let max_bytes = MAX_BITSET_LONGS * 8;
+        if len_raw < 0 || (len_raw as usize) > max_bytes {
+            return Err(ProtoError::Io(format!(
+                "invalid LightData BitSet byte count: {len_raw}"
+            )));
+        }
+        let len = len_raw as usize;
+        let end = cursor.checked_add(len).ok_or(ProtoError::UnexpectedEof)?;
+        if end > buf.len() {
+            return Err(ProtoError::UnexpectedEof);
+        }
+        let slice = &buf[*cursor..end];
+        *cursor = end;
+        let word_count = len.div_ceil(8);
+        let mut words = vec![0u64; word_count];
+        for (i, &b) in slice.iter().enumerate() {
+            words[i / 8] |= (b as u64) << ((i % 8) * 8);
+        }
+        Ok(Self { words })
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) {
         write_varint(out, self.words.len() as i32);
         for &w in &self.words {
@@ -215,6 +240,28 @@ impl LightData {
         })
     }
 
+    /// Decode Java 26.4.1 (Protocol 779) `LightData` using byte-array `ByteBufCodecs.BIT_SET`.
+    pub fn decode_779(buf: &[u8], cursor: &mut usize) -> Result<Self, ProtoError> {
+        let sky_y_mask = LightBitSet::decode_bytes(buf, cursor)?;
+        let block_y_mask = LightBitSet::decode_bytes(buf, cursor)?;
+        let empty_sky_y_mask = LightBitSet::decode_bytes(buf, cursor)?;
+        let empty_block_y_mask = LightBitSet::decode_bytes(buf, cursor)?;
+
+        let sky_updates =
+            decode_nibble_array_list(buf, cursor, "sky_updates", sky_y_mask.count_ones())?;
+        let block_updates =
+            decode_nibble_array_list(buf, cursor, "block_updates", block_y_mask.count_ones())?;
+
+        Ok(Self {
+            sky_y_mask,
+            block_y_mask,
+            empty_sky_y_mask,
+            empty_block_y_mask,
+            sky_updates,
+            block_updates,
+        })
+    }
+
     /// Encode `LightData` in exact Vanilla wire format.
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.sky_y_mask.encode(out);
@@ -334,6 +381,25 @@ impl UpdateLightPacket {
         if cursor != body.len() {
             return Err(ProtoError::Io(format!(
                 "UpdateLightPacket has {} trailing byte(s)",
+                body.len() - cursor
+            )));
+        }
+        Ok(Self {
+            chunk_x,
+            chunk_z,
+            light,
+        })
+    }
+
+    /// Decode Java 26.4.1 (Protocol 779) `ClientboundLightUpdatePacket` (`ByteBufCodecs.BIT_SET`).
+    pub fn decode_779(body: &[u8]) -> Result<Self, ProtoError> {
+        let mut cursor = 0usize;
+        let chunk_x = read_varint(body, &mut cursor)?;
+        let chunk_z = read_varint(body, &mut cursor)?;
+        let light = LightData::decode_779(body, &mut cursor)?;
+        if cursor != body.len() {
+            return Err(ProtoError::Io(format!(
+                "UpdateLightPacket(779) has {} trailing byte(s)",
                 body.len() - cursor
             )));
         }

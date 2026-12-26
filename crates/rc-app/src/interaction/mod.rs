@@ -217,10 +217,35 @@ impl App {
         );
         let [bx, by, bz] = hit.block;
         let old = self.world.get_block(bx, by, bz);
-        if self.inventory.mode == GameMode::Survival && mining_props(old).hardness < 0.0 {
+        let old_props = self.registry.get(old);
+        let unbreakable = rc_world::block_dig_spec(&old_props.name).hardness < 0.0
+            || mining_props(old).hardness < 0.0;
+        if self.inventory.mode == GameMode::Survival && unbreakable {
             return;
         }
-        self.world.set_block(bx, by, bz, BlockStateId::AIR);
+        let replacement = if old_props.is_waterlogged && !old_props.is_water {
+            self.registry.water_state_id()
+        } else {
+            BlockStateId::AIR
+        };
+        let partner_y = match old_props.state_prop("half") {
+            Some("lower") => Some(by + 1),
+            Some("upper") => Some(by - 1),
+            _ => None,
+        };
+        self.world.set_block(bx, by, bz, replacement);
+        if let Some(py) = partner_y {
+            let p_state = self.world.get_block(bx, py, bz);
+            let p_props = self.registry.get(p_state);
+            if p_props.name == old_props.name {
+                let p_repl = if p_props.is_waterlogged && !p_props.is_water {
+                    self.registry.water_state_id()
+                } else {
+                    BlockStateId::AIR
+                };
+                self.world.set_block(bx, py, bz, p_repl);
+            }
+        }
         if self.chests.active_pos == Some([bx, by, bz]) {
             self.chests.active_pos = None;
             if self.screen == ScreenState::Chest {
@@ -228,14 +253,16 @@ impl App {
             }
         }
         let chest_spilled = self.chests.remove_at([bx, by, bz]);
-        for stack in chest_spilled {
-            if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
-                self.drops.spawn(
-                    Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                    def.id,
-                    stack.count,
-                    def.hand_color,
-                );
+        if self.net.is_none() {
+            for stack in chest_spilled {
+                if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
+                    self.drops.spawn(
+                        Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
+                        def.id,
+                        stack.count,
+                        def.hand_color,
+                    );
+                }
             }
         }
         let broken_furnace = if self.block_entities.active_furnace_pos == Some([bx, by, bz]) {
@@ -248,31 +275,35 @@ impl App {
         } else {
             self.block_entities.remove_furnace_at([bx, by, bz])
         };
-        if let Some(fs) = broken_furnace {
-            for stack in [fs.input, fs.fuel, fs.output].into_iter().flatten() {
-                if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
-                    self.drops.spawn(
-                        Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                        def.id,
-                        stack.count,
-                        def.hand_color,
-                    );
+        if self.net.is_none() {
+            if let Some(fs) = broken_furnace {
+                for stack in [fs.input, fs.fuel, fs.output].into_iter().flatten() {
+                    if let Some(def) = self.inventory.catalog.get(stack.catalog_idx) {
+                        self.drops.spawn(
+                            Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
+                            def.id,
+                            stack.count,
+                            def.hand_color,
+                        );
+                    }
                 }
             }
         }
         let spilled = self.block_entities.remove_at([bx, by, bz]);
-        for item_id in spilled {
-            let col = self
-                .inventory
-                .find_catalog_idx(item_id)
-                .map(|idx| self.inventory.catalog[idx].hand_color)
-                .unwrap_or([0.75, 0.45, 0.35]);
-            self.drops.spawn(
-                Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
-                item_id,
-                1,
-                col,
-            );
+        if self.net.is_none() {
+            for item_id in spilled {
+                let col = self
+                    .inventory
+                    .find_catalog_idx(item_id)
+                    .map(|idx| self.inventory.catalog[idx].hand_color)
+                    .unwrap_or([0.75, 0.45, 0.35]);
+                self.drops.spawn(
+                    Vec3::new(bx as f32 + 0.5, by as f32 + 0.55, bz as f32 + 0.5),
+                    item_id,
+                    1,
+                    col,
+                );
+            }
         }
         self.remesh_around(bx, by, bz);
         let (tid, tint) = self.particle_tile_and_tint(old, hit.block);
@@ -294,7 +325,7 @@ impl App {
         } else {
             0
         };
-        if ore_xp > 0 {
+        if self.net.is_none() && ore_xp > 0 {
             self.inventory.add_xp_points(ore_xp);
         }
 
@@ -302,7 +333,7 @@ impl App {
         if RedstoneNetwork::is_redstone_block(old) {
             self.propagate_redstone([bx, by, bz]);
         }
-        if self.inventory.mode == GameMode::Survival {
+        if self.net.is_none() && self.inventory.mode == GameMode::Survival {
             let (tool_kind, tool_tier) = self.inventory.held_tool();
             if can_harvest_drop(old, tool_kind, tool_tier) {
                 if let Some(drop_id) = mining_props(old).drop_item_id {
@@ -333,8 +364,8 @@ impl App {
             ],
         );
         if let Some(net) = self.net.as_mut() {
-            let _seq = self.block_predictions.record([bx, by, bz], old);
-            net.send_dig(bx, by, bz, normal_to_mc_face(hit.normal));
+            let seq = net.send_dig(bx, by, bz, normal_to_mc_face(hit.normal));
+            self.block_predictions.record_with_seq(seq, [bx, by, bz], old);
         }
     }
 
@@ -389,6 +420,7 @@ impl App {
         #[cfg(not(feature = "offline-sandbox"))]
         let _ = (dmg, is_crit);
         #[cfg(feature = "offline-sandbox")]
+        if self.net.is_none() {
         if let Some(outcome) = self.mobs.try_melee_attack(
             self.camera.pos,
             self.camera.forward(),
@@ -421,6 +453,7 @@ impl App {
                 }
             }
             return;
+        }
         }
         if self.inventory.mode == GameMode::Creative {
             if let Some(hit) = self.current_target() {
@@ -525,7 +558,31 @@ impl App {
                 }
                 let is_respawn_anchor = target_name_low.contains("respawn_anchor");
                 let is_campfire = target_name_low.contains("campfire");
+                let is_interactive_vanilla = bare_target.ends_with("_door")
+                    || bare_target.ends_with("_trapdoor")
+                    || bare_target.ends_with("_fence_gate")
+                    || bare_target.ends_with("_button")
+                    || bare_target.ends_with("_sign")
+                    || bare_target.ends_with("_candle")
+                    || matches!(
+                        bare_target,
+                        "lever"
+                            | "note_block"
+                            | "jukebox"
+                            | "repeater"
+                            | "comparator"
+                            | "daylight_detector"
+                            | "bell"
+                            | "lectern"
+                            | "cake"
+                            | "chiseled_bookshelf"
+                            | "decorated_pot"
+                            | "flower_pot"
+                            | "dragon_egg"
+                            | "beacon"
+                    );
                 let is_functional = workstation_screen.is_some()
+                    || is_interactive_vanilla
                     || target_blk == LEVER_OFF
                     || target_blk == LEVER_ON
                     || target_blk == OAK_DOOR_CLOSED
@@ -539,7 +596,7 @@ impl App {
                 // and let authoritative S2C OpenScreen / BlockUpdate / TimeUpdate packets drive state.
                 if is_functional && self.net.is_some() {
                     if let Some(net) = self.net.as_mut() {
-                        net.send_place(bx, by, bz, 1);
+                        let _ = net.send_place(bx, by, bz, normal_to_mc_face(hit.normal) as i32);
                     }
                     self.audio.play(SoundEvent::UiClick);
                     return;
@@ -848,10 +905,10 @@ impl App {
                     if let Some(hit) = self.current_target() {
                         let [bx, by, bz] = hit.block;
                         if let Some(net) = self.net.as_mut() {
-                            net.send_place(bx, by, bz, 1);
+                            let _ = net.send_place(bx, by, bz, normal_to_mc_face(hit.normal) as i32);
                         }
                     } else if let Some(net) = self.net.as_ref() {
-                        net.send_use_item(0, yaw, pitch);
+                        let _ = net.send_use_item(0, yaw, pitch);
                     }
                 } else if let Some(net) = self.net.as_ref() {
                     net.send_use_item(0, yaw, pitch);
@@ -1275,10 +1332,9 @@ impl App {
                         );
                         if let Some(net) = self.net.as_mut() {
                             let [bx, by, bz] = hit.block;
-                            let _seq = self
-                                .block_predictions
-                                .record([px, py, pz], BlockStateId::AIR);
-                            net.send_place(bx, by, bz, normal_to_mc_face(hit.normal) as i32);
+                            let seq = net.send_place(bx, by, bz, normal_to_mc_face(hit.normal) as i32);
+                            self.block_predictions
+                                .record_with_seq(seq, [px, py, pz], BlockStateId::AIR);
                         }
                     }
                 }

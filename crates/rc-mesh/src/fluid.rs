@@ -41,15 +41,12 @@ fn sample_fluid_corner_height(
     self_lvl: u8,
 ) -> f32 {
     let mut sum = 0.0f32;
-    let mut count = 0u32;
+    let mut weight_sum = 0u32;
     for dx in (cx - 1)..=cx {
         for dz in (cz - 1)..=cz {
             let gx = wx + dx;
             let gz = wz + dz;
             let gp = registry.get(world.get_block(gx, wy, gz));
-            if gp.solid && effective_fluid_level(gp).is_none() {
-                continue;
-            }
             if is_same_fluid(self_props, gp) {
                 let above_p = registry.get(world.get_block(gx, wy + 1, gz));
                 if is_same_fluid(self_props, above_p) {
@@ -60,13 +57,22 @@ fn sample_fluid_corner_height(
                     return 1.0;
                 }
                 let h = (8u8.saturating_sub(glvl & 7)) as f32 / 9.0;
-                sum += h;
-                count += 1;
+                // Vanilla LiquidBlockRenderer::calculateAverageHeight: source/high cells (>= 0.8) have weight 10
+                if h >= 0.8 {
+                    sum += h * 10.0;
+                    weight_sum += 10;
+                } else {
+                    sum += h;
+                    weight_sum += 1;
+                }
+            } else if !gp.solid && self_lvl > 0 {
+                // Non-solid non-fluid (air/plants) tapers flowing streams smoothly toward 0.0
+                weight_sum += 1;
             }
         }
     }
-    if count > 0 {
-        (sum / count as f32).clamp(0.05, 1.0)
+    if weight_sum > 0 {
+        (sum / weight_sum as f32).clamp(0.05, 1.0)
     } else {
         ((8u8.saturating_sub(self_lvl & 7)) as f32 / 9.0).clamp(0.05, 1.0)
     }

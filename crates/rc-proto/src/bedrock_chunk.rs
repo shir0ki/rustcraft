@@ -20,6 +20,7 @@ pub fn decode_bedrock_level_chunk(body: &[u8]) -> Result<DecodedChunk, ProtoErro
             chunk_z,
             sections: Vec::new(),
             block_entities: Vec::new(),
+            light: None,
         });
     }
     if c >= body.len() {
@@ -29,23 +30,27 @@ pub fn decode_bedrock_level_chunk(body: &[u8]) -> Result<DecodedChunk, ProtoErro
     c += 1;
     if cache_enabled {
         let blob_count = read_uvarint(body, &mut c)? as usize;
-        if c + blob_count * 8 > body.len() {
-            return Err(ProtoError::UnexpectedEof);
-        }
-        c += blob_count * 8;
+        let blob_end = blob_count
+            .checked_mul(8)
+            .and_then(|n| c.checked_add(n))
+            .filter(|&end| end <= body.len())
+            .ok_or(ProtoError::UnexpectedEof)?;
+        c = blob_end;
     }
 
     let payload_len = read_uvarint(body, &mut c)? as usize;
-    if c + payload_len > body.len() {
-        return Err(ProtoError::UnexpectedEof);
-    }
-    let payload = &body[c..c + payload_len];
+    let payload_end = c
+        .checked_add(payload_len)
+        .filter(|&end| end <= body.len())
+        .ok_or(ProtoError::UnexpectedEof)?;
+    let payload = &body[c..payload_end];
     let sections = decode_bedrock_subchunks(payload, sub_chunk_count.min(24) as usize)?;
     Ok(DecodedChunk {
         chunk_x,
         chunk_z,
         sections,
         block_entities: Vec::new(),
+        light: None,
     })
 }
 
@@ -179,11 +184,12 @@ mod tests {
 
     #[test]
     fn decodes_bedrock_v9_single_value_subchunk() {
-        let mut sub = Vec::new();
-        sub.push(9); // SubChunk v9
-        sub.push(1); // 1 storage layer
-        sub.push(0); // sub_y = 0
-        sub.push(0x01); // bits_per_block = 0 (network runtime single-value)
+        let mut sub = vec![
+            9,    // SubChunk v9
+            1,    // 1 storage layer
+            0,    // sub_y = 0
+            0x01, // bits_per_block = 0 (network runtime single-value)
+        ];
         write_zigzag32(&mut sub, 42);
 
         let secs = decode_bedrock_subchunks(&sub, 1).unwrap();
@@ -191,5 +197,32 @@ mod tests {
         assert_eq!(secs[0].block_count, 4096);
         assert_eq!(secs[0].states[0], 42);
         assert_eq!(secs[0].states[4095], 42);
+    }
+}
+
+#[cfg(test)]
+mod bedrock_chunk_overflow_tests {
+    use super::*;
+    use crate::bedrock::write_uvarint;
+
+    #[test]
+    fn rejects_overflowing_blob_count_and_payload_len() {
+        let mut body = Vec::new();
+        write_uvarint(&mut body, 0); // chunk_x
+        write_uvarint(&mut body, 0); // chunk_z
+        write_uvarint(&mut body, 0); // dimension
+        write_uvarint(&mut body, 1); // sub_chunk_count
+        body.push(1); // cache_enabled = true
+        write_uvarint(&mut body, u32::MAX); // malicious huge blob_count
+        assert!(decode_bedrock_level_chunk(&body).is_err());
+
+        let mut body2 = Vec::new();
+        write_uvarint(&mut body2, 0);
+        write_uvarint(&mut body2, 0);
+        write_uvarint(&mut body2, 0);
+        write_uvarint(&mut body2, 1);
+        body2.push(0); // cache_enabled = false
+        write_uvarint(&mut body2, u32::MAX); // malicious huge payload_len
+        assert!(decode_bedrock_level_chunk(&body2).is_err());
     }
 }

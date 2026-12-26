@@ -161,6 +161,15 @@ pub fn set_language(lang_code: &str) {
     }
 }
 
+/// Switches the active global language AND reloads Vanilla `.jar` base translations from `assets_root`.
+pub fn reload_global_vanilla_base(assets_root: &Path, lang_code: &str) -> usize {
+    if let Ok(mut g) = global_store().write() {
+        g.reload_vanilla_base(assets_root, lang_code)
+    } else {
+        0
+    }
+}
+
 /// Cycles to the next built-in language and returns its code.
 pub fn cycle_language() -> &'static str {
     let cur = active_lang_code();
@@ -222,7 +231,7 @@ pub fn localize_server_chat(raw: &str) -> String {
                     continue;
                 }
                 if i + 3 < bytes.len()
-                    && bytes[i + 1].is_ascii_digit()
+                    && (b'1'..=b'9').contains(&bytes[i + 1])
                     && bytes[i + 2] == b'$'
                     && bytes[i + 3] == b's'
                 {
@@ -2080,5 +2089,23 @@ mod tests {
         assert!(loaded >= 1);
         assert_eq!(i18n.tr("gui.done"), orig);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod p0_i18n_format_tests {
+    use super::*;
+
+    #[test]
+    fn percent_zero_dollar_s_does_not_underflow() {
+        {
+            let mut g = global_store().write().unwrap();
+            g.entries.insert(
+                "rc.test.percent_zero".to_owned(),
+                "Hello %0$s and %1$s!".to_owned(),
+            );
+        }
+        let out = localize_server_chat("rc.test.percent_zero (World)");
+        assert_eq!(out, "Hello %0$s and World!");
     }
 }

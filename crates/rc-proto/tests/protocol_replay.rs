@@ -631,16 +631,33 @@ fn replay_entity_packets_and_position_sync_779() {
         other => panic!("expected EntityMove, got {other:?}"),
     }
 
-    // 4d. SetEntityMotion (0x66 on 779)
-    let mut vel = Vec::new();
-    write_varint(&mut vel, 101);
-    vel.extend_from_slice(&4000i16.to_be_bytes()); // 0.5
-    vel.extend_from_slice(&8000i16.to_be_bytes()); // 1.0
-    vel.extend_from_slice(&(-4000i16).to_be_bytes()); // -0.5
-    match VanillaClientConn::parse_play_event_779(0x66, &vel).unwrap() {
+    // 4d. SetEntityMotion (0x68 on 779, Java 26.4.1 LpVec3 wire format)
+    let mut vel_zero = Vec::new();
+    write_varint(&mut vel_zero, 101);
+    vel_zero.push(0x00); // LpVec3 zero-velocity shorthand
+    match VanillaClientConn::parse_play_event_779(0x68, &vel_zero).unwrap() {
         Some(WorldEvent::EntityVelocity { id, vx, vy, vz }) => {
             assert_eq!(id, 101);
-            assert!((vx - 0.5).abs() < 1e-4 && (vy - 1.0).abs() < 1e-4 && (vz + 0.5).abs() < 1e-4);
+            assert!(vx.abs() < 1e-6 && vy.abs() < 1e-6 && vz.abs() < 1e-6);
+        }
+        other => panic!("expected zero EntityVelocity, got {other:?}"),
+    }
+    let pack_lp = |v: f64, scale: f64| -> u64 {
+        (((v / scale) * 0.5 + 0.5) * 32766.0).round().clamp(0.0, 32767.0) as u64
+    };
+    let packed: u64 = 1u64
+        | (pack_lp(0.5, 1.0) << 3)
+        | (pack_lp(1.0, 1.0) << 18)
+        | (pack_lp(-0.5, 1.0) << 33);
+    let mut vel = Vec::new();
+    write_varint(&mut vel, 101);
+    vel.push((packed & 0xFF) as u8);
+    vel.push(((packed >> 8) & 0xFF) as u8);
+    vel.extend_from_slice(&(((packed >> 16) as u32).to_be_bytes()));
+    match VanillaClientConn::parse_play_event_779(0x68, &vel).unwrap() {
+        Some(WorldEvent::EntityVelocity { id, vx, vy, vz }) => {
+            assert_eq!(id, 101);
+            assert!((vx - 0.5).abs() < 1e-3 && (vy - 1.0).abs() < 1e-3 && (vz + 0.5).abs() < 1e-3);
         }
         other => panic!("expected EntityVelocity, got {other:?}"),
     }
@@ -1136,4 +1153,690 @@ async fn replay_transfer_and_cookie_roundtrip_779() {
         conn_b.registry().get_cookie("rustcraft:session_token"),
         Some([0xDE, 0xAD, 0xBE, 0xEF].as_slice())
     );
+}
+
+
+#[tokio::test]
+async fn replay_login_compression_immediate_779() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _hs = read_framed_uncompressed(&mut sock).await;
+        let _ls = read_framed_uncompressed(&mut sock).await;
+
+        // Send LoginCompression (0x03) with threshold = 16
+        let mut comp = Vec::new();
+        write_varint(&mut comp, 0x03);
+        write_varint(&mut comp, 16);
+        sock.write_all(&frame_uncompressed(&comp)).await.unwrap();
+
+        // Immediately send LoginSuccess (0x02) framed with compression threshold = 16!
+        let mut ls = Vec::new();
+        write_varint(&mut ls, 0x02);
+        ls.extend_from_slice(&offline_uuid_bytes("CompUser"));
+        write_string(&mut ls, "CompUser");
+        write_varint(&mut ls, 0);
+        sock.write_all(&frame_compressed(&ls, 16).unwrap())
+            .await
+            .unwrap();
+
+        // Expect compressed-framed LoginAcknowledged (0x03)
+        let pkt_len = read_varint_async(&mut sock).await.unwrap() as usize;
+        let mut buf = vec![0u8; pkt_len];
+        sock.read_exact(&mut buf).await.unwrap();
+        let ack = decode_compressed(&buf).unwrap();
+        assert_eq!(ack, vec![0x03]);
+
+        // Read ClientInformation (compressed-framed)
+        let ci_len = read_varint_async(&mut sock).await.unwrap() as usize;
+        let mut ci_buf = vec![0u8; ci_len];
+        sock.read_exact(&mut ci_buf).await.unwrap();
+        let ci = decode_compressed(&ci_buf).unwrap();
+        assert_eq!(ci[0], 0x00);
+
+        // Send FinishConfiguration (0x03) compressed-framed
+        sock.write_all(&frame_compressed(&[0x03], 16).unwrap())
+            .await
+            .unwrap();
+        let fc_len = read_varint_async(&mut sock).await.unwrap() as usize;
+        let mut fc_buf = vec![0u8; fc_len];
+        sock.read_exact(&mut fc_buf).await.unwrap();
+        let fc = decode_compressed(&fc_buf).unwrap();
+        assert_eq!(fc, vec![0x03]);
+    });
+
+    let mut conn = VanillaClientConn::connect_offline(
+        "127.0.0.1",
+        port,
+        JAVA_LATEST_PROTOCOL,
+        "CompUser",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    conn.complete_login_to_play(Duration::from_secs(3))
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[test]
+fn replay_chunk_779_inline_light_and_spawner_depth_guard() {
+    // 1. LevelChunkWithLight (779) with 1 empty section + 0 block entities + inline LightData
+    let mut body = Vec::new();
+    body.extend_from_slice(&2i32.to_be_bytes()); // chunk_x
+    body.extend_from_slice(&(-3i32).to_be_bytes()); // chunk_z
+    write_varint(&mut body, 0); // 0 heightmaps
+    // 1 section: block_count(i16=0), block paletted single(0, state=0), biome paletted single(0, biome=1)
+    let mut sec = Vec::new();
+    sec.extend_from_slice(&0i16.to_be_bytes()); // block_count
+    sec.extend_from_slice(&0i16.to_be_bytes()); // fluid_count (26.4.1)
+    sec.push(0); // block bpe=0
+    write_varint(&mut sec, 0);
+    sec.push(0); // biome bpe=0
+    write_varint(&mut sec, 1);
+    write_varint(&mut body, sec.len() as i32);
+    body.extend_from_slice(&sec);
+    write_varint(&mut body, 0); // 0 block entities
+    // Inline LightData: empty bitsets & 0 updates
+    for _ in 0..4 {
+        write_varint(&mut body, 0); // 0 longs in BitSet
+    }
+    write_varint(&mut body, 0); // 0 sky arrays
+    write_varint(&mut body, 0); // 0 block arrays
+
+    let decoded = VanillaClientConn::parse_chunk_data_779(&body, 1).unwrap();
+    assert_eq!(decoded.chunk_x, 2);
+    assert_eq!(decoded.chunk_z, -3);
+    assert!(decoded.light.is_some(), "inline LightData must be decoded");
+
+    // 2. Spawner NBT recursion guard (>24 nested `entity` compounds must fail cleanly, never stack overflow)
+    let mut be_pkt = Vec::new();
+    be_pkt.extend_from_slice(&0i64.to_be_bytes()); // packed block pos (0,0,0)
+    write_varint(&mut be_pkt, 8); // mob_spawner
+    be_pkt.push(0x0A); // root compound
+    be_pkt.push(0x0A); // TAG_Compound "SpawnData"
+    write_nbt_utf8(&mut be_pkt, "SpawnData");
+    for _ in 0..40 {
+        be_pkt.push(0x0A);
+        write_nbt_utf8(&mut be_pkt, "entity");
+    }
+    be_pkt.resize(be_pkt.len() + 42, 0x00);
+    // parse_play_event(0x07) handles BlockEntityData; must not panic/overflow
+    let _ = VanillaClientConn::parse_play_event_779(0x07, &be_pkt);
+}
+
+#[test]
+fn replay_update_tags_isolation_and_entity_metadata_skin_layers() {
+    // 1. UpdateTags isolates registries
+    let mut tags = Vec::new();
+    write_varint(&mut tags, 2);
+    write_string(&mut tags, "minecraft:block");
+    write_varint(&mut tags, 1);
+    write_string(&mut tags, "minecraft:test_tag");
+    write_varint(&mut tags, 1);
+    write_varint(&mut tags, 10);
+    write_string(&mut tags, "minecraft:item");
+    write_varint(&mut tags, 1);
+    write_string(&mut tags, "minecraft:test_tag");
+    write_varint(&mut tags, 1);
+    write_varint(&mut tags, 99);
+
+    let mut store = rc_proto::java_registry::VanillaRegistryStore::default();
+    VanillaClientConn::parse_update_tags_packet(&tags, &mut store).unwrap();
+    assert!(store.registry_has_tag("minecraft:block", "minecraft:test_tag", 10));
+    assert!(!store.registry_has_tag("minecraft:block", "minecraft:test_tag", 99));
+    assert!(store.registry_has_tag("minecraft:item", "minecraft:test_tag", 99));
+    assert!(store.block_has_tag("minecraft:test_tag", 10));
+    assert!(!store.block_has_tag("minecraft:test_tag", 99));
+
+    // 2. SetEntityData: ITEM_STACK with component (damage=5, comp id 3) followed by skin_layers_mask (idx 17)
+    let mut meta = Vec::new();
+    write_varint(&mut meta, 42); // entity_id
+    meta.push(8); // idx 8 (item)
+    write_varint(&mut meta, 7); // ITEM_STACK
+    write_varint(&mut meta, 1); // count=1
+    write_varint(&mut meta, 777); // item_id
+    write_varint(&mut meta, 1); // added=1
+    write_varint(&mut meta, 0); // removed=0
+    write_varint(&mut meta, 3); // component id 3 = damage (VarInt)
+    write_varint(&mut meta, 5);
+    meta.push(17); // idx 17 (DATA_PLAYER_MODE_CUSTOMISATION)
+    write_varint(&mut meta, 0); // BYTE
+    meta.push(0x3E);
+    meta.push(0xFF); // terminator
+
+    let parsed = VanillaClientConn::parse_set_entity_data(&meta).unwrap();
+    assert_eq!(parsed.entity_id, 42);
+    assert_eq!(parsed.skin_layers_mask, Some(0x3E));
+    assert_eq!(parsed.item_slot.unwrap().item_id, 777);
+
+    // 3. PlayerInfoUpdate with InitializeChat has_sig=true preserves subsequent fields
+    let mut pi = Vec::new();
+    pi.push(0x02 | 0x04 | 0x10); // InitializeChat | UpdateGameMode | UpdateLatency
+    write_varint(&mut pi, 1);
+    pi.extend_from_slice(&[7u8; 16]); // uuid
+    pi.push(1); // has_sig = true
+    pi.extend_from_slice(&[9u8; 16]); // session_id
+    pi.extend_from_slice(&123456i64.to_be_bytes()); // expires_at
+    write_varint(&mut pi, 4);
+    pi.extend_from_slice(&[1, 2, 3, 4]); // public_key
+    write_varint(&mut pi, 4);
+    pi.extend_from_slice(&[5, 6, 7, 8]); // signature
+    write_varint(&mut pi, 1); // gamemode = Creative
+    write_varint(&mut pi, 42); // ping_ms = 42
+
+    match VanillaClientConn::parse_play_event(0x40, &pi).unwrap() {
+        Some(WorldEvent::PlayerInfoUpdate { entries }) => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].gamemode, Some(1));
+            assert_eq!(entries[0].ping_ms, Some(42));
+        }
+        other => panic!("unexpected PlayerInfoUpdate parse: {other:?}"),
+    }
+}
+
+#[test]
+fn replay_relative_teleport_and_move_flags_779() {
+    let mut tp = Vec::new();
+    write_varint(&mut tp, 99); // teleport_id
+    tp.extend_from_slice(&1.5f64.to_be_bytes());
+    tp.extend_from_slice(&2.5f64.to_be_bytes());
+    tp.extend_from_slice(&(-3.5f64).to_be_bytes());
+    tp.extend_from_slice(&0.25f64.to_be_bytes()); // vx
+    tp.extend_from_slice(&0.5f64.to_be_bytes()); // vy
+    tp.extend_from_slice(&(-0.75f64).to_be_bytes()); // vz
+    tp.extend_from_slice(&15.0f32.to_be_bytes()); // yaw
+    tp.extend_from_slice(&(-10.0f32).to_be_bytes()); // pitch
+    tp.extend_from_slice(&0x07i32.to_be_bytes()); // REL_X | REL_Y | REL_Z
+
+    match VanillaClientConn::parse_play_event_779(0x4A, &tp).unwrap() {
+        Some(WorldEvent::Teleport {
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            relatives,
+            teleport_id,
+            ..
+        }) => {
+            assert_eq!(teleport_id, 99);
+            assert_eq!((x, y, z), (1.5, 2.5, -3.5));
+            assert_eq!((vx, vy, vz), (0.25, 0.5, -0.75));
+            assert_eq!(relatives, 0x07);
+        }
+        other => panic!("unexpected Teleport parse: {other:?}"),
+    }
+
+    let mv = rc_proto::play_send::encode_move_player_pos_rot(
+        JAVA_LATEST_PROTOCOL,
+        10.0,
+        64.0,
+        -5.0,
+        90.0,
+        0.0,
+        rc_proto::play_send::MoveFlags {
+            on_ground: true,
+            horizontal_collision: true,
+        },
+    );
+    assert_eq!(*mv.last().unwrap(), 0x03);
+}
+
+
+#[test]
+fn replay_play_ping_pong_779_and_769() {
+    let ping_id: i32 = 0x1234_5678;
+    let body = ping_id.to_be_bytes();
+
+    // Protocol 779: S2C Ping = 0x3F -> C2S Pong = 0x2D
+    let ev779 = VanillaClientConn::parse_play_event_779(0x3F, &body)
+        .expect("decode 779 Ping")
+        .expect("WorldEvent::Ping");
+    assert!(matches!(ev779, WorldEvent::Ping { id } if id == ping_id));
+    let pong779 = VanillaClientConn::encode_play_pong(779, ping_id);
+    assert_eq!(pong779[0], 0x2D);
+    assert_eq!(&pong779[1..5], &ping_id.to_be_bytes());
+
+    // Protocol 769: S2C Ping = 0x36 -> C2S Pong = 0x2A
+    let ev769 = VanillaClientConn::parse_play_event(0x36, &body)
+        .expect("decode 769 Ping")
+        .expect("WorldEvent::Ping");
+    assert!(matches!(ev769, WorldEvent::Ping { id } if id == ping_id));
+    let pong769 = VanillaClientConn::encode_play_pong(769, ping_id);
+    assert_eq!(pong769[0], 0x2B);
+    assert_eq!(&pong769[1..5], &ping_id.to_be_bytes());
+}
+
+#[test]
+fn replay_slot_components_crc32c_and_removed_ids_779() {
+    // Build ContainerSetSlot (0x14) with 1 added component (max_damage=2, val=500) + 1 removed (19)
+    let mut body = Vec::new();
+    body.push(0); // window_id = 0 (player inventory)
+    write_varint(&mut body, 7); // state_id
+    body.extend_from_slice(&36i16.to_be_bytes()); // slot = 36 (hotbar 0)
+    write_varint(&mut body, 1); // count = 1
+    write_varint(&mut body, 777); // item_id = 777
+    write_varint(&mut body, 1); // added_count = 1
+    write_varint(&mut body, 1); // removed_count = 1
+    write_varint(&mut body, 2); // component_id = 2 (max_damage)
+    write_varint(&mut body, 500); // max_damage value
+    write_varint(&mut body, 19); // removed component_id = 19 (repair_cost)
+
+    let ev = VanillaClientConn::parse_play_event_779(0x15, &body)
+        .expect("decode ContainerSetSlot")
+        .expect("WorldEvent::ContainerSetSlot");
+    match ev {
+        WorldEvent::ContainerSetSlot {
+            item_id,
+            item_count,
+            components,
+            ..
+        } => {
+            assert_eq!(item_id, 777);
+            assert_eq!(item_count, 1);
+            let comp = components.expect("ItemDisplayComponents must be populated");
+            assert_eq!(comp.max_damage, Some(500));
+            assert_eq!(comp.added_component_hashes.len(), 1);
+            assert_eq!(comp.added_component_hashes[0].0, 2);
+            assert_ne!(comp.added_component_hashes[0].1, 0);
+            assert_eq!(comp.removed_component_ids, vec![19]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[test]
+fn replay_commands_tree_extended_parsers_and_bossbar_flags_779() {
+    // Commands (0x11) on 779 with root node 0 -> literal "give" (node 1) -> arg nodes using
+    // parser 8 (block_pos), 31 (score_holder u8), 43 (time i32), 44 (resource_or_tag String).
+    let mut cmd = Vec::new();
+    write_varint(&mut cmd, 6); // 6 nodes
+    // Node 0: root (flags=0), child=[1]
+    cmd.push(0x00);
+    write_varint(&mut cmd, 1);
+    write_varint(&mut cmd, 1);
+    // Node 1: literal "give" (flags=1), children=[2, 3, 4, 5]
+    cmd.push(0x01);
+    write_varint(&mut cmd, 4);
+    for ch in 2..=5 {
+        write_varint(&mut cmd, ch);
+    }
+    write_string(&mut cmd, "give");
+    // Node 2: arg "pos" parser 8 (block_pos, 0 extra bytes)
+    cmd.push(0x02);
+    write_varint(&mut cmd, 0);
+    write_string(&mut cmd, "pos");
+    write_varint(&mut cmd, 8);
+    // Node 3: arg "target" parser 31 (score_holder on 779, 1 byte flags)
+    cmd.push(0x02);
+    write_varint(&mut cmd, 0);
+    write_string(&mut cmd, "target");
+    write_varint(&mut cmd, 31);
+    cmd.push(0x01);
+    // Node 4: arg "duration" parser 43 (time on 779, 4 bytes i32)
+    cmd.push(0x02);
+    write_varint(&mut cmd, 0);
+    write_string(&mut cmd, "duration");
+    write_varint(&mut cmd, 43);
+    cmd.extend_from_slice(&0i32.to_be_bytes());
+    // Node 5: arg "item" parser 44 (resource_or_tag on 779, String)
+    cmd.push(0x02);
+    write_varint(&mut cmd, 0);
+    write_string(&mut cmd, "item");
+    write_varint(&mut cmd, 44);
+    write_string(&mut cmd, "minecraft:item");
+    // Root index = 0
+    write_varint(&mut cmd, 0);
+
+    let ev = VanillaClientConn::parse_play_event_779(0x11, &cmd)
+        .expect("decode Commands 779")
+        .expect("WorldEvent::CommandsTree");
+    match ev {
+        WorldEvent::CommandsTree { root_commands } => {
+            assert_eq!(root_commands, vec!["give".to_owned()]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // BossEvent (0x0A) action 5 = UpdateFlags
+    let uuid = [0x42u8; 16];
+    let mut boss = Vec::new();
+    boss.extend_from_slice(&uuid);
+    write_varint(&mut boss, 5);
+    boss.push(0x05); // darken_sky | create_fog
+    let bev = VanillaClientConn::parse_play_event_779(0x0A, &boss)
+        .expect("decode BossEvent UpdateFlags")
+        .expect("WorldEvent::BossBar");
+    assert!(matches!(
+        bev,
+        WorldEvent::BossBar {
+            uuid: u,
+            action: rc_proto::BossBarAction::UpdateFlags { flags: 0x05 }
+        } if u == uuid
+    ));
+}
+
+#[test]
+fn replay_entity_skin_layers_and_batch_779() {
+    // Single skin_layers_mask (idx=17, type=0 Byte, val=0x3F) on 779 packet 0x64
+    let mut body = Vec::new();
+    write_varint(&mut body, 42);
+    body.push(17);
+    write_varint(&mut body, 0);
+    body.push(0x3F);
+    body.push(0xFF);
+
+    let ev = VanillaClientConn::parse_play_event_779(0x66, &body)
+        .expect("decode 0x64 SetEntityData")
+        .expect("WorldEvent::EntitySkinLayers");
+    assert!(matches!(
+        ev,
+        WorldEvent::EntitySkinLayers {
+            entity_id: 42,
+            mask: 0x3F
+        }
+    ));
+
+    // Combined flags (idx=0) + skin_layers_mask (idx=17) -> EntityDataBatch
+    let mut batch = Vec::new();
+    write_varint(&mut batch, 43);
+    batch.push(0);
+    write_varint(&mut batch, 0);
+    batch.push(0x02); // sneaking
+    batch.push(17);
+    write_varint(&mut batch, 0);
+    batch.push(0x7E);
+    batch.push(0xFF);
+    let ev2 = VanillaClientConn::parse_play_event_779(0x66, &batch)
+        .expect("decode 0x64 EntityDataBatch")
+        .expect("WorldEvent::EntityDataBatch");
+    assert!(matches!(
+        ev2,
+        WorldEvent::EntityDataBatch {
+            entity_id: 43,
+            flags: Some(0x02),
+            skin_layers_mask: Some(0x7E),
+            ..
+        }
+    ));
+}
+
+
+#[test]
+fn replay_779_previously_unrouted_play_packets_and_resource_pack_pop() {
+    // 0x52 with 17B [1, uuid...] must decode as ResourcePackPop (NOT ResetScore!)
+    let rp_uuid = [0x99u8; 16];
+    let mut rp_pop = vec![1u8];
+    rp_pop.extend_from_slice(&rp_uuid);
+    let ev_pop = VanillaClientConn::parse_play_event_779(0x52, &rp_pop)
+        .expect("decode 779 0x52 resource_pack_pop")
+        .expect("WorldEvent::ResourcePackPop");
+    assert!(matches!(ev_pop, WorldEvent::ResourcePackPop { uuid: Some(u) } if u == rp_uuid));
+
+    // 0x02 animate (EntityAnimation)
+    let mut anim = Vec::new();
+    write_varint(&mut anim, 17);
+    anim.push(0); // swing main arm
+    let ev_anim = VanillaClientConn::parse_play_event_779(0x02, &anim)
+        .expect("decode 779 animate")
+        .expect("WorldEvent::EntityAnimation");
+    assert!(matches!(ev_anim, WorldEvent::EntityAnimation { id: 17, animation: 0 }));
+
+    // 0x23 entity_event (EntityEvent status=35 totem)
+    let mut eev = Vec::new();
+    eev.extend_from_slice(&17i32.to_be_bytes());
+    eev.push(35);
+    let ev_ent = VanillaClientConn::parse_play_event_779(0x23, &eev)
+        .expect("decode 779 entity_event")
+        .expect("WorldEvent::EntityEvent");
+    assert!(matches!(ev_ent, WorldEvent::EntityEvent { id: 17, status: 35 }));
+
+    // 0x42 player_abilities
+    let mut ab = Vec::new();
+    ab.push(0x07); // invulnerable | flying | allow_flying
+    ab.extend_from_slice(&0.05f32.to_be_bytes());
+    ab.extend_from_slice(&0.1f32.to_be_bytes());
+    let ev_ab = VanillaClientConn::parse_play_event_779(0x42, &ab)
+        .expect("decode 779 player_abilities")
+        .expect("WorldEvent::PlayerAbilities");
+    assert!(matches!(ev_ab, WorldEvent::PlayerAbilities { flags: 0x07, .. }));
+
+    // 0x47 player_info_remove
+    let mut pir = Vec::new();
+    write_varint(&mut pir, 1);
+    pir.extend_from_slice(&rp_uuid);
+    let ev_pir = VanillaClientConn::parse_play_event_779(0x47, &pir)
+        .expect("decode 779 player_info_remove")
+        .expect("WorldEvent::PlayerInfoRemove");
+    assert!(matches!(ev_pir, WorldEvent::PlayerInfoRemove { uuids } if uuids == vec![rp_uuid]));
+
+    // 0x57 section_blocks_update (MultiBlockChanged)
+    let mut sbu = Vec::new();
+    // section pos (sx=1, sy=4, sz=2)
+    let packed_sec: i64 = ((1i64 & 0x3F_FFFF) << 42) | ((2i64 & 0x3F_FFFF) << 20) | (4i64 & 0xF_FFFF);
+    sbu.extend_from_slice(&packed_sec.to_be_bytes());
+    write_varint(&mut sbu, 1); // 1 block change
+    // state_id=10 << 12 | (lx=3 << 8 | lz=5 << 4 | ly=2)
+    let entry: u64 = (10u64 << 12) | ((3u64 << 8) | (5u64 << 4) | 2u64);
+    let mut v = entry;
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        sbu.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+    let ev_sbu = VanillaClientConn::parse_play_event_779(0x57, &sbu)
+        .expect("decode 779 section_blocks_update")
+        .expect("WorldEvent::MultiBlockChanged");
+    assert!(matches!(ev_sbu, WorldEvent::MultiBlockChanged(ref ch) if ch == &[(19, 66, 37, 10)]));
+}
+
+#[test]
+fn replay_779_player_chat_global_index_signature_and_tab_advancements() {
+    // 26.4.1 (779) PlayerChat (0x43) prepends global_index: VarInt before sender_uuid
+    let sender = [0x42u8; 16];
+    let sig = [0xA5u8; 256];
+    let mut body = Vec::new();
+    write_varint(&mut body, 7); // global_index (26.4.1+)
+    body.extend_from_slice(&sender);
+    write_varint(&mut body, 3); // sender_index
+    body.push(1); // has_signature = true
+    body.extend_from_slice(&sig);
+    write_string(&mut body, "Hello Vanilla 26.4.1!");
+
+    match VanillaClientConn::parse_play_event_779(0x43, &body).unwrap() {
+        Some(WorldEvent::Chat {
+            message,
+            trust,
+            sender_uuid,
+            signature,
+            ..
+        }) => {
+            assert_eq!(message, "Hello Vanilla 26.4.1!");
+            assert_eq!(trust, ChatTrustKind::Signed);
+            assert_eq!(sender_uuid, Some(sender));
+            assert_eq!(signature, Some(sig));
+        }
+        other => panic!("expected signed WorldEvent::Chat, got {other:?}"),
+    }
+
+    // 779 TabList (0x7E)
+    let hdr = build_network_nbt_compound(|b| write_nbt_string_field(b, "text", "Header"));
+    let ftr = build_network_nbt_compound(|b| write_nbt_string_field(b, "text", "Footer"));
+    let mut tab_body = Vec::new();
+    tab_body.extend_from_slice(&hdr);
+    tab_body.extend_from_slice(&ftr);
+    match VanillaClientConn::parse_play_event_779(0x7E, &tab_body).unwrap() {
+        Some(WorldEvent::TabListHeaderFooter { header, footer, .. }) => {
+            assert_eq!(header, "Header");
+            assert_eq!(footer, "Footer");
+        }
+        other => panic!("expected TabListHeaderFooter, got {other:?}"),
+    }
+
+    // 779 UpdateAdvancements (0x86)
+    let mut adv_body = vec![1u8]; // reset = true
+    write_varint(&mut adv_body, 1);
+    write_string(&mut adv_body, "minecraft:story/root");
+    match VanillaClientConn::parse_play_event_779(0x86, &adv_body).unwrap() {
+        Some(WorldEvent::AdvancementsSync { reset, added, .. }) => {
+            assert!(reset);
+            assert_eq!(added.len(), 1);
+            assert_eq!(added[0].0, "minecraft:story/root");
+        }
+        other => panic!("expected AdvancementsSync, got {other:?}"),
+    }
+}
+
+#[test]
+fn replay_c2s_move_vehicle_on_ground_and_swing_779() {
+    // MoveVehicle must include trailing on_ground bool (total 1 + 24 + 8 + 1 = 34 bytes)
+    let mv_779 = VanillaClientConn::encode_move_vehicle(779, 10.5, 64.0, -3.25, 90.0, 0.0, true);
+    assert_eq!(mv_779.len(), 34);
+    assert_eq!(mv_779[0], 0x22);
+    assert_eq!(*mv_779.last().unwrap(), 1);
+
+    let mv_769 = VanillaClientConn::encode_move_vehicle(769, 1.0, 2.0, 3.0, 0.0, 0.0, false);
+    assert_eq!(mv_769.len(), 34);
+    assert_eq!(mv_769[0], 0x20);
+    assert_eq!(*mv_769.last().unwrap(), 0);
+
+    // Swing must send 0x3F on 779 and 0x36 on 769
+    assert_eq!(VanillaClientConn::encode_swing(779, true), vec![0x3F, 0x00]);
+    assert_eq!(VanillaClientConn::encode_swing(779, false), vec![0x3F, 0x01]);
+    assert_eq!(VanillaClientConn::encode_swing(769, true), vec![0x3A, 0x00]);
+}
+
+#[test]
+fn replay_779_v16_login_passengers_scoreboard_titles_sound_merchant_and_links() {
+    // 0x33 login (26.4.1 official): entity_id = 4242
+    let mut login = Vec::new();
+    login.extend_from_slice(&4242_i32.to_be_bytes());
+    let ev_login = VanillaClientConn::parse_play_event_779(0x33, &login)
+        .unwrap()
+        .expect("Login");
+    assert!(matches!(ev_login, WorldEvent::Login { entity_id: 4242 }));
+
+    // 0x6E set_passengers (26.4.1 official): vehicle_id=90, passengers=[4242]
+    let mut pass = Vec::new();
+    write_varint(&mut pass, 90);
+    write_varint(&mut pass, 1);
+    write_varint(&mut pass, 4242);
+    let ev_pass = VanillaClientConn::parse_play_event_779(0x6E, &pass)
+        .unwrap()
+        .expect("SetPassengers");
+    assert!(matches!(
+        ev_pass,
+        WorldEvent::SetPassengers { vehicle_id: 90, ref passenger_ids } if passenger_ids == &[4242]
+    ));
+
+    // 0x6D set_objective (26.4.1 official)
+    let mut obj = Vec::new();
+    write_string(&mut obj, "kills");
+    obj.push(0); // create
+    obj.push(8); // TAG_String
+    obj.extend_from_slice(&(5_u16).to_be_bytes());
+    obj.extend_from_slice(b"Kills");
+    let ev_obj = VanillaClientConn::parse_play_event_779(0x6D, &obj)
+        .unwrap()
+        .expect("ScoreboardObjective");
+    assert!(matches!(
+        ev_obj,
+        WorldEvent::ScoreboardObjective { ref name, mode: 0, .. } if name == "kills"
+    ));
+
+    // 0x71 set_score (26.4.1 official)
+    let mut sc = Vec::new();
+    write_string(&mut sc, "Steve");
+    write_string(&mut sc, "kills");
+    write_varint(&mut sc, 7);
+    sc.push(0);
+    let ev_sc = VanillaClientConn::parse_play_event_779(0x71, &sc)
+        .unwrap()
+        .expect("ScoreboardScore");
+    assert!(matches!(
+        ev_sc,
+        WorldEvent::ScoreboardScore { ref owner, ref objective, score: 7, .. }
+            if owner == "Steve" && objective == "kills"
+    ));
+
+    // 0x78 sound & 0x7A stop_sound (26.4.1 official)
+    let mut snd = Vec::new();
+    write_varint(&mut snd, 15); // id_plus_one -> sound_id = 14
+    write_varint(&mut snd, 4); // category
+    snd.extend_from_slice(&(80_i32).to_be_bytes());
+    snd.extend_from_slice(&(512_i32).to_be_bytes());
+    snd.extend_from_slice(&(-16_i32).to_be_bytes());
+    snd.extend_from_slice(&1.0_f32.to_be_bytes());
+    snd.extend_from_slice(&1.0_f32.to_be_bytes());
+    snd.extend_from_slice(&99_i64.to_be_bytes());
+    let ev_snd = VanillaClientConn::parse_play_event_779(0x78, &snd)
+        .unwrap()
+        .expect("SoundEffect");
+    assert!(matches!(ev_snd, WorldEvent::SoundEffect { sound_id: 14, category: 4, .. }));
+
+    let mut stop = Vec::new();
+    stop.push(0x01); // category only
+    write_varint(&mut stop, 2);
+    let ev_stop = VanillaClientConn::parse_play_event_779(0x7A, &stop)
+        .unwrap()
+        .expect("StopSound");
+    assert!(matches!(ev_stop, WorldEvent::StopSound { category: Some(2), sound_name: None }));
+
+    // 0x36 merchant_offers (26.4.1 official): 1 offer with 0 predicates
+    let mut mo = Vec::new();
+    write_varint(&mut mo, 3); // window_id
+    write_varint(&mut mo, 1); // 1 offer
+    write_varint(&mut mo, 720); // cost_a_id (emerald)
+    write_varint(&mut mo, 5); // cost_a_count
+    write_varint(&mut mo, 0); // 0 predicates
+    write_varint(&mut mo, 1); // result_count
+    write_varint(&mut mo, 800); // result_id
+    write_varint(&mut mo, 0); // result added components
+    write_varint(&mut mo, 0); // result removed components
+    mo.push(0); // has_cost_b = false
+    mo.push(0); // out_of_stock = false
+    mo.extend_from_slice(&2_i32.to_be_bytes()); // uses
+    mo.extend_from_slice(&12_i32.to_be_bytes()); // max_uses
+    mo.extend_from_slice(&5_i32.to_be_bytes()); // xp
+    mo.extend_from_slice(&0_i32.to_be_bytes()); // special_price_diff
+    mo.extend_from_slice(&0.05_f32.to_be_bytes()); // price_multiplier
+    mo.extend_from_slice(&0_i32.to_be_bytes()); // demand
+    let ev_mo = VanillaClientConn::parse_play_event_779(0x36, &mo)
+        .unwrap()
+        .expect("MerchantOffers");
+    assert!(matches!(
+        ev_mo,
+        WorldEvent::MerchantOffers { window_id: 3, ref offers }
+            if offers.as_slice() == [(720, 5, 800, 1, 2, 12)]
+    ));
+
+    // 0x75 set_title_text & 0x76 set_titles_animation (26.4.1 official)
+    let mut tt = Vec::new();
+    tt.push(8);
+    tt.extend_from_slice(&(5_u16).to_be_bytes());
+    tt.extend_from_slice(b"Hello");
+    let ev_tt = VanillaClientConn::parse_play_event_779(0x75, &tt)
+        .unwrap()
+        .expect("TitleText");
+    assert!(matches!(ev_tt, WorldEvent::TitleText { ref text, .. } if text == "Hello"));
+
+    let mut ta = Vec::new();
+    ta.extend_from_slice(&10_i32.to_be_bytes());
+    ta.extend_from_slice(&70_i32.to_be_bytes());
+    ta.extend_from_slice(&20_i32.to_be_bytes());
+    let ev_ta = VanillaClientConn::parse_play_event_779(0x76, &ta)
+        .unwrap()
+        .expect("TitleTimes");
+    assert!(matches!(ev_ta, WorldEvent::TitlesAnimation { fade_in: 10, stay: 70, fade_out: 20 }));
 }

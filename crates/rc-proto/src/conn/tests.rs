@@ -49,7 +49,6 @@ mod core_tests {
             stream,
             state: ConnState::Play,
             compression_threshold: None,
-            pending_compression_threshold: None,
             protocol_version: 779,
             cipher_tx: Some(Aes128Cfb8::new(secret)),
             cipher_rx: Some(Aes128Cfb8::new(secret)),
@@ -416,7 +415,7 @@ mod core_tests {
         write_varint(&mut rbuf, 1);
         write_string(&mut rbuf, "minecraft:the_nether");
         match VanillaClientConn::parse_play_event_779(0x55, &rbuf).unwrap() {
-            Some(WorldEvent::DimensionRespawn { dimension_name }) => {
+            Some(WorldEvent::DimensionRespawn { dimension_name, .. }) => {
                 assert_eq!(dimension_name, "minecraft:the_nether");
             }
             other => panic!("unexpected: {other:?}"),
@@ -717,7 +716,7 @@ mod core_tests {
 
             // Read 2 ResourcePackResponse acks (3 = ACCEPTED, 0 = SUCCESSFULLY_LOADED)
             let mut seen = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let r_len = read_varint_async(&mut sock).await.unwrap() as usize;
                 let mut r_buf = vec![0u8; r_len];
                 sock.read_exact(&mut r_buf).await.unwrap();
@@ -729,7 +728,7 @@ mod core_tests {
                 assert_eq!(got_uuid, pack_uuid);
                 seen.push(read_varint(&r_buf, &mut rc).unwrap());
             }
-            assert_eq!(seen, vec![3, 0]);
+            assert_eq!(seen, vec![3, 4, 0]);
 
             // Finish Configuration (0x03)
             sock.write_all(&frame_uncompressed(&[0x03])).await.unwrap();
@@ -1046,13 +1045,13 @@ mod v76_workstation_protocol_tests {
         write_varint(&mut r_buf, 2);
         write_string(&mut r_buf, "minecraft:the_end");
         match VanillaClientConn::parse_play_event_779(0x55, &r_buf).unwrap() {
-            Some(WorldEvent::DimensionRespawn { dimension_name }) => {
+            Some(WorldEvent::DimensionRespawn { dimension_name, .. }) => {
                 assert_eq!(dimension_name, "minecraft:the_end");
             }
             other => panic!("unexpected 779 respawn: {other:?}"),
         }
         match VanillaClientConn::parse_play_event(0x4B, &r_buf).unwrap() {
-            Some(WorldEvent::DimensionRespawn { dimension_name }) => {
+            Some(WorldEvent::DimensionRespawn { dimension_name, .. }) => {
                 assert_eq!(dimension_name, "minecraft:the_end");
             }
             other => panic!("unexpected 769 respawn: {other:?}"),
@@ -1251,10 +1250,12 @@ mod v77_sync_protocol_tests {
         );
         assert!(matches!(
             VanillaClientConn::parse_play_event(0x5C, &ed).unwrap(),
-            Some(WorldEvent::EntityMetadataFlags {
+            Some(WorldEvent::EntityDataBatch {
                 entity_id: 55,
-                flags: 0x20
-            })
+                flags: Some(0x20),
+                health: Some(h),
+                ..
+            }) if (h - 14.5).abs() < 1e-4
         ));
 
         // 4. UpdateAttributes (movement_speed + 1 modifier)

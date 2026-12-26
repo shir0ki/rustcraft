@@ -5,6 +5,7 @@
 //! 3D voxel mesh using greedy 2D face merging on front/back faces and 1D strip merging
 //! on opaque-to-transparent boundary edges (zero internal faces, zero cracks).
 
+use rc_world::json::{JsonVal as ItemJsonVal, parse_json};
 use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
@@ -696,11 +697,25 @@ impl ItemModelNode {
             }
             ItemModelNode::Condition {
                 property,
+                component,
+                predicate,
+                index,
                 on_true,
                 on_false,
-                ..
             } => {
-                if ctx.eval_bool(property) {
+                let cond = if let Some(comp) = component.as_deref() {
+                    let key = format!("{}:{}", strip_mc_namespace(property), strip_mc_namespace(comp));
+                    ctx.eval_bool(&key) || ctx.eval_bool(property)
+                } else if let Some(pred) = predicate.as_deref() {
+                    let key = format!("{}:{}", strip_mc_namespace(property), strip_mc_namespace(pred));
+                    ctx.eval_bool(&key) || ctx.eval_bool(property)
+                } else if let Some(idx) = index {
+                    let key = format!("{}:{idx}", strip_mc_namespace(property));
+                    ctx.eval_bool(&key) || ctx.eval_bool(property)
+                } else {
+                    ctx.eval_bool(property)
+                };
+                if cond {
                     on_true.resolve_into(ctx, out);
                 } else {
                     on_false.resolve_into(ctx, out);
@@ -708,11 +723,25 @@ impl ItemModelNode {
             }
             ItemModelNode::Select {
                 property,
+                block_state_property,
+                component,
+                index,
                 cases,
                 fallback,
-                ..
             } => {
-                if let Some(val) = ctx.eval_select(property) {
+                let val_opt = if let Some(bsp) = block_state_property.as_deref() {
+                    let key = format!("{}:{}", strip_mc_namespace(property), bsp);
+                    ctx.eval_select(&key).or_else(|| ctx.eval_select(property))
+                } else if let Some(comp) = component.as_deref() {
+                    let key = format!("{}:{}", strip_mc_namespace(property), strip_mc_namespace(comp));
+                    ctx.eval_select(&key).or_else(|| ctx.eval_select(property))
+                } else if let Some(idx) = index {
+                    let key = format!("{}:{idx}", strip_mc_namespace(property));
+                    ctx.eval_select(&key).or_else(|| ctx.eval_select(property))
+                } else {
+                    ctx.eval_select(property)
+                };
+                if let Some(val) = val_opt {
                     for case in cases {
                         if case
                             .when
@@ -795,7 +824,7 @@ fn canonical_mc_id(id: &str) -> String {
 /// `minecraft:composite`, and `minecraft:empty` (with or without `minecraft:` prefix).
 /// Returns an explicit `Err` on malformed JSON or missing required fields.
 pub fn parse_item_definition_json(json: &str) -> Result<ItemDefinition, String> {
-    let root = ItemJsonParser::new(json).parse_root()?;
+    let root = parse_json(json)?;
     let obj = root
         .as_object()
         .ok_or_else(|| "item definition root must be a JSON object".to_string())?;
@@ -827,7 +856,7 @@ pub fn parse_item_definition_json(json: &str) -> Result<ItemDefinition, String> 
 
 /// Parse a legacy `assets/<ns>/models/item/<id>.json` model file for fallback usage.
 pub fn parse_legacy_item_model_json(json: &str) -> Result<LegacyItemModel, String> {
-    let root = ItemJsonParser::new(json).parse_root()?;
+    let root = parse_json(json)?;
     let obj = root
         .as_object()
         .ok_or_else(|| "legacy item model root must be a JSON object".to_string())?;
@@ -1231,7 +1260,7 @@ fn parse_select_when_values(val: &ItemJsonVal) -> Result<Vec<String>, String> {
                 Ok(vec![n.to_string()])
             }
         }
-        ItemJsonVal::Arr(arr) => {
+        ItemJsonVal::Array(arr) => {
             if arr.is_empty() {
                 return Err("`when` array must not be empty".to_string());
             }
@@ -1269,7 +1298,7 @@ fn parse_rgb_value(val: &ItemJsonVal) -> Result<u32, String> {
             }
             Ok((*n as i64 as u32) & 0x00FF_FFFF)
         }
-        ItemJsonVal::Arr(arr) if arr.len() == 3 => {
+        ItemJsonVal::Array(arr) if arr.len() == 3 => {
             let mut rgb = [0u8; 3];
             for (i, c) in arr.iter().enumerate() {
                 let f = c
@@ -1352,285 +1381,6 @@ fn parse_item_tint_source(val: &ItemJsonVal) -> Result<ItemTintSource, String> {
 // ============================================================================
 // Self-Contained Zero-Dependency JSON Parser for Item Definitions
 // ============================================================================
-
-#[derive(Clone, Debug)]
-enum ItemJsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<ItemJsonVal>),
-    Obj(BTreeMap<String, ItemJsonVal>),
-}
-
-impl ItemJsonVal {
-    fn as_object(&self) -> Option<&BTreeMap<String, ItemJsonVal>> {
-        match self {
-            ItemJsonVal::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[ItemJsonVal]> {
-        match self {
-            ItemJsonVal::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            ItemJsonVal::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            ItemJsonVal::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            ItemJsonVal::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct ItemJsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ItemJsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn parse_root(&mut self) -> Result<ItemJsonVal, String> {
-        self.skip_ws();
-        let val = self.parse_value(0)?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!("trailing characters at byte {}", self.pos));
-        }
-        Ok(val)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<ItemJsonVal, String> {
-        if depth >= MAX_ITEM_JSON_DEPTH {
-            return Err("JSON nesting depth exceeded".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_string().map(ItemJsonVal::Str),
-            Some(b't') => self.expect_literal(b"true", ItemJsonVal::Bool(true)),
-            Some(b'f') => self.expect_literal(b"false", ItemJsonVal::Bool(false)),
-            Some(b'n') => self.expect_literal(b"null", ItemJsonVal::Null),
-            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
-            Some(ch) => Err(format!(
-                "unexpected byte '{}' at offset {}",
-                ch as char, self.pos
-            )),
-            None => Err(format!("unexpected EOF at offset {}", self.pos)),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8], val: ItemJsonVal) -> Result<ItemJsonVal, String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(format!("invalid literal at byte {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<ItemJsonVal, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(ItemJsonVal::Obj(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(format!("expected object key string at byte {}", self.pos));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!(
-                    "expected ':' after key `{key}` at byte {}",
-                    self.pos
-                ));
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(ItemJsonVal::Obj(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<ItemJsonVal, String> {
-        self.pos += 1; // '['
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(ItemJsonVal::Arr(out));
-        }
-        loop {
-            let val = self.parse_value(depth)?;
-            out.push(val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(ItemJsonVal::Arr(out));
-                }
-                _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("unterminated escape sequence in string".to_string());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\uXXXX escape".to_string());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| format!("invalid hex escape `\\u{hex}`"))?;
-                            let ch = char::from_u32(code)
-                                .ok_or_else(|| format!("invalid unicode scalar U+{code:04X}"))?;
-                            out.push(ch);
-                            self.pos += 4;
-                        }
-                        other => {
-                            return Err(format!("invalid escape `\\{}`", other as char));
-                        }
-                    }
-                }
-                c if c < 0x20 => {
-                    return Err(format!("unescaped control byte 0x{c:02X} in string"));
-                }
-                _ => {
-                    // Decode full UTF-8 character starting at self.pos - 1
-                    let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| format!("invalid UTF-8 at byte {start}"))?;
-                    let ch = s
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF in UTF-8 string".to_string())?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    }
-
-    fn parse_number(&mut self) -> Result<ItemJsonVal, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let mut digits = 0usize;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-            digits += 1;
-        }
-        if digits == 0 {
-            return Err(format!("invalid number at byte {start}"));
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let mut frac = 0usize;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-                frac += 1;
-            }
-            if frac == 0 {
-                return Err(format!("invalid fractional number at byte {start}"));
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let mut exp = 0usize;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-                exp += 1;
-            }
-            if exp == 0 {
-                return Err(format!("invalid exponent in number at byte {start}"));
-            }
-        }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| format!("invalid UTF-8 in number at byte {start}"))?;
-        let n = slice
-            .parse::<f64>()
-            .map_err(|_| format!("failed to parse number `{slice}`"))?;
-        Ok(ItemJsonVal::Num(n))
-    }
-}
 
 #[cfg(test)]
 mod tests {
